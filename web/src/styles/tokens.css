@@ -1,0 +1,96 @@
+/**
+ * EdgePilot 设计令牌：仪表台语汇。
+ *
+ * 三条约束贯穿全站：
+ * 1. 结构由 1px 发丝线表达，不用投影和渐变堆叠层级；
+ * 2. 颜色只表达状态，信号黄仅用于“需注意 / 已选中”，不做装饰；
+ * 3. 数字一律等宽字形（tabular），单位比数值小一号。
+ */
+
+:root {
+  /* 面与墨 ------------------------------------------------------------ */
+  --ep-ink: #171a1d;
+  --ep-ink-2: #57616c;
+  --ep-ink-3: #8a929c;
+  --ep-ink-4: #a7aeb6;
+
+  --ep-bench: #e9ecea;
+  /* 内容区底色：比页头色带更浅，承载点阵，和暖色带形成明确的上下分区 */
+  --ep-canvas: #f5f7f4;
+  --ep-surface: #fbfcfb;
+  --ep-surface-2: #f1f4f2;
+  --ep-surface-3: #e4e8e6;
+
+  --ep-rule: #cfd6d2;
+  --ep-rule-soft: #e2e7e4;
+
+  /* 页头色带：低饱和暖灰（偏纸/骨白），和工作面的冷灰拉开色相，
+     但饱和度压到 ~9%，不抢状态色。换色只改这一个值。 */
+  --ep-band: #edeae3;
+
+  /* 工作面点阵：只铺在面板之外的空白处，作为“台面”的质感。
+     点更大、间距更疏 —— 20px/1px 太密，读起来像噪点。 */
+  --ep-dot: rgba(23, 26, 29, 0.14);
+  --ep-dot-size: 32px;
+  --ep-dot-radius: 2px;
+
+  /* 状态色：黄=注意，红=故障，绿=正常，蓝=信息/焦点 -------------------- */
+  --ep-signal: #f0b429;
+  --ep-signal-ink: #3a2c05;
+  --ep-alert: #b4291f;
+  --ep-ok: #2f6b4f;
+  --ep-info: #35566e;
+  --ep-focus: #1e6fa8;
+
+  /* 字体 -------------------------------------------------------------- */
+  --ep-font-ui:
+    'Archivo Variable', 'PingFang SC', 'HarmonyOS Sans SC', 'Microsoft YaHei',
+    'Noto Sans SC', system-ui, sans-serif;
+
+  /* 字号：11 仅用于单位与角标，正文 13 */
+  --ep-text-xs: 11px;
+  --ep-text-sm: 12px;
+  --ep-text-base: 13px;
+  --ep-text-md: 15px;
+  --ep-text-lg: 22px;
+  --ep-text-xl: 28px;
+  --ep-text-2xl: 40px;
+
+  --ep-leading-tight: 1.2;
+  --ep-leading-base: 1.6;
+
+  /* 瑞士风格的紧排：大字号一律收紧字距，正文保持默认 */
+  --ep-tracking-tight: -0.022em;
+  --ep-tracking-wide: 0.08em;
+
+  /* 阴影：只向右下方投射，顶边和左边保持干净的硬边。
+     偏移量 > 模糊 + 扩散，保证左上不渗色；这是刻意方向化，
+     让面板像一块被推起来压在纸面上的板，而不是四周弥散。
+
+     校验公式（左上不渗色）：offsetX ≥ blur + spread，offsetY ≥ blur + spread */
+  --ep-shadow-1:
+    4px 5px 12px -6px rgba(23, 26, 29, 0.28),
+    1px 2px 3px -1px rgba(23, 26, 29, 0.1);
+  --ep-shadow-2:
+    10px 12px 28px -12px rgba(23, 26, 29, 0.42),
+    4px 6px 10px -6px rgba(23, 26, 29, 0.18);
+  --ep-shadow-raise: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+
+  /* 间距与尺寸 -------------------------------------------------------- */
+  --ep-space-1: 4px;
+  --ep-space-2: 8px;
+  --ep-space-3: 12px;
+  --ep-space-4: 16px;
+  --ep-space-5: 24px;
+  --ep-space-6: 32px;
+
+  --ep-rail-width: 64px;
+  --ep-header-height: 56px;
+
+  /* 内容区左右/上边距：页头色带要用它做负边距，才能贴到内容区边缘 */
+  --ep-main-pad: clamp(12px, 1.8vw, 24px);
+
+  /* 圆角分两级：控件用 2px 保持硬朗，大面积面板用 6px 才看得出圆角 */
+  --ep-radius: 2px;
+  --ep-radius-panel: 6px;
+}

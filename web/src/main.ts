@@ -1,6 +1,10 @@
 import { createApp } from 'vue'
 import { createPinia } from 'pinia'
 import ElementPlus from 'element-plus'
+
+// 字体与设计令牌必须先于组件库样式载入；变量覆盖写在 main.css，故排在最后
+import '@fontsource-variable/archivo/wght.css'
+import './styles/tokens.css'
 import 'element-plus/dist/index.css'
 
 import App from './App.vue'

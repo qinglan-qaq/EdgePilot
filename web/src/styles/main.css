@@ -1,13 +1,112 @@
+/**
+ * 全局基础样式 + Element Plus 主题覆盖。
+ *
+ * 覆盖思路：尽量只改 CSS 变量（组件库官方支持的换肤面），
+ * 少量类级微调只用于去掉库自带的投影、圆角与渐变。
+ */
+
 :root {
-  font-family:
-    'Inter', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', system-ui, -apple-system,
-    BlinkMacSystemFont, 'Segoe UI', sans-serif;
-  color: #1f2937;
-  background-color: #f3f5f9;
-  font-synthesis: none;
-  text-rendering: optimizeLegibility;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
+  --el-font-family: var(--ep-font-ui);
+  --el-font-size-base: var(--ep-text-base);
+  --el-border-radius-base: var(--ep-radius);
+  --el-border-radius-small: var(--ep-radius);
+  --el-border-radius-round: var(--ep-radius);
+  --el-border-radius-circle: 50%;
+
+  /* 主色取墨色：主按钮＝实心墨块，避免再引入第二个彩色主张 */
+  --el-color-primary: #171a1d;
+  --el-color-primary-light-3: #5d5f61;
+  --el-color-primary-light-5: #8b8d8e;
+  --el-color-primary-light-7: #b9babb;
+  --el-color-primary-light-8: #d1d1d2;
+  --el-color-primary-light-9: #e8e8e8;
+  --el-color-primary-dark-2: #000000;
+
+  --el-color-success: #2f6b4f;
+  --el-color-success-light-3: #6e9783;
+  --el-color-success-light-5: #97b4a7;
+  --el-color-success-light-7: #c1d2ca;
+  --el-color-success-light-8: #d5e1dc;
+  --el-color-success-light-9: #eaf0ed;
+  --el-color-success-dark-2: #265640;
+
+  --el-color-warning: #f0b429;
+  --el-color-warning-light-3: #f4c862;
+  --el-color-warning-light-5: #f7d78f;
+  --el-color-warning-light-7: #fae6bc;
+  --el-color-warning-light-8: #fcefd4;
+  --el-color-warning-light-9: #fef8ea;
+  --el-color-warning-dark-2: #c09021;
+
+  --el-color-danger: #b4291f;
+  --el-color-danger-light-3: #cb6962;
+  --el-color-danger-light-5: #d9948f;
+  --el-color-danger-light-7: #e8bfbc;
+  --el-color-danger-light-8: #f0d4d2;
+  --el-color-danger-light-9: #f8eae9;
+  --el-color-danger-dark-2: #902119;
+
+  --el-color-info: #35566e;
+  --el-color-info-light-3: #71879a;
+  --el-color-info-light-5: #9aaab7;
+  --el-color-info-light-7: #c3ccd4;
+  --el-color-info-light-8: #d7dde2;
+  --el-color-info-light-9: #ebeef1;
+  --el-color-info-dark-2: #2a4558;
+
+  --el-text-color-primary: var(--ep-ink);
+  --el-text-color-regular: var(--ep-ink-2);
+  --el-text-color-secondary: var(--ep-ink-3);
+  --el-text-color-placeholder: var(--ep-ink-4);
+  --el-text-color-disabled: #bfc5cb;
+
+  --el-border-color: var(--ep-rule);
+  --el-border-color-light: var(--ep-rule-soft);
+  --el-border-color-lighter: var(--ep-rule-soft);
+  --el-border-color-extra-light: var(--ep-surface-3);
+  --el-border-color-dark: #bcc4bf;
+  --el-border-color-darker: var(--ep-ink-3);
+
+  --el-fill-color: var(--ep-surface-2);
+  --el-fill-color-light: var(--ep-surface-2);
+  --el-fill-color-lighter: var(--ep-surface);
+  --el-fill-color-extra-light: var(--ep-surface);
+  --el-fill-color-dark: var(--ep-surface-3);
+  --el-fill-color-darker: #d8ded9;
+  --el-fill-color-blank: var(--ep-surface);
+
+  --el-bg-color: var(--ep-surface);
+  --el-bg-color-page: var(--ep-bench);
+  --el-bg-color-overlay: var(--ep-surface);
+
+  --el-box-shadow: var(--ep-shadow-2);
+  --el-box-shadow-light: var(--ep-shadow-1);
+  --el-box-shadow-lighter: var(--ep-shadow-1);
+  --el-box-shadow-dark: var(--ep-shadow-2);
+
+  --el-mask-color: rgba(251, 252, 251, 0.82);
+
+  --el-card-border-color: var(--ep-rule);
+  --el-card-border-radius: var(--ep-radius-panel);
+  --el-card-padding: 14px 16px;
+  --el-card-header-padding: 12px 16px;
+
+  --el-table-border-color: var(--ep-rule-soft);
+  --el-table-header-bg-color: var(--ep-surface-2);
+  --el-table-header-text-color: var(--ep-ink-2);
+  --el-table-text-color: var(--ep-ink);
+  --el-table-row-hover-bg-color: var(--ep-surface-2);
+  --el-table-tr-bg-color: transparent;
+
+  --el-input-border-radius: var(--ep-radius);
+  --el-input-bg-color: #ffffff;
+
+  --el-menu-active-color: var(--ep-ink);
+  --el-menu-text-color: var(--ep-ink-2);
+  --el-menu-hover-bg-color: var(--ep-surface-2);
+  /* 侧栏是撞色块，菜单容器必须透明，否则子菜单展开会盖一块白底 */
+  --el-menu-bg-color: transparent;
+  --el-menu-popup-bg-color: var(--ep-surface);
 }
 
 * {
@@ -23,8 +122,17 @@ body,
 }
 
 body {
-  min-width: 1024px;
-  background-color: #f3f5f9;
+  /* 最小宽度由 .app-shell 承担：控制台需要 1024 的桌面宽度，
+     登录页与结果页则允许在窄窗口里正常回流 */
+  background-color: var(--ep-bench);
+  color: var(--ep-ink);
+  font-family: var(--ep-font-ui);
+  font-size: var(--ep-text-base);
+  line-height: var(--ep-leading-base);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 a {
@@ -39,6 +147,139 @@ textarea {
   font: inherit;
 }
 
+::selection {
+  background: rgba(240, 180, 41, 0.32);
+}
+
+/* 键盘可达：统一焦点环，不依赖组件库自身的 focus 配色 */
+:focus-visible {
+  outline: 2px solid var(--ep-focus);
+  outline-offset: 2px;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--ep-ink-4) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+*::-webkit-scrollbar-thumb {
+  border: 3px solid transparent;
+  border-radius: 6px;
+  background-clip: padding-box;
+  background-color: var(--ep-ink-4);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* 数值一律等宽字形，避免刷新时数字左右跳动 */
+.ep-num {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1;
+}
+
+/* ---- 组件级微调：只做“去装饰”，不改结构 --------------------------- */
+
+.el-card {
+  box-shadow: var(--ep-shadow-1);
+}
+
+.el-card__header {
+  border-bottom: 1px solid var(--ep-rule-soft);
+}
+
+.el-button {
+  font-weight: 500;
+}
+
+.el-button--primary {
+  --el-button-text-color: #ffffff;
+  --el-button-hover-text-color: #ffffff;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 1px 2px rgba(23, 26, 29, 0.24);
+}
+
+.el-button--primary:active {
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.3);
+}
+
+/* 输入框用实边替代组件库的蓝色光晕，边界更硬朗 */
+.el-input__wrapper,
+.el-textarea__inner {
+  box-shadow: 0 0 0 1px var(--ep-rule) inset;
+}
+
+.el-input__wrapper:hover,
+.el-textarea__inner:hover {
+  box-shadow: 0 0 0 1px var(--ep-ink-3) inset;
+}
+
+.el-input__wrapper.is-focus,
+.el-textarea__inner:focus {
+  box-shadow:
+    0 0 0 1px var(--ep-ink) inset,
+    0 1px 2px rgba(23, 26, 29, 0.1);
+}
+
+.el-tag {
+  border-radius: var(--ep-radius);
+  font-weight: 500;
+}
+
+.el-table th.el-table__cell {
+  font-weight: 500;
+}
+
+.el-tabs__active-bar {
+  height: 2px;
+  background-color: var(--ep-ink);
+}
+
+.el-tabs__nav-wrap::after {
+  height: 1px;
+  background-color: var(--ep-rule);
+}
+
+/* 折叠态的子菜单是 teleport 弹层，不吃侧栏的撞色底 */
+.el-menu--popup {
+  background-color: var(--ep-surface);
+  border: 1px solid var(--ep-rule);
+  border-radius: var(--ep-radius-panel);
+  box-shadow: var(--ep-shadow-2);
+}
+
+.el-menu--popup .el-menu-item {
+  color: var(--ep-ink-2);
+}
+
+.el-menu--popup .el-menu-item:hover {
+  background-color: var(--ep-surface-2);
+  color: var(--ep-ink);
+}
+
+.el-menu--popup .el-menu-item.is-active {
+  color: var(--ep-ink);
+  background-color: transparent;
+}
+
+.el-descriptions__label {
+  color: var(--ep-ink-3);
+  font-weight: 400;
+}
+
 /* 统一的三态/结果页辅助样式 */
 .result-page {
   display: flex;
@@ -49,5 +290,5 @@ textarea {
 }
 
 .text-muted {
-  color: #6b7280;
+  color: var(--ep-ink-3);
 }
