@@ -239,7 +239,12 @@ def _workflow_dsl() -> dict:
 
 
 def _trigger_workflow_dsl() -> dict:
-    """最小触发工作流：start → end，无 Agent/审批节点，保证每次都能成功结束。"""
+    """视觉任务完成后的研判链路：分析 → 条件 → 审批 → 报告。
+
+    与"园区周界巡检"同构，但输入来自视觉联动（含 task_uid/event_ids/summary），
+    因此 vision 节点不写 input_map，整份 $input 透传。
+    真/假分支各接一个 end，避免 end 多入边丢输出。
+    """
     return {
         "nodes": [
             {
@@ -250,14 +255,61 @@ def _trigger_workflow_dsl() -> dict:
                 "position": {"x": 40, "y": 160},
             },
             {
-                "id": "end",
+                "id": "vision",
+                "type": "agent",
+                "title": "视觉事件分析",
+                "agent": VISION_AGENT,
+                "timeout_ms": 60000,
+                "position": {"x": 260, "y": 160},
+            },
+            {
+                "id": "condition",
+                "type": "condition",
+                "title": "是否有可回溯结论",
+                "expression": "$vision.output.summary != ''",
+                "timeout_ms": 60000,
+                "position": {"x": 500, "y": 160},
+            },
+            {
+                "id": "approval",
+                "type": "approval",
+                "title": "研判结论发布审批",
+                "approvers": ["operator"],
+                "timeout_ms": 3600000,
+                "position": {"x": 740, "y": 160},
+            },
+            {
+                "id": "report",
+                "type": "agent",
+                "title": "生成研判报告",
+                "agent": REPORT_AGENT,
+                "input_map": {"input": "$input", "vision": "$vision.output"},
+                "timeout_ms": 60000,
+                "position": {"x": 980, "y": 160},
+            },
+            {
+                "id": "end_report",
                 "type": "end",
                 "title": "研判完成",
                 "timeout_ms": 60000,
-                "position": {"x": 280, "y": 160},
+                "position": {"x": 1220, "y": 160},
+            },
+            {
+                "id": "end_insufficient",
+                "type": "end",
+                "title": "证据不足结束",
+                "timeout_ms": 60000,
+                "position": {"x": 740, "y": 360},
             },
         ],
-        "edges": [{"from": "start", "to": "end"}],
+        "edges": [
+            {"from": "start", "to": "vision"},
+            {"from": "vision", "to": "condition"},
+            {"from": "condition", "to": "approval", "when": "true"},
+            {"from": "condition", "to": "end_insufficient", "when": "false"},
+            {"from": "approval", "to": "report"},
+            {"from": "report", "to": "end_report"},
+        ],
     }
 
 
