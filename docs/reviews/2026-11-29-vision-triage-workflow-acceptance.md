@@ -1,13 +1,13 @@
-# 视觉事件研判工作流补全 · 集成验收报告（AC2–AC6）
+# 视觉事件研判工作流补全 · 集成验收报告（AC1–AC6）
 
 | 项目 | 内容 |
 |---|---|
 | 验收日期 | 2026-11-29 |
-| 验收范围 | `docs/specs/2026-11-29-vision-triage-workflow-design.md` §6 的 AC2–AC6 |
+| 验收范围 | `docs/specs/2026-11-29-vision-triage-workflow-design.md` §6 的 AC1–AC6 |
 | 被测分支 | `feat/vision-triage-workflow` @ `9740505` |
 | 被测工作流 | 视觉事件研判（演示），workflow id = 4，验收时发布版本 = v2 |
 | 验收方式 | 真实上传视频 → 真实推理 → 真实联动 → operator 人工审批 → 联动重放 |
-| 结论 | **AC2–AC6 全部通过**；存在 1 项已授权的参数偏差与 2 项非阻塞观察项，见 §2、§8 |
+| 结论 | **AC1–AC6 全部通过**；存在 1 项已授权的参数偏差与 2 项非阻塞观察项，见 §2、§8 |
 
 ## 0. 环境与前置
 
@@ -295,10 +295,11 @@ runs with this vision_task_uid: 1 [8]
 
 | 编号 | 断言 | 实测值 | 判定 |
 |---|---|---|---|
+| AC1 | 发布后工作流最新版本节点数 = 7 | 工作流 4，`current_version=2`，版本 2 为 7 节点 / 6 边（2026-11-29T15:51:56Z），`status=published` | 通过（证据见 §1） |
 | AC2 | 自动产生 `trigger_type=event` 运行，`vision_task_uid` 一致 | run 8，event，v2，uid `3402d1b9-…241324`，任务完成后 7 ms 创建 | 通过 |
 | AC3 | trace ≥ 6 个节点 span，`agent` ≥ 2 | 总 span 7；agent 2；非根 span 6 | 通过 |
 | AC4 | 审批后 `succeeded`，`output.markdown` 非空 | succeeded，markdown 160 字符 | 通过 |
 | AC5 | 不审批时停在 `waiting_approval`，approvers 含 operator | waiting_approval，approvers=["operator"]，超时 3600 s | 通过 |
 | AC6 | 同一 `task_uid` 重复触发不产生第二条运行 | 重放 2 次，均返回 run 8；运行总数 8 → 8；该 uid 运行数 = 1 | 通过 |
 
-**总体结论：AC2–AC6 全部通过。** 唯一前提是 §2 记录的 `target_samples=300` 参数偏差（已经控制方授权），该偏差不影响上述五项断言的判定。
+**总体结论：AC1–AC6 全部通过。** AC1 的发布证据（`current_version=2`、7 节点 / 6 边）见 §1；其余五项断言见 §3–§7。唯一前提是 §2 记录的 `target_samples=300` 参数偏差（已经控制方授权），该偏差不影响上述断言的判定。

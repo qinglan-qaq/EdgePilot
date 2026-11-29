@@ -59,9 +59,25 @@ python backend/scripts/seed_users.py
 # 2) 2 节点、4 相机、200 条模拟事件、3 篇知识文档
 python backend/scripts/seed_demo.py
 
-# 3) 演示 Agent/工作流与 Mock LLM 夹具；--run 会触发并审批一次运行
+# 3) 演示 Agent/工作流与 Mock LLM 夹具；--run 会触发并审批一次手工运行，
+#    再自动审批当时待处理的视觉联动运行
 python backend/scripts/seed_workflow_demo.py --run
 ```
+
+### 演示前必读（视觉去重与审批）
+
+- 视觉任务去重键（租户 + 文件 SHA-256 + 模型版本 + 置信度 +
+  `target_samples` + `frame_stride` + 区域）是**永久**的，没有时间窗口。
+  默认参数上传 `vtest.avi` 会命中 2026-11-26 创建的旧任务（run 7 / 工作流
+  v1），不会触发新的视觉事件研判链路。上传时把 `target_samples` 改成非默认
+  值（例如 300），或换一个视频文件，并确认任务详情里的 `created_at` 是本
+  次时间。
+- 新任务完成后会自动创建 `trigger_type = event` 的运行并停在
+  `waiting_approval`；到「运行追踪」找到该运行并点击审批，展示人工闭环。
+  `--run` 会在手工链路验收后自动审批当时待处理的视觉联动运行，适合无人
+  值守；现场演示建议保留手工审批。
+- Mock 报告固定引用事件 #35，与本次任务的事件无关，演示时不要把它当作本次
+  任务的证据。
 
 脚本幂等，可重复执行；模拟事件与截图均带 `simulated`/DEMO 标记，不冒充真实
 检测结果。需要重置密码时：

@@ -4,6 +4,23 @@
 以及真实视频推理、Prompt 版本、工具/模型/Agent 观测与审计。模拟事件与 Mock LLM
 输出均显式标记；视觉框与置信度来自真实 YOLO11n 推理，不使用 Mock 检测结果。
 
+## 演示前必读（视觉去重与审批）
+
+- **不要用默认参数直接重传 `vtest.avi`**：视觉任务去重键（租户 + 文件
+  SHA-256 + 模型版本 + 置信度 + `target_samples` + `frame_stride` + 区域）
+  是**永久**的，没有时间窗口。默认参数会命中 2026-11-26 创建的旧任务
+  （run 7 / 工作流 v1），接口返回既有结果，**新的视觉事件研判链路不会被
+  触发**。上传时把 `target_samples` 改成非默认值（例如 `300`），或换一个
+  视频文件，并确认任务详情里的 `created_at` 是本次时间。
+- **审批要展示人工闭环**：新任务完成后，回到「运行追踪」，找到由该任务
+  触发（`trigger_type = event`，`trigger_payload.vision_task_uid` 与本任务
+  一致）且状态为 `waiting_approval` 的运行，点击「通过」。若希望无人值守，
+  重跑 `seed_workflow_demo.py --run` 会自动审批当时待处理的视觉联动运行；
+  现场演示建议保留手工点击审批这一步。
+- **Mock 报告固定引用事件 #35**：`demo_report` 夹具按种子事件 #35 生成，
+  与本次上传任务的事件无关；演示时不要把报告里的“事件 #35”当作本次任务
+  的证据，只展示链路结构与审批闭环。
+
 ## 0. 准备
 
 ```bash
@@ -30,8 +47,9 @@ cd web && npm run dev
 - API 文档：http://127.0.0.1:8000/docs
 - 账号：`admin@edgepilot.local` / `operator@edgepilot.local` /
   `viewer@edgepilot.local`，密码均为 `SEED_PASSWORD`
-- `seed_workflow_demo.py --run` 会以 operator 触发、审批一次运行，并校验
-  trace；如果不需要预跑，去掉 `--run`。
+- `seed_workflow_demo.py --run` 会以 operator 触发、审批一次手工运行，并校验
+  trace；随后自动审批当前待处理的视觉联动运行（现场演示可去掉 `--run`，
+  改为手工点击审批，见“演示前必读”）。
 
 ## 1. 登录与权限（1 分钟）
 
@@ -85,9 +103,10 @@ cd web && npm run dev
 2. **确认服务**：`GET /api/v1/vision/health` 的 `reachable=true`，推理服务
    `http://127.0.0.1:8001/health` 为 `ok`、`model.load_status=ready`；
    `/vision/models` 能看到 `yolo11n` 的真实版本（`yolo11n-<sha 前 12 位>`）。
-3. **上传**：进入 `/vision/detect`，选择 `vtest.avi`，置信度保持默认 0.25，提交。
-   说明后端先 probe 真实时长/帧率，再按目标帧数抽帧；同文件同参数重复上传会
-   命中幂等任务，不重复推理。
+3. **上传**：进入 `/vision/detect`，选择 `vtest.avi`，置信度保持默认 0.25，
+   **把 `target_samples` 改为 300**（默认 900 会命中旧任务，见“演示前必读”），
+   提交。说明后端先 probe 真实时长/帧率，再按目标帧数抽帧；同文件同参数
+   重复上传会命中幂等任务，不重复推理。
 4. **等待完成**：任务从 `pending` → `running` → `completed`；页面轮询进度。
    若失败，展示真实 `error_code/error_message` 与“重试”，不生成假结果。
 5. **播放与目标框**：在播放器中拖动时间轴，叠加框来自该帧真实检测结果；
@@ -95,10 +114,15 @@ cd web && npm run dev
    不是演示占位图。
 6. **任务详情**：打开 `/vision/records/:taskUid`，查看帧数、检测数、事件数、
    模型版本与耗时；可切到结果过滤（类别/置信度/时间窗）。
-7. **触发研判**：点击“Agent 研判”，展示研判结论与 trace 链接；同任务成功后
+7. **审批联动运行（人工闭环）**：任务完成后，工作流「视觉事件研判（演示）」
+   会自动创建一条 `trigger_type = event` 的运行并停在 `waiting_approval`。
+   回到「运行追踪」，按 `trigger_payload.vision_task_uid` 找到本任务的运行，
+   点击「通过」；审批后 report Agent 生成研判报告。若走 `--run`，脚本会在
+   启动时自动审批当时待处理的视觉联动运行（现场演示仍建议手工点击）。
+8. **触发研判**：点击“Agent 研判”，展示研判结论与 trace 链接；同任务成功后
    复用既有运行。说明研判文本来自 LLM（默认 Mock 夹具），而框来自真实推理，
    两者边界分开讲。
-8. **若视觉服务被停掉**：EdgePilot 其它模块照常可用；`/vision/*` 明确显示
+9. **若视觉服务被停掉**：EdgePilot 其它模块照常可用；`/vision/*` 明确显示
    推理服务不可达/降级，新任务失败并提示重试，已完成任务的记录、事件与视频
    （后端签名流）仍可查询。不要用 Mock 输出替代。
 
