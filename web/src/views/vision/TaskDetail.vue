@@ -471,37 +471,42 @@ onBeforeUnmount(() => {
 
 .task-detail__header {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 12px;
-  padding: 18px 20px;
-  border-radius: 12px;
-  background: #ffffff;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  gap: var(--ep-space-4);
+  margin-bottom: var(--ep-space-3);
+  padding-bottom: var(--ep-space-3);
+  border-bottom: 1px solid var(--ep-rule);
 }
 
 .task-detail__back {
-  color: #2563eb;
-  font-size: 12px;
+  color: var(--ep-focus);
+  font-size: var(--ep-text-xs);
   text-decoration: none;
 }
 
+.task-detail__back:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .task-detail__title {
-  margin: 6px 0 0;
-  color: #111827;
-  font-size: 18px;
+  margin: var(--ep-space-1) 0 0;
+  color: var(--ep-ink);
+  font-size: var(--ep-text-lg);
   font-weight: 600;
+  letter-spacing: var(--ep-tracking-tight);
 }
 
 .task-detail__meta {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
-  margin: 6px 0 0;
-  color: #6b7280;
-  font-size: 12px;
+  gap: var(--ep-space-2);
+  margin: var(--ep-space-1) 0 0;
+  color: var(--ep-ink-3);
+  font-size: var(--ep-text-xs);
 }
 
 .task-detail__mono {
@@ -514,7 +519,8 @@ onBeforeUnmount(() => {
 }
 
 .task-detail__progress {
-  color: #94a3b8;
+  color: var(--ep-ink-4);
+  font-variant-numeric: tabular-nums;
 }
 
 .task-detail__actions {
@@ -534,13 +540,13 @@ onBeforeUnmount(() => {
 }
 
 .task-detail__panel {
-  border-radius: 12px;
+  border-radius: var(--ep-radius-panel);
 }
 
 .task-detail__panel-title {
   margin: 0;
-  color: #111827;
-  font-size: 15px;
+  color: var(--ep-ink);
+  font-size: var(--ep-text-md);
   font-weight: 600;
 }
 

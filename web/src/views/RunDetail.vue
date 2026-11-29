@@ -12,6 +12,7 @@ import {
   type WorkflowRunDetail,
 } from '@/api/runs'
 import AsyncState from '@/components/common/AsyncState.vue'
+import Panel from '@/components/common/Panel.vue'
 import MarkdownBlock from '@/components/common/MarkdownBlock.vue'
 import EvidenceDrawer from '@/components/runs/EvidenceDrawer.vue'
 import RunApprovalCard from '@/components/runs/RunApprovalCard.vue'
@@ -360,10 +361,8 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="run-detail-page">
-    <el-card
+    <Panel
       v-if="invalidId"
-      shadow="never"
-      class="run-detail-page__card"
       data-test="invalid-run-id"
     >
       <el-result icon="error" title="无效的运行 ID" sub-title="路由参数必须是正整数。">
@@ -371,9 +370,9 @@ onBeforeUnmount(() => {
           <el-button type="primary" @click="goBack">返回运行列表</el-button>
         </template>
       </el-result>
-    </el-card>
+    </Panel>
 
-    <el-card v-else shadow="never" class="run-detail-page__card">
+    <Panel v-else>
       <AsyncState :loading="loading" :error="loadError" :empty="false" @retry="load()">
         <div v-if="run" class="run-detail" data-test="run-detail">
           <header class="run-detail__header">
@@ -581,17 +580,13 @@ onBeforeUnmount(() => {
           <EvidenceDrawer v-model="evidenceVisible" :items="evidence" />
         </div>
       </AsyncState>
-    </el-card>
+    </Panel>
   </section>
 </template>
 
 <style scoped>
 .run-detail-page {
   width: 100%;
-}
-
-.run-detail-page__card {
-  border-radius: 12px;
 }
 
 .run-detail {
@@ -607,7 +602,7 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 12px;
   padding-bottom: 12px;
-  border-bottom: 1px solid #eef1f6;
+  border-bottom: 1px solid var(--ep-rule);
 }
 
 .run-detail__heading {
@@ -619,13 +614,14 @@ onBeforeUnmount(() => {
 }
 
 .run-detail__workflow {
-  font-size: 18px;
+  font-size: var(--ep-text-lg);
   font-weight: 600;
+  letter-spacing: var(--ep-tracking-tight);
 }
 
 .run-detail__meta {
-  color: #6b7280;
-  font-size: 12px;
+  color: var(--ep-ink-3);
+  font-size: var(--ep-text-xs);
 }
 
 .run-detail__actions {
@@ -638,9 +634,9 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px 20px;
-  color: #6b7280;
-  font-size: 12px;
+  gap: 6px var(--ep-space-5);
+  color: var(--ep-ink-3);
+  font-size: var(--ep-text-xs);
 }
 
 .run-detail__alert {
@@ -661,9 +657,9 @@ onBeforeUnmount(() => {
 
 .run-detail__section-header h3 {
   margin: 0;
-  font-size: 15px;
+  font-size: var(--ep-text-md);
   font-weight: 600;
-  color: #111827;
+  color: var(--ep-ink);
 }
 
 .run-detail__muted {

@@ -135,42 +135,54 @@ function handleNodeClick(data: SpanNode): void {
   min-width: 0;
 }
 
+/* el-tree 的节点内容默认是固定行高；本组件的内容会在窄栏里换行，
+   必须放开固定高度，否则第二行会压到下一个节点上。 */
+.span-tree :deep(.el-tree-node__content) {
+  height: auto;
+  min-height: 30px;
+  align-items: stretch;
+}
+
+/*
+ * 240px 的侧栏放不下「类型 + 名称 + 状态 + 耗时」一行，
+ * 这里刻意排成两行两列：上行是身份（类型、名称），下行是读数（状态、耗时）。
+ */
 .span-tree__row {
-  display: flex;
-  min-width: 0;
+  display: grid;
   width: 100%;
-  flex-wrap: wrap;
+  min-width: 0;
+  grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
-  gap: 6px;
-  padding: 4px 6px 4px 0;
+  gap: 3px var(--ep-space-2);
+  padding: var(--ep-space-1) var(--ep-space-2) var(--ep-space-1) 0;
 }
 
 .span-tree__row--failed .span-tree__name {
-  color: #b91c1c;
+  color: var(--ep-alert);
 }
 
 .span-tree__type {
-  flex-shrink: 0;
+  justify-self: start;
 }
 
 .span-tree__name {
   min-width: 0;
-  flex: 1 1 60px;
   overflow: hidden;
-  color: #111827;
-  font-size: 13px;
+  color: var(--ep-ink);
+  font-size: var(--ep-text-sm);
   font-weight: 500;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .span-tree__duration {
-  color: #64748b;
-  font-size: 12px;
+  color: var(--ep-ink-3);
+  font-size: var(--ep-text-xs);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
 .span-tree__percent {
-  color: #94a3b8;
+  color: var(--ep-ink-4);
 }
 </style>

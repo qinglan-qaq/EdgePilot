@@ -97,64 +97,61 @@ function handleClick(type: WorkflowNodeType): void {
 
 <style scoped>
 .palette {
-  border-radius: 12px;
+  border-radius: var(--ep-radius-panel);
 }
 
 .palette__header {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--ep-space-2);
 }
 
 .palette__header h3 {
   margin: 0;
-  font-size: 14px;
+  font-size: var(--ep-text-md);
   font-weight: 600;
-  color: #111827;
+  color: var(--ep-ink);
 }
 
 .palette__count {
-  font-size: 12px;
-  color: #9ca3af;
+  font-size: var(--ep-text-xs);
+  color: var(--ep-ink-3);
+  font-variant-numeric: tabular-nums;
 }
 
 .palette__hint {
-  margin: 6px 0 10px;
-  font-size: 12px;
+  margin: var(--ep-space-1) 0 var(--ep-space-3);
+  font-size: var(--ep-text-xs);
   line-height: 1.6;
-  color: #6b7280;
+  color: var(--ep-ink-3);
 }
 
 .palette__list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 0;
   margin: 0;
   padding: 0;
   list-style: none;
+  border-top: 1px solid var(--ep-rule-soft);
 }
 
+/* 调色板是可选清单，不是一组按钮：用发丝线分隔的行，不用圆角卡片 */
 .palette__item {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 9px 10px;
-  border: 1px solid #e5e7eb;
-  border-radius: 10px;
-  background: #fbfcfe;
+  gap: var(--ep-space-2);
+  padding: var(--ep-space-2) 0;
+  border-bottom: 1px solid var(--ep-rule-soft);
+  background: transparent;
   cursor: grab;
   user-select: none;
-  transition:
-    border-color 0.15s ease,
-    box-shadow 0.15s ease,
-    transform 0.15s ease;
+  transition: background-color 0.15s ease;
 }
 
 .palette__item:hover {
-  border-color: #bfdbfe;
-  box-shadow: 0 4px 12px rgba(37, 99, 235, 0.08);
-  transform: translateY(-1px);
+  background: var(--ep-surface-2);
 }
 
 .palette__item:active {
@@ -162,49 +159,47 @@ function handleClick(type: WorkflowNodeType): void {
 }
 
 .palette__item--muted {
-  opacity: 0.55;
+  opacity: 0.5;
   cursor: not-allowed;
-  transform: none;
-  box-shadow: none;
 }
 
 .palette__badge {
   display: inline-flex;
+  flex: none;
+  width: 22px;
+  height: 22px;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
-  border-radius: 8px;
+  border-radius: var(--ep-radius);
   color: #ffffff;
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 700;
-  flex: none;
 }
 
 .palette__text {
   display: flex;
-  flex-direction: column;
   min-width: 0;
+  flex-direction: column;
 }
 
 .palette__text strong {
-  font-size: 13px;
-  font-weight: 600;
-  color: #111827;
+  font-size: var(--ep-text-base);
+  font-weight: 500;
+  color: var(--ep-ink);
 }
 
 .palette__text small {
   overflow: hidden;
+  color: var(--ep-ink-3);
+  font-size: var(--ep-text-xs);
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 11px;
-  color: #9ca3af;
 }
 
 .palette__note {
-  margin: 10px 0 0;
-  font-size: 11px;
+  margin: var(--ep-space-3) 0 0;
+  color: var(--ep-signal-ink);
+  font-size: var(--ep-text-xs);
   line-height: 1.6;
-  color: #b45309;
 }
 </style>

@@ -74,10 +74,18 @@ const PALETTE_GRID_COLUMNS = 2
 const PALETTE_GRID_X = 300
 const PALETTE_GRID_Y = 160
 
+/*
+ * 初始视口固定 1:1，不从 0 缩放自适应。
+ * DSL 里的节点是横向展开的，整图宽度远超画布；自适应会把节点压到 0.4 左右，
+ * 标题全部截断变成缩略图。这里保证节点可读，横向溢出交给平移和小地图。
+ */
+const DEFAULT_VIEWPORT = { x: 24, y: 24, zoom: 1 }
+
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
 const { screenToFlowCoordinate } = useVueFlow()
+
 
 /** 从路由参数读取正整数工作流 id；非法时返回 null。 */
 function readWorkflowId(): number | null {
@@ -654,15 +662,15 @@ defineExpose({
 
 <template>
   <section class="editor-page">
-    <el-card v-if="invalidId" shadow="never" class="editor-page__card" data-test="invalid-workflow-id">
+    <Panel v-if="invalidId" data-test="invalid-workflow-id">
       <el-result icon="error" title="无效的工作流 ID" sub-title="路由参数必须是正整数。">
         <template #extra>
           <el-button type="primary" @click="goBack">返回工作流列表</el-button>
         </template>
       </el-result>
-    </el-card>
+    </Panel>
 
-    <el-card v-else shadow="never" class="editor-page__card">
+    <Panel v-else>
       <AsyncState :loading="loading" :error="loadError" :empty="false" @retry="loadWorkflow()">
         <div v-if="workflow" class="editor">
           <header class="editor__toolbar">
@@ -773,8 +781,7 @@ defineExpose({
                 :is-valid-connection="isValidConnection"
                 :min-zoom="0.3"
                 :max-zoom="2"
-                :default-viewport="{ zoom: 0.85 }"
-                fit-view-on-init
+                :default-viewport="DEFAULT_VIEWPORT"
                 class="editor__flow"
                 @node-click="handleNodeClick"
                 @pane-click="handlePaneClick"
@@ -814,7 +821,7 @@ defineExpose({
           </div>
         </div>
       </AsyncState>
-    </el-card>
+    </Panel>
 
     <el-dialog v-model="runDialogVisible" title="试跑工作流" width="540px">
       <el-alert
@@ -872,10 +879,6 @@ defineExpose({
   width: 100%;
 }
 
-.editor-page__card {
-  border-radius: 12px;
-}
-
 .editor {
   display: flex;
   flex-direction: column;
@@ -888,8 +891,8 @@ defineExpose({
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
-  padding-bottom: 12px;
-  border-bottom: 1px solid #eef1f6;
+  padding-bottom: var(--ep-space-3);
+  border-bottom: 1px solid var(--ep-rule);
 }
 
 .editor__heading {
@@ -902,14 +905,15 @@ defineExpose({
 
 .editor__title {
   margin: 0;
-  font-size: 18px;
+  font-size: var(--ep-text-lg);
   font-weight: 600;
-  color: #111827;
+  letter-spacing: var(--ep-tracking-tight);
+  color: var(--ep-ink);
 }
 
 .editor__meta {
-  font-size: 12px;
-  color: #6b7280;
+  font-size: var(--ep-text-xs);
+  color: var(--ep-ink-3);
 }
 
 .editor__actions {
@@ -929,13 +933,13 @@ defineExpose({
 
 .editor__run-hint {
   margin: 0;
-  font-size: 12px;
-  color: #b45309;
+  font-size: var(--ep-text-xs);
+  color: var(--ep-signal-ink);
 }
 
 .editor__body {
   display: grid;
-  grid-template-columns: 210px minmax(0, 1fr) 350px;
+  grid-template-columns: 190px minmax(0, 1fr) 330px;
   gap: 14px;
   align-items: start;
 }
@@ -948,9 +952,9 @@ defineExpose({
   position: relative;
   height: 640px;
   overflow: hidden;
-  border: 1px solid #e5e7eb;
-  border-radius: 12px;
-  background: #f8fafc;
+  border: 1px solid var(--ep-rule);
+  border-radius: var(--ep-radius-panel);
+  background: var(--ep-surface-2);
 }
 
 .editor__flow {

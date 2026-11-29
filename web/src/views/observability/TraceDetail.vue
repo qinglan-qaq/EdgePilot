@@ -255,12 +255,10 @@ function traceName(): string {
   flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 12px 24px;
-  margin-bottom: 12px;
-  padding: 16px 20px;
-  border-radius: 12px;
-  background: #ffffff;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  gap: var(--ep-space-2) var(--ep-space-5);
+  margin-bottom: var(--ep-space-3);
+  padding-bottom: var(--ep-space-3);
+  border-bottom: 1px solid var(--ep-rule);
 }
 
 .trace-detail__heading {
@@ -277,9 +275,10 @@ function traceName(): string {
 .trace-detail__title {
   margin: 0;
   overflow: hidden;
-  color: #111827;
-  font-size: 18px;
+  color: var(--ep-ink);
+  font-size: var(--ep-text-lg);
   font-weight: 600;
+  letter-spacing: var(--ep-tracking-tight);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -292,7 +291,7 @@ function traceName(): string {
 }
 
 .trace-detail__id {
-  color: #94a3b8;
+  color: var(--ep-ink-4);
   font-family: 'JetBrains Mono', Consolas, monospace;
   font-size: 11px;
   word-break: break-all;
@@ -303,16 +302,17 @@ function traceName(): string {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 16px;
-  color: #475569;
-  font-size: 12px;
+  color: var(--ep-ink-2);
+  font-size: var(--ep-text-xs);
 }
 
 .trace-detail__summary-item strong {
-  color: #111827;
+  color: var(--ep-ink);
+  font-weight: 600;
 }
 
 .trace-detail__note {
-  color: #b45309;
+  color: var(--ep-signal-ink);
 }
 
 .trace-detail__grid {
@@ -321,17 +321,18 @@ function traceName(): string {
      这里收窄左右栏并让中栏吃剩余空间，三栏在常见桌面宽度下都能完整显示。 */
   grid-template-columns: 240px minmax(220px, 1fr) 330px;
   align-items: start;
-  gap: 12px;
-  padding: 12px;
-  border-radius: 12px;
-  background: #ffffff;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  gap: var(--ep-space-3);
+  padding: var(--ep-space-3);
+  border: 1px solid var(--ep-rule);
+  border-radius: var(--ep-radius-panel);
+  background: var(--ep-surface);
+  box-shadow: var(--ep-shadow-1);
 }
 
 .trace-detail__pane-title {
-  margin: 0 0 8px;
-  color: #111827;
-  font-size: 13px;
+  margin: 0 0 var(--ep-space-2);
+  color: var(--ep-ink);
+  font-size: var(--ep-text-base);
   font-weight: 600;
 }
 
@@ -349,8 +350,8 @@ function traceName(): string {
 
 .trace-detail__empty-hint {
   margin: 0;
-  color: #6b7280;
-  font-size: 13px;
+  color: var(--ep-ink-2);
+  font-size: var(--ep-text-sm);
   line-height: 1.7;
 }
 

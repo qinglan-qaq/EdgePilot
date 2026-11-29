@@ -79,62 +79,64 @@ function errorSummary(error: string | null): string {
 .node-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  /* 列表项之间用发丝线分隔，而不是各自成卡：节点属于同一序列 */
+  gap: 0;
   margin: 0;
   padding: 0;
   list-style: none;
+  border-top: 1px solid var(--ep-rule-soft);
 }
 
 .node-list__item {
-  padding: 10px 12px;
-  border: 1px solid #e5e7eb;
-  border-radius: 10px;
-  background: #ffffff;
+  padding: var(--ep-space-3);
+  border-bottom: 1px solid var(--ep-rule-soft);
+  background: transparent;
   cursor: pointer;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  transition: background-color 0.15s ease;
 }
 
 .node-list__item:hover {
-  border-color: #bfdbfe;
+  background: var(--ep-surface-2);
 }
 
 .node-list__item--active {
-  border-color: #3b82f6;
-  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.12);
+  background: var(--ep-surface-2);
+  box-shadow: inset 2px 0 0 var(--ep-ink);
 }
 
 .node-list__row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: var(--ep-space-2);
 }
 
 .node-list__id {
   font-family: 'JetBrains Mono', Consolas, monospace;
-  font-size: 13px;
+  font-size: var(--ep-text-base);
   font-weight: 600;
-  color: #111827;
+  color: var(--ep-ink);
 }
 
 .node-list__attempt,
 .node-list__duration,
 .node-list__meta {
-  color: #94a3b8;
-  font-size: 12px;
+  color: var(--ep-ink-3);
+  font-size: var(--ep-text-xs);
 }
 
 .node-list__meta {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px 16px;
-  margin-top: 6px;
+  gap: 2px var(--ep-space-4);
+  margin-top: var(--ep-space-1);
+  font-variant-numeric: tabular-nums;
 }
 
 .node-list__error {
-  margin: 6px 0 0;
-  color: #dc2626;
-  font-size: 12px;
+  margin: var(--ep-space-1) 0 0;
+  color: var(--ep-alert);
+  font-size: var(--ep-text-xs);
   line-height: 1.6;
 }
 </style>
