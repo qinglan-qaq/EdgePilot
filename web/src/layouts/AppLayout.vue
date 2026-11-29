@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, type Component } from 'vue'
+import { computed, onBeforeUnmount, ref, type Component } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import {
@@ -17,6 +17,7 @@ import {
 } from '@element-plus/icons-vue'
 
 import type { UserRole } from '@/api/http'
+import BrandMark from '@/components/common/BrandMark.vue'
 import { canAccessRoles } from '@/router/access'
 import { useAuthStore } from '@/stores/auth'
 
@@ -38,6 +39,35 @@ const auth = useAuthStore()
 
 const loggingOut = ref(false)
 
+/**
+ * 侧边栏形态按可用宽度切换：
+ * ≥1280px 展开为带文字的 208px 导航；更窄则收成 64px 图标轨，
+ * 把宽度让给数据区。断点用 matchMedia 而不是 resize 事件，
+ * 只在跨越阈值时触发一次。
+ */
+const EXPAND_QUERY = '(min-width: 1280px)'
+const mql =
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia(EXPAND_QUERY)
+    : null
+
+const navExpanded = ref(mql?.matches ?? false)
+
+function syncNavExpanded(event: MediaQueryListEvent | MediaQueryList): void {
+  navExpanded.value = event.matches
+}
+
+if (mql) {
+  if (typeof mql.addEventListener === 'function') {
+    mql.addEventListener('change', syncNavExpanded)
+    onBeforeUnmount(() => mql.removeEventListener('change', syncNavExpanded))
+  } else if (typeof mql.addListener === 'function') {
+    // 老版 Safari 只有 addListener
+    mql.addListener(syncNavExpanded)
+    onBeforeUnmount(() => mql.removeListener(syncNavExpanded))
+  }
+}
+
 const iconMap: Record<string, Component> = {
   dashboard: Odometer,
   agents: Avatar,
@@ -56,12 +86,6 @@ const roleLabels: Record<UserRole, string> = {
   viewer: '查看者',
   operator: '操作员',
   admin: '管理员',
-}
-
-const roleTagTypes: Record<UserRole, 'info' | 'warning' | 'danger'> = {
-  viewer: 'info',
-  operator: 'warning',
-  admin: 'danger',
 }
 
 const navItems = computed<NavItem[]>(() => {
@@ -103,11 +127,21 @@ const navItems = computed<NavItem[]>(() => {
 
 const activeMenu = computed(() => route.meta.activeMenu ?? route.path)
 const pageTitle = computed(() => route.meta.title ?? 'EdgePilot')
+
+/** 顶栏只交代“在哪个模块”，页面标题留给各页自己的 PageHeader。 */
+const moduleLabel = computed(() => {
+  const matched = navItems.value
+    .filter(
+      (item) => route.path === item.path || route.path.startsWith(`${item.path}/`),
+    )
+    .sort((left, right) => right.path.length - left.path.length)
+  return matched[0]?.title ?? pageTitle.value
+})
+
 const displayName = computed(
   () => auth.user?.display_name?.trim() || auth.user?.email || '未登录用户',
 )
 const roleLabel = computed(() => (auth.role ? roleLabels[auth.role] : '未知角色'))
-const roleTagType = computed(() => (auth.role ? roleTagTypes[auth.role] : 'info'))
 
 /**
  * 退出登录：清本地状态后回到登录页。
@@ -131,17 +165,24 @@ async function handleLogout(): Promise<void> {
 </script>
 
 <template>
-  <el-container class="app-shell">
-    <el-aside class="app-aside" width="224px">
-      <div class="app-brand">
-        <span class="app-brand__mark">EP</span>
-        <div>
-          <p class="app-brand__name">EdgePilot</p>
-          <p class="app-brand__desc">边缘智能运维</p>
-        </div>
-      </div>
+  <div class="app-shell">
+    <nav
+      class="app-rail"
+      :class="{ 'app-rail--expanded': navExpanded }"
+      aria-label="主导航"
+    >
+      <RouterLink class="app-rail__brand" to="/" aria-label="EdgePilot 首页">
+        <BrandMark :size="22" />
+        <span v-if="navExpanded" class="app-rail__wordmark">EdgePilot</span>
+      </RouterLink>
 
-      <el-menu :default-active="activeMenu" router class="app-menu">
+      <el-menu
+        :default-active="activeMenu"
+        :collapse="!navExpanded"
+        :collapse-transition="false"
+        router
+        class="app-rail__menu"
+      >
         <template v-for="item in navItems" :key="item.path">
           <el-sub-menu v-if="item.children?.length" :index="item.path">
             <template #title>
@@ -153,169 +194,267 @@ async function handleLogout(): Promise<void> {
               :key="child.path"
               :index="child.path"
             >
-              <span>{{ child.title }}</span>
+              {{ child.title }}
             </el-menu-item>
           </el-sub-menu>
 
           <el-menu-item v-else :index="item.path">
             <el-icon v-if="item.icon"><component :is="item.icon" /></el-icon>
-            <span>{{ item.title }}</span>
+            <template #title>{{ item.title }}</template>
           </el-menu-item>
         </template>
       </el-menu>
+    </nav>
 
-      <div class="app-aside__footer">控制台</div>
-    </el-aside>
+    <div class="app-body">
+      <header class="app-bar">
+        <span class="app-bar__context">{{ moduleLabel }}</span>
 
-    <el-container class="app-body">
-      <el-header class="app-header" height="64px">
-        <div class="app-header__title">
-          <span class="app-header__kicker">EdgePilot</span>
-          <h1>{{ pageTitle }}</h1>
+        <div class="app-bar__user">
+          <span class="app-bar__role">{{ roleLabel }}</span>
+          <span class="app-bar__name" :title="displayName">{{ displayName }}</span>
+          <span class="app-bar__sep" aria-hidden="true"></span>
+          <el-button class="app-bar__logout" text :loading="loggingOut" @click="handleLogout">
+            退出登录
+          </el-button>
         </div>
+      </header>
 
-        <div class="app-header__user">
-          <el-tag :type="roleTagType" effect="light" size="small">{{ roleLabel }}</el-tag>
-          <span class="app-header__name">{{ displayName }}</span>
-          <el-divider direction="vertical" />
-          <el-button text :loading="loggingOut" @click="handleLogout">退出登录</el-button>
-        </div>
-      </el-header>
-
-      <el-main class="app-main">
+      <main class="app-main">
         <router-view />
-      </el-main>
-    </el-container>
-  </el-container>
+      </main>
+    </div>
+  </div>
 </template>
 
 <style scoped>
 .app-shell {
+  display: flex;
+  /* 不再写死 1024：窄屏时靠栅格回流，而非横向滚动条 */
   height: 100%;
-  background: #f3f5f9;
+  background-color: var(--ep-bench);
 }
 
-.app-aside {
+/* ---- 侧边导航：宽屏 208px 带文字，窄屏 64px 图标轨 ---------------- */
+
+.app-rail {
   display: flex;
+  width: var(--ep-rail-width);
+  flex-shrink: 0;
   flex-direction: column;
-  background: linear-gradient(180deg, #0b1526 0%, #0f1d33 100%);
-  color: #e2e8f0;
+  overflow: hidden;
+  border-right: 1px solid var(--ep-rule);
+  background: var(--ep-surface);
+  transition: width 0.18s ease;
 }
 
-.app-brand {
+.app-rail--expanded {
+  width: 208px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-rail {
+    transition: none;
+  }
+}
+
+.app-rail__brand {
   display: flex;
+  width: 100%;
+  height: 56px;
+  flex-shrink: 0;
   align-items: center;
   gap: 10px;
-  padding: 20px 18px;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+  padding: 0 21px;
+  border-bottom: 1px solid var(--ep-rule-soft);
+  color: var(--ep-ink);
 }
 
-.app-brand__mark {
-  display: inline-flex;
-  width: 36px;
-  height: 36px;
-  align-items: center;
-  justify-content: center;
-  border-radius: 10px;
-  background: linear-gradient(135deg, #3b82f6, #06b6d4);
-  color: #ffffff;
-  font-size: 13px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
+.app-rail__wordmark {
+  overflow: hidden;
+  color: var(--ep-ink);
+  font-size: var(--ep-text-md);
+  font-weight: 600;
+  letter-spacing: var(--ep-tracking-tight);
+  white-space: nowrap;
 }
 
-.app-brand__name {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 700;
-  color: #f8fafc;
+.app-rail__brand :deep(.brand-mark) {
+  transition: color 0.15s ease;
 }
 
-.app-brand__desc {
-  margin: 2px 0 0;
-  font-size: 11px;
-  color: rgba(226, 232, 240, 0.6);
+.app-rail__brand:hover :deep(.brand-mark) {
+  color: var(--ep-focus);
 }
 
-.app-menu {
+.app-rail__menu {
+  width: 100%;
   flex: 1;
-  padding: 10px 8px;
+  overflow-x: hidden;
+  overflow-y: auto;
   border-right: none;
   background: transparent;
 }
 
-.app-menu :deep(.el-menu-item) {
+.app-rail__menu :deep(.el-menu-item),
+.app-rail__menu :deep(.el-sub-menu__title) {
+  position: relative;
   height: 44px;
-  margin-bottom: 4px;
-  border-radius: 8px;
-  color: rgba(226, 232, 240, 0.76);
+  padding: 0 21px !important;
+  color: var(--ep-ink-2);
 }
 
-.app-menu :deep(.el-menu-item:hover) {
-  background: rgba(59, 130, 246, 0.14);
-  color: #f8fafc;
+/* 折叠态：图标居中，文字交给 el-tooltip 浮层 */
+.app-rail:not(.app-rail--expanded) .app-rail__menu :deep(.el-menu-item),
+.app-rail:not(.app-rail--expanded) .app-rail__menu :deep(.el-sub-menu__title) {
+  padding: 0 !important;
+  justify-content: center;
 }
 
-.app-menu :deep(.el-menu-item.is-active) {
-  background: rgba(59, 130, 246, 0.24);
-  color: #ffffff;
-  font-weight: 600;
+.app-rail__menu :deep(.el-menu-item:hover),
+.app-rail__menu :deep(.el-sub-menu__title:hover) {
+  background: var(--ep-surface-2);
+  color: var(--ep-ink);
 }
 
-.app-aside__footer {
-  padding: 14px 18px;
-  border-top: 1px solid rgba(148, 163, 184, 0.14);
-  color: rgba(226, 232, 240, 0.42);
-  font-size: 11px;
-  letter-spacing: 0.08em;
+.app-rail__menu :deep(.el-menu-item.is-active) {
+  background: var(--ep-surface-2);
+  color: var(--ep-ink);
+  font-weight: 500;
 }
+
+/* 选中态用 2px 墨条标记，不用整块高亮色 */
+.app-rail__menu :deep(.el-menu-item.is-active)::before {
+  content: '';
+  position: absolute;
+  top: 10px;
+  bottom: 10px;
+  left: 0;
+  width: 2px;
+  background: var(--ep-ink);
+}
+
+.app-rail__menu :deep(.el-menu-item .el-icon),
+.app-rail__menu :deep(.el-sub-menu__title .el-icon) {
+  margin-right: 10px;
+  font-size: 18px;
+}
+
+.app-rail:not(.app-rail--expanded)
+  .app-rail__menu
+  :deep(.el-menu-item .el-icon),
+.app-rail:not(.app-rail--expanded)
+  .app-rail__menu
+  :deep(.el-sub-menu__title .el-icon) {
+  margin: 0;
+}
+
+/* 子菜单内的叶子项：展开态缩进，折叠态由浮层承载 */
+.app-rail__menu :deep(.el-menu--inline) {
+  background: transparent;
+}
+
+.app-rail__menu :deep(.el-sub-menu .el-menu-item) {
+  padding-left: 49px !important;
+  color: var(--ep-ink-3);
+  font-size: var(--ep-text-sm);
+}
+
+.app-rail__menu :deep(.el-sub-menu.is-active > .el-sub-menu__title) {
+  color: var(--ep-ink);
+}
+
+/* ---- 顶栏：只交代模块上下文与账号 --------------------------------- */
 
 .app-body {
+  display: flex;
   min-width: 0;
+  flex: 1;
+  flex-direction: column;
 }
 
-.app-header {
+.app-bar {
   display: flex;
+  height: var(--ep-header-height);
+  flex-shrink: 0;
   align-items: center;
   justify-content: space-between;
-  gap: 24px;
-  border-bottom: 1px solid #e5e9f2;
-  background: #ffffff;
+  gap: var(--ep-space-4);
+  padding: 0 clamp(var(--ep-space-3), 1.6vw, var(--ep-space-5));
+  border-bottom: 1px solid var(--ep-rule);
+  background: var(--ep-surface);
 }
 
-.app-header__kicker {
-  display: block;
-  color: #93a1b5;
-  font-size: 11px;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-}
-
-.app-header__title h1 {
-  margin: 2px 0 0;
-  font-size: 18px;
-  font-weight: 600;
-  color: #111827;
-}
-
-.app-header__user {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  color: #334155;
-}
-
-.app-header__name {
-  max-width: 220px;
+.app-bar__context {
   overflow: hidden;
+  color: var(--ep-ink-2);
+  font-size: var(--ep-text-sm);
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 13px;
-  color: #475569;
+}
+
+.app-bar__user {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: var(--ep-space-2);
+  color: var(--ep-ink-2);
+  font-size: var(--ep-text-sm);
+}
+
+.app-bar__role {
+  color: var(--ep-ink-3);
+}
+
+.app-bar__name {
+  max-width: 220px;
+  overflow: hidden;
+  color: var(--ep-ink);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.app-bar__sep {
+  width: 1px;
+  height: 14px;
+  background: var(--ep-rule);
+}
+
+.app-bar__logout {
+  color: var(--ep-ink-2);
+  font-size: var(--ep-text-sm);
 }
 
 .app-main {
-  padding: 24px;
+  min-width: 0;
+  flex: 1;
+  padding: var(--ep-main-pad);
   overflow: auto;
+  /* 内容区是独立的一块面：比页头色带更浅，并承载点阵 */
+  background-color: var(--ep-canvas);
+  background-image: radial-gradient(
+    circle,
+    var(--ep-dot) var(--ep-dot-radius),
+    transparent var(--ep-dot-radius)
+  );
+  background-size: var(--ep-dot-size) var(--ep-dot-size);
+}
+
+/* 窄屏：顶栏让出空间，账号只留姓名首段 */
+@media (max-width: 720px) {
+  .app-bar__role,
+  .app-bar__sep {
+    display: none;
+  }
+
+  .app-bar__name {
+    max-width: 132px;
+  }
+}
+
+@media (max-width: 520px) {
+  .app-bar__name {
+    display: none;
+  }
 }
 </style>

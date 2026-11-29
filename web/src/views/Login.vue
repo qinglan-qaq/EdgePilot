@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { type FormInstance, type FormRules } from 'element-plus'
 
 import { ApiError } from '@/api/http'
+import BrandMark from '@/components/common/BrandMark.vue'
 import { sanitizeRedirect } from '@/router/redirect'
 import { useAuthStore } from '@/stores/auth'
 
@@ -73,23 +74,28 @@ async function handleSubmit(): Promise<void> {
 </script>
 
 <template>
-  <div class="login-page">
-    <section class="login-panel">
-      <div class="login-brand">
-        <span class="login-brand__mark">EP</span>
-        <div>
-          <p class="login-brand__name">EdgePilot</p>
-          <p class="login-brand__desc">边缘智能运维平台</p>
-        </div>
-      </div>
+  <div class="login">
+    <div class="login-stage">
+      <section class="login-ident">
+        <BrandMark :size="44" />
 
-      <el-card class="login-card" shadow="never">
-        <h1 class="login-card__title">登录</h1>
-        <p class="login-card__subtitle">使用你的 EdgePilot 账号进入控制台</p>
+        <h1 class="login-wordmark">EdgePilot</h1>
+        <p class="login-tagline">边缘智能运维平台</p>
+
+        <div class="login-rule" role="presentation"></div>
+
+        <p class="login-note">
+          统一管理边缘节点、视频识别任务与 Agent 工作流；数据全部来自本地部署服务。
+        </p>
+      </section>
+
+      <section class="login-panel">
+        <h2 class="login-title">登录</h2>
+        <p class="login-hint">使用分配的账号进入控制台。</p>
 
         <el-alert
           v-if="errorMessage"
-          class="login-card__alert"
+          class="login-alert"
           :title="errorMessage"
           type="error"
           :closable="false"
@@ -127,7 +133,7 @@ async function handleSubmit(): Promise<void> {
           </el-form-item>
 
           <el-button
-            class="login-card__submit"
+            class="login-submit"
             type="primary"
             native-type="submit"
             :loading="submitting"
@@ -135,99 +141,118 @@ async function handleSubmit(): Promise<void> {
             {{ submitting ? '登录中…' : '登录' }}
           </el-button>
         </el-form>
-      </el-card>
-
-      <p class="login-footer">EdgePilot · 边缘视觉与智能体协同</p>
-    </section>
+      </section>
+    </div>
   </div>
 </template>
 
 <style scoped>
-.login-page {
+.login {
   display: flex;
   min-height: 100%;
   align-items: center;
   justify-content: center;
-  padding: 48px 24px;
-  background:
-    radial-gradient(circle at 18% 20%, rgba(37, 99, 235, 0.18), transparent 42%),
-    radial-gradient(circle at 82% 76%, rgba(14, 165, 233, 0.14), transparent 40%),
-    linear-gradient(145deg, #0b1220 0%, #111c30 52%, #0f2135 100%);
+  padding: 48px 32px;
+  background-color: var(--ep-canvas);
+  background-image: radial-gradient(
+    circle,
+    var(--ep-dot) var(--ep-dot-radius),
+    transparent var(--ep-dot-radius)
+  );
+  background-size: var(--ep-dot-size) var(--ep-dot-size);
 }
 
+/* 瑞士式非对称栅格：字号与留白承担层级，右侧表单只有一列宽 */
+.login-stage {
+  display: grid;
+  width: 100%;
+  max-width: 940px;
+  grid-template-columns: minmax(0, 1fr) 392px;
+  align-items: center;
+  gap: 72px;
+}
+
+.login-ident {
+  min-width: 0;
+  padding-bottom: 6px;
+}
+
+.login-wordmark {
+  margin: var(--ep-space-5) 0 0;
+  color: var(--ep-ink);
+  font-size: var(--ep-text-2xl);
+  font-weight: 600;
+  letter-spacing: -0.035em;
+  line-height: 1.05;
+}
+
+.login-tagline {
+  margin: var(--ep-space-2) 0 0;
+  color: var(--ep-ink-2);
+  font-size: var(--ep-text-md);
+  letter-spacing: var(--ep-tracking-wide);
+}
+
+.login-rule {
+  width: 64px;
+  height: 2px;
+  margin: var(--ep-space-5) 0;
+  background: var(--ep-ink);
+}
+
+.login-note {
+  max-width: 34ch;
+  margin: 0;
+  color: var(--ep-ink-3);
+  font-size: var(--ep-text-sm);
+  line-height: 1.65;
+}
+
+/* 面板：2px 圆角 + 一层薄阴影，浮在工作面上但仍是一块硬板 */
 .login-panel {
   width: 100%;
-  max-width: 420px;
+  padding: var(--ep-space-5);
+  border: 1px solid var(--ep-rule);
+  border-radius: var(--ep-radius-panel);
+  background: var(--ep-surface);
+  box-shadow: var(--ep-shadow-2);
 }
 
-.login-brand {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 24px;
-  color: #e5edff;
-}
-
-.login-brand__mark {
-  display: inline-flex;
-  width: 44px;
-  height: 44px;
-  align-items: center;
-  justify-content: center;
-  border-radius: 12px;
-  background: linear-gradient(135deg, #3b82f6, #06b6d4);
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  color: #ffffff;
-  font-size: 15px;
-}
-
-.login-brand__name {
+.login-title {
   margin: 0;
-  font-size: 18px;
-  font-weight: 700;
-  letter-spacing: 0.02em;
+  color: var(--ep-ink);
+  font-size: var(--ep-text-lg);
+  font-weight: 600;
+  letter-spacing: var(--ep-tracking-tight);
+  line-height: var(--ep-leading-tight);
 }
 
-.login-brand__desc {
-  margin: 2px 0 0;
-  font-size: 12px;
-  color: rgba(226, 232, 240, 0.72);
+.login-hint {
+  margin: 4px 0 var(--ep-space-5);
+  color: var(--ep-ink-2);
+  font-size: var(--ep-text-sm);
 }
 
-.login-card {
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: 16px;
-  background: rgba(255, 255, 255, 0.98);
+.login-alert {
+  margin-bottom: var(--ep-space-4);
 }
 
-.login-card__title {
-  margin: 0;
-  font-size: 24px;
-  font-weight: 700;
-  color: #0f172a;
-}
-
-.login-card__subtitle {
-  margin: 6px 0 24px;
-  color: #6b7280;
-  font-size: 13px;
-}
-
-.login-card__alert {
-  margin-bottom: 18px;
-}
-
-.login-card__submit {
+.login-submit {
   width: 100%;
-  margin-top: 4px;
-  height: 40px;
+  height: 38px;
+  margin-top: var(--ep-space-1);
 }
 
-.login-footer {
-  margin: 20px 0 0;
-  text-align: center;
-  color: rgba(226, 232, 240, 0.62);
-  font-size: 12px;
+@media (max-width: 900px) {
+  .login-stage {
+    max-width: 420px;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--ep-space-5);
+  }
+
+  .login-wordmark {
+    font-size: var(--ep-text-xl);
+    margin-top: var(--ep-space-4);
+  }
 }
 </style>
