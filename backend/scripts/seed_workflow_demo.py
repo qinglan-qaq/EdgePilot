@@ -10,7 +10,10 @@
     SEED_PASSWORD='...' python scripts/seed_workflow_demo.py --run
 
 ``--run`` 会以 operator 身份触发、等待审批、以 operator 审批，并校验运行
-输出、节点状态与观测 trace。需要 API、Celery worker 与 Postgres 均已启动。
+输出、节点状态与观测 trace；随后自动审批当前待处理的视觉联动运行（
+``trigger_type=event`` 且 ``trigger_payload`` 含 ``vision_task_uid``），
+避免无人值守时停在 ``waiting_approval`` 直到过期失败。需要 API、Celery
+worker 与 Postgres 均已启动。
 """
 
 from __future__ import annotations
@@ -45,6 +48,7 @@ VISION_TRIGGER_WORKFLOW_DESCRIPTION = (
 )
 
 TERMINAL_RUN_STATUSES = frozenset({"succeeded", "failed", "timeout", "cancelled"})
+AUTO_APPROVAL_COMMENT = "演示自动审批：视觉联动运行"
 
 
 class DemoError(RuntimeError):
@@ -499,6 +503,47 @@ async def _run_chain(operator: Api, admin: Api, workflow_id: int) -> dict:
     }
 
 
+def select_pending_vision_runs(runs: list[dict]) -> list[dict]:
+    """从运行列表中挑出等待审批的视觉联动运行。
+
+    判定条件：``status == "waiting_approval"``、``trigger_type == "event"``，
+    且 ``trigger_payload`` 是含 ``vision_task_uid`` 的对象。手工运行即使伪造
+    同名 payload 也不会被自动审批。
+    """
+    selected: list[dict] = []
+    for run in runs:
+        if run.get("status") != "waiting_approval":
+            continue
+        if run.get("trigger_type") != "event":
+            continue
+        payload = run.get("trigger_payload")
+        if not isinstance(payload, dict) or not payload.get("vision_task_uid"):
+            continue
+        selected.append(run)
+    return selected
+
+
+async def _approve_pending_vision_runs(operator: Api, admin: Api) -> dict:
+    """自动审批当前待处理的视觉联动运行，返回已审批的 run id。
+
+    列表用 admin 读取（与演示脚本的管理员视角一致），审批用 operator，
+    满足工作流 ``approvers = ["operator"]``。只处理第一页，不等待运行终态，
+    避免无人值守时长时间阻塞；后续进度可在「运行追踪」观察。
+    """
+    page = await admin.request("GET", "/runs", params={"page": 1, "size": 20})
+    items = page.get("items") if isinstance(page, dict) else None
+    approved: list[int] = []
+    for run in select_pending_vision_runs(items or []):
+        run_id = int(run["id"])
+        await operator.request(
+            "POST",
+            f"/runs/{run_id}/approve",
+            json={"comment": AUTO_APPROVAL_COMMENT},
+        )
+        approved.append(run_id)
+    return {"approved": approved}
+
+
 # --------------------------------------------------------------------- main
 
 
@@ -592,7 +637,12 @@ async def _main(args: argparse.Namespace) -> dict:
             "event": event_meta,
         }
         if args.run:
-            result["run"] = await _run_chain(operator, admin, workflow_id)
+            result["run"] = {
+                "manual_chain": await _run_chain(operator, admin, workflow_id),
+                "vision_runs_approved": (
+                    await _approve_pending_vision_runs(operator, admin)
+                )["approved"],
+            }
         return result
 
 
@@ -601,7 +651,11 @@ def main() -> int:
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
     parser.add_argument("--fixture-dir", type=Path, default=DEFAULT_FIXTURE_DIR)
     parser.add_argument("--event-id", type=int, default=None)
-    parser.add_argument("--run", action="store_true", help="触发并审批一次运行")
+    parser.add_argument(
+        "--run",
+        action="store_true",
+        help="触发并审批一次手工运行，再自动审批待处理的视觉联动运行",
+    )
     args = parser.parse_args()
     try:
         result = asyncio.run(_main(args))

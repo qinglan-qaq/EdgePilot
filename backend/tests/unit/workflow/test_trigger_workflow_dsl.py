@@ -38,6 +38,12 @@ def test_trigger_dsl_is_full_chain() -> None:
     assert sum(1 for node in dsl["nodes"] if node["type"] == "agent") == 2
     assert nodes["vision"]["agent"] == "demo-vision"
     assert nodes["report"]["agent"] == "demo-report"
+    # spec §4.2：vision 透传整份 $input，report 显式映射 input/vision。
+    assert "input_map" not in nodes["vision"]
+    assert nodes["report"]["input_map"] == {
+        "input": "$input",
+        "vision": "$vision.output",
+    }
     assert nodes["approval"]["approvers"] == ["operator"]
     assert nodes["approval"]["timeout_ms"] == 3_600_000
     assert nodes["condition"]["expression"] == "$vision.output.summary != ''"
