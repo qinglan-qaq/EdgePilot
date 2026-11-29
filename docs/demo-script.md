@@ -72,7 +72,7 @@ cd web && npm run dev
 1. 点击「试跑/运行」，输入任务（默认即可），运行进入 `pending/running`。
 2. 运行停在 approval 节点，状态为 `waiting_approval`。
 3. 切到 operator 账号（或使用 `seed_workflow_demo.py --run` 已完成的运行），
-   在「运行追踪」打开运行详情，点击「通过」。
+   在「运行追踪」打开运行详情，点击「批准」。
 4. Celery worker 恢复执行，report Agent 生成 Markdown 报告；运行变为
    `succeeded`。
 5. 运行详情中查看：
