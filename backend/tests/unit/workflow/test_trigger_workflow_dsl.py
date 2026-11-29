@@ -89,7 +89,14 @@ class FakeApi:
         params: dict | None = None,
     ) -> Any:
         if method == "GET" and path == "/workflows":
-            return {"items": [self.workflow] if self.workflow else []}
+            # 真实列表接口返回 WorkflowListItem，不含 dsl；这里同样投影掉，
+            # 避免 _ensure_workflow 误用列表项里的 dsl 比对时静默通过。
+            items = (
+                [{"id": self.workflow["id"], "name": self.workflow["name"]}]
+                if self.workflow
+                else []
+            )
+            return {"items": items}
         if method == "POST" and path == "/workflows":
             assert json is not None
             self.workflow = {"id": 1, "name": json["name"], "dsl": json["dsl"]}
@@ -117,11 +124,14 @@ async def test_publish_is_idempotent_for_same_dsl() -> None:
     api = FakeApi()
     dsl = module._trigger_workflow_dsl()
 
-    await module._ensure_workflow(api, "视觉事件研判（演示）", "说明", dsl)
+    _, created = await module._ensure_workflow(
+        api, "视觉事件研判（演示）", "说明", dsl
+    )
     _, published_again = await module._ensure_workflow(
         api, "视觉事件研判（演示）", "说明", dsl
     )
 
+    assert created is True
     assert published_again is False
     assert len(api.versions) == 1
 
@@ -133,6 +143,12 @@ async def test_changed_dsl_publishes_new_version() -> None:
 
     await module._ensure_workflow(api, "视觉事件研判（演示）", "说明", dsl)
     changed = {**dsl, "edges": dsl["edges"][:-1]}
-    await module._ensure_workflow(api, "视觉事件研判（演示）", "说明", changed)
+    _, published_again = await module._ensure_workflow(
+        api, "视觉事件研判（演示）", "说明", changed
+    )
 
+    assert published_again is True
     assert len(api.versions) == 2
+    # 版本数与工作流本体都要携带新 DSL；只数版本会漏掉"发布旧 DSL"。
+    assert api.versions[-1]["dsl"] == changed
+    assert api.workflow is not None and api.workflow["dsl"] == changed
