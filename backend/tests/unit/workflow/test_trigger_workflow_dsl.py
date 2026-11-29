@@ -1,11 +1,12 @@
-"""视觉事件研判触发工作流的 DSL 结构与校验器测试。
+"""视觉事件研判触发工作流的 DSL 结构、校验器与发布幂等测试。
 
 覆盖 spec：docs/specs/2026-11-29-vision-triage-workflow-design.md
 
-用例只读 ``scripts/seed_workflow_demo.py`` 里的 DSL 构造函数与描述常量，
-不启动 HTTP 服务、不直接访问数据库；但 ``tests/conftest.py`` 的 session 级
-autouse ``migrated_db`` 仍会连接测试库，所以导入本文件即需要 Postgres。
-发布幂等性由后续任务的用例补充。
+用例读取 ``scripts/seed_workflow_demo.py`` 里的 DSL 构造函数与描述常量，
+用真实校验器检查 DSL，并用 ``FakeApi`` 驱动 ``_ensure_workflow`` 验证发布
+幂等：首次创建即发布，DSL 未变时不重复发布，DSL 变化时发布新版本。
+测试不启动 HTTP 服务、不直接访问数据库；但 ``tests/conftest.py`` 的 session
+级 autouse ``migrated_db`` 仍会连接测试库，所以导入本文件即需要 Postgres。
 """
 
 from __future__ import annotations
@@ -62,10 +63,76 @@ def test_trigger_dsl_passes_validator() -> None:
 
 
 def test_trigger_workflow_description_names_real_chain() -> None:
-    """描述会经 ``_ensure_workflow`` 的 PATCH 写进 UI，必须反映真实链路。"""
+    """描述必须反映真实链路：创建时随 POST 写入，仅在 DSL 变化时才经 PATCH 更新。"""
     description = load_seed_module().VISION_TRIGGER_WORKFLOW_DESCRIPTION
 
     assert "分析" in description
-    assert "审批" in description
-    assert "报告" in description
+    assert "条件" in description
+    # 正向断言完整链路，而不是裸"审批"，避免"无需审批"这类否定表述被误判为通过。
+    assert "分析 → 条件 → 审批 → 报告" in description
     assert "直达结束" not in description
+
+
+class FakeApi:
+    """只实现 _ensure_workflow 用到的路由，记录发布次数。"""
+
+    def __init__(self) -> None:
+        self.workflow: dict | None = None
+        self.versions: list[dict] = []
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: dict | None = None,
+        params: dict | None = None,
+    ) -> Any:
+        if method == "GET" and path == "/workflows":
+            return {"items": [self.workflow] if self.workflow else []}
+        if method == "POST" and path == "/workflows":
+            assert json is not None
+            self.workflow = {"id": 1, "name": json["name"], "dsl": json["dsl"]}
+            return dict(self.workflow)
+        if method == "GET" and path == "/workflows/1":
+            assert self.workflow is not None
+            return dict(self.workflow)
+        if method == "PATCH" and path == "/workflows/1":
+            assert json is not None and self.workflow is not None
+            self.workflow = {**self.workflow, **json}
+            return dict(self.workflow)
+        if method == "GET" and path == "/workflows/1/versions":
+            return list(self.versions)
+        if method == "POST" and path == "/workflows/1/publish":
+            assert self.workflow is not None
+            self.versions.append(
+                {"version": len(self.versions) + 1, "dsl": self.workflow["dsl"]}
+            )
+            return {"version": len(self.versions)}
+        raise AssertionError(f"未预期的请求：{method} {path}")
+
+
+async def test_publish_is_idempotent_for_same_dsl() -> None:
+    module = load_seed_module()
+    api = FakeApi()
+    dsl = module._trigger_workflow_dsl()
+
+    await module._ensure_workflow(api, "视觉事件研判（演示）", "说明", dsl)
+    _, published_again = await module._ensure_workflow(
+        api, "视觉事件研判（演示）", "说明", dsl
+    )
+
+    assert published_again is False
+    assert len(api.versions) == 1
+
+
+async def test_changed_dsl_publishes_new_version() -> None:
+    module = load_seed_module()
+    api = FakeApi()
+    dsl = module._trigger_workflow_dsl()
+
+    await module._ensure_workflow(api, "视觉事件研判（演示）", "说明", dsl)
+    changed = {**dsl, "edges": dsl["edges"][:-1]}
+    await module._ensure_workflow(api, "视觉事件研判（演示）", "说明", changed)
+
+    assert len(api.versions) == 2
