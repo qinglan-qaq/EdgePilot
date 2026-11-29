@@ -41,7 +41,7 @@ VISION_TRIGGER_WORKFLOW_NAME = os.environ.get(
     "VISION_TRIGGER_WORKFLOW_NAME", "视觉事件研判（演示）"
 )
 VISION_TRIGGER_WORKFLOW_DESCRIPTION = (
-    "视觉任务完成后自动触发的演示工作流（起步节点直达结束）"
+    "视觉任务完成后自动触发的演示工作流（分析 → 条件 → 审批 → 报告）"
 )
 
 TERMINAL_RUN_STATUSES = frozenset({"succeeded", "failed", "timeout", "cancelled"})

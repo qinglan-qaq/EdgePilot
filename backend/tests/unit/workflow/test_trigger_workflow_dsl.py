@@ -1,7 +1,11 @@
-"""视觉事件研判触发工作流的 DSL 与发布幂等测试。
+"""视觉事件研判触发工作流的 DSL 结构与校验器测试。
 
 覆盖 spec：docs/specs/2026-11-29-vision-triage-workflow-design.md
-只测进程内公开接缝，不依赖数据库与 HTTP 服务。
+
+用例只读 ``scripts/seed_workflow_demo.py`` 里的 DSL 构造函数与描述常量，
+不启动 HTTP 服务、不直接访问数据库；但 ``tests/conftest.py`` 的 session 级
+autouse ``migrated_db`` 仍会连接测试库，所以导入本文件即需要 Postgres。
+发布幂等性由后续任务的用例补充。
 """
 
 from __future__ import annotations
@@ -46,3 +50,22 @@ def test_trigger_dsl_is_full_chain() -> None:
         ("approval", "report", None),
         ("report", "end_report", None),
     }
+
+
+def test_trigger_dsl_passes_validator() -> None:
+    dsl = load_seed_module()._trigger_workflow_dsl()
+
+    report = validate_dsl(dsl, known_agents={"demo-vision", "demo-report"})
+
+    assert report.node_count == 7
+    assert report.valid, [issue.message for issue in report.errors]
+
+
+def test_trigger_workflow_description_names_real_chain() -> None:
+    """描述会经 ``_ensure_workflow`` 的 PATCH 写进 UI，必须反映真实链路。"""
+    description = load_seed_module().VISION_TRIGGER_WORKFLOW_DESCRIPTION
+
+    assert "分析" in description
+    assert "审批" in description
+    assert "报告" in description
+    assert "直达结束" not in description
