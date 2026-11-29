@@ -4,6 +4,10 @@ import { computed, onMounted, ref } from 'vue'
 import { ApiError } from '@/api/http'
 import { visionApi, type VisionHealth, type VisionOverview } from '@/api/vision'
 import AsyncState from '@/components/common/AsyncState.vue'
+import PageHeader from '@/components/common/PageHeader.vue'
+import Panel from '@/components/common/Panel.vue'
+import ReadoutStrip from '@/components/common/ReadoutStrip.vue'
+import type { ReadoutItem } from '@/components/common/readout'
 import { formatDateTime } from '@/utils/datetime'
 
 /** 只展示后端返回的错误信息，避免把 axios 细节暴露给用户。 */
@@ -15,12 +19,6 @@ function errorToMessage(value: unknown): string {
     return value.message
   }
   return '请求失败，请稍后重试'
-}
-
-interface StatCard {
-  label: string
-  value: string
-  hint: string
 }
 
 const overview = ref<VisionOverview | null>(null)
@@ -61,7 +59,7 @@ async function load(): Promise<void> {
 
 onMounted(load)
 
-const stats = computed<StatCard[]>(() => {
+const stats = computed<ReadoutItem[]>(() => {
   const data = overview.value
   if (!data) {
     return []
@@ -70,22 +68,26 @@ const stats = computed<StatCard[]>(() => {
     {
       label: '识别任务',
       value: String(data.tasks.total ?? 0),
-      hint: '已完成 / 进行中 / 失败的任务数。',
+      note: '已完成 / 进行中 / 失败的任务数。',
+      testid: 'overview-stat',
     },
     {
       label: '已处理帧',
       value: String(data.frames.processed_total ?? 0),
-      hint: '所有任务 artifact 汇总的处理帧数。',
+      note: '所有任务 artifact 汇总的处理帧数。',
+      testid: 'overview-stat',
     },
     {
       label: '检测目标',
       value: String(data.detections.total ?? 0),
-      hint: '全部采样帧中的检测目标总数。',
+      note: '全部采样帧中的检测目标总数。',
+      testid: 'overview-stat',
     },
     {
       label: '视觉事件',
       value: String(data.events.total ?? 0),
-      hint: '由识别结果生成的 vision.detection 事件数。',
+      note: '由识别结果生成的 vision.detection 事件数。',
+      testid: 'overview-stat',
     },
   ]
 })
@@ -119,37 +121,25 @@ const recentTasks = computed(() => overview.value?.recent_tasks ?? [])
 
 <template>
   <section class="vision-overview">
-    <header class="vision-overview__header">
-      <div>
-        <h2 class="vision-overview__title">识别概览</h2>
-        <p class="vision-overview__subtitle">
-          全部指标来自真实 vision API；检测帧与目标数由后端 artifact 汇总，前端不重新计算。
-        </p>
-      </div>
-      <el-button size="small" :loading="loading" @click="load">刷新</el-button>
-    </header>
+    <PageHeader
+      title="识别概览"
+      description="全部指标来自真实 vision API；检测帧与目标数由后端 artifact 汇总，前端不重新计算。"
+    >
+      <template #actions>
+        <el-button size="small" :loading="loading" @click="load">刷新</el-button>
+      </template>
+    </PageHeader>
 
     <AsyncState :loading="loading" :error="error" @retry="load">
       <template v-if="overview">
-        <div class="vision-overview__stats" data-test="overview-stats">
-          <el-card
-            v-for="card in stats"
-            :key="card.label"
-            class="vision-overview__stat"
-            shadow="never"
-            data-test="overview-stat"
-          >
-            <p class="vision-overview__stat-label">{{ card.label }}</p>
-            <p class="vision-overview__stat-value">{{ card.value }}</p>
-            <p class="vision-overview__stat-hint">{{ card.hint }}</p>
-          </el-card>
-        </div>
+        <ReadoutStrip :items="stats" data-test="overview-stats" />
 
         <div class="vision-overview__panels">
-          <el-card class="vision-overview__panel" shadow="never" data-test="vision-health">
-            <template #header>
-              <h3 class="vision-overview__panel-title">推理服务状态</h3>
-            </template>
+          <Panel
+            title="推理服务"
+            note="健康检查直连 vision-service，不可达时仍展示统计数据。"
+            data-test="vision-health"
+          >
             <el-descriptions :column="1" size="small">
               <el-descriptions-item label="服务状态">
                 {{ reachableText }}
@@ -170,17 +160,9 @@ const recentTasks = computed(() => overview.value?.recent_tasks ?? [])
                 <span class="vision-overview__error">{{ health.error }}</span>
               </el-descriptions-item>
             </el-descriptions>
-          </el-card>
+          </Panel>
 
-          <el-card
-            class="vision-overview__panel"
-            shadow="never"
-            data-test="overview-recent"
-          >
-            <template #header>
-              <h3 class="vision-overview__panel-title">最近识别任务</h3>
-            </template>
-
+          <Panel title="最近识别任务" data-test="overview-recent">
             <ul v-if="recentTasks.length > 0" class="vision-overview__recent">
               <li v-for="task in recentTasks" :key="task.task_uid">
                 <router-link
@@ -189,13 +171,13 @@ const recentTasks = computed(() => overview.value?.recent_tasks ?? [])
                 >
                   {{ task.video_filename }}
                 </router-link>
-                <span class="vision-overview__recent-meta">
+                <span class="vision-overview__recent-meta ep-num">
                   {{ task.status }} · {{ formatDateTime(task.created_at) }}
                 </span>
               </li>
             </ul>
             <p v-else class="vision-overview__empty">暂无识别任务</p>
-          </el-card>
+          </Panel>
         </div>
       </template>
     </AsyncState>
@@ -207,78 +189,13 @@ const recentTasks = computed(() => overview.value?.recent_tasks ?? [])
   width: 100%;
 }
 
-.vision-overview__header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 16px;
-  padding: 18px 20px;
-  border-radius: 12px;
-  background: #ffffff;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
-}
-
-.vision-overview__title {
-  margin: 0;
-  color: #111827;
-  font-size: 18px;
-  font-weight: 600;
-}
-
-.vision-overview__subtitle {
-  margin: 6px 0 0;
-  color: #6b7280;
-  font-size: 13px;
-  line-height: 1.6;
-}
-
-.vision-overview__stats {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-  gap: 12px;
-}
-
-.vision-overview__stat {
-  border-radius: 12px;
-}
-
-.vision-overview__stat-label {
-  margin: 0;
-  color: #6b7280;
-  font-size: 12px;
-}
-
-.vision-overview__stat-value {
-  margin: 8px 0 0;
-  color: #111827;
-  font-size: 26px;
-  font-weight: 600;
-}
-
-.vision-overview__stat-hint {
-  margin: 6px 0 0;
-  color: #94a3b8;
-  font-size: 12px;
-  line-height: 1.6;
-}
-
 .vision-overview__panels {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
-  margin-top: 16px;
-}
-
-.vision-overview__panel {
-  border-radius: 12px;
-}
-
-.vision-overview__panel-title {
-  margin: 0;
-  color: #111827;
-  font-size: 15px;
-  font-weight: 600;
+  /* 用 auto-fit 而不是固定两列：容器变窄时自动叠成一列，
+     不再依赖视口断点（主内容区比视口窄，断点会误判） */
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: var(--ep-space-3);
+  margin-top: var(--ep-space-3);
 }
 
 .vision-overview__recent {
@@ -289,40 +206,43 @@ const recentTasks = computed(() => overview.value?.recent_tasks ?? [])
 
 .vision-overview__recent li {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   justify-content: space-between;
-  gap: 12px;
-  padding: 8px 0;
-  border-bottom: 1px solid #f1f5f9;
+  gap: var(--ep-space-3);
+  padding: var(--ep-space-2) 0;
+  border-bottom: 1px solid var(--ep-rule-soft);
+}
+
+.vision-overview__recent li:last-child {
+  border-bottom: none;
 }
 
 .vision-overview__recent-name {
-  color: #2563eb;
-  font-size: 13px;
+  color: var(--ep-focus);
+  font-size: var(--ep-text-base);
   font-weight: 500;
-  text-decoration: none;
+}
+
+.vision-overview__recent-name:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .vision-overview__recent-meta {
-  color: #94a3b8;
-  font-size: 12px;
+  flex-shrink: 0;
+  color: var(--ep-ink-3);
+  font-size: var(--ep-text-xs);
 }
 
 .vision-overview__empty {
   margin: 0;
-  padding: 24px 0;
-  color: #94a3b8;
-  font-size: 13px;
+  padding: var(--ep-space-5) 0;
+  color: var(--ep-ink-3);
+  font-size: var(--ep-text-sm);
   text-align: center;
 }
 
 .vision-overview__error {
-  color: #dc2626;
-}
-
-@media (max-width: 960px) {
-  .vision-overview__panels {
-    grid-template-columns: minmax(0, 1fr);
-  }
+  color: var(--ep-alert);
 }
 </style>

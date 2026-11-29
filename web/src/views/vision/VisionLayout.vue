@@ -59,11 +59,8 @@ function handleTabChange(name: string | number): void {
 }
 
 .vision-layout__tabs {
-  margin-bottom: 16px;
-  padding: 0 16px;
-  border-radius: 10px;
-  background: #ffffff;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  margin-bottom: var(--ep-space-4);
+  border-bottom: 1px solid var(--ep-rule);
 }
 
 .vision-layout__tabs :deep(.el-tabs__header) {
@@ -75,8 +72,14 @@ function handleTabChange(name: string | number): void {
 }
 
 .vision-layout__tabs :deep(.el-tabs__item) {
-  height: 48px;
-  font-size: 13px;
+  height: 40px;
+  padding: 0 var(--ep-space-4);
+  color: var(--ep-ink-2);
+  font-size: var(--ep-text-sm);
+}
+
+.vision-layout__tabs :deep(.el-tabs__item.is-active) {
+  color: var(--ep-ink);
 }
 
 .vision-layout__tabs :deep(.el-tabs__content) {

@@ -52,17 +52,17 @@ const emit = defineEmits<{
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 12px;
+  gap: var(--ep-space-3);
   padding: 48px 24px;
-  color: #6b7280;
-  font-size: 14px;
+  color: var(--ep-ink-2);
+  font-size: var(--ep-text-sm);
 }
 
 .async-state__spinner {
-  width: 20px;
-  height: 20px;
-  border: 2px solid #dbeafe;
-  border-top-color: #2563eb;
+  width: 18px;
+  height: 18px;
+  border: 2px solid var(--ep-surface-3);
+  border-top-color: var(--ep-ink);
   border-radius: 50%;
   animation: async-state-spin 0.8s linear infinite;
 }

@@ -23,7 +23,8 @@ const PADDING = { top: 16, right: 16, bottom: 28, left: 56 }
 const PLOT_WIDTH = WIDTH - PADDING.left - PADDING.right
 const PLOT_HEIGHT = HEIGHT - PADDING.top - PADDING.bottom
 
-const DEFAULT_COLORS = ['#2563eb', '#16a34a', '#f97316', '#9333ea', '#0891b2', '#dc2626']
+// 与 tokens.css 的墨/状态色一致：系列色只做区分，不额外引入装饰性彩色
+const DEFAULT_COLORS = ['#171a1d', '#2f6b4f', '#35566e', '#8a929c', '#b4291f', '#f0b429']
 
 const hasPoints = computed(() => props.points.length > 0)
 
@@ -317,17 +318,17 @@ const legend = computed(() =>
 
 .trend-chart__empty {
   margin: 0;
-  padding: 32px 0;
-  color: #94a3b8;
-  font-size: 13px;
+  padding: var(--ep-space-6) 0;
+  color: var(--ep-ink-3);
+  font-size: var(--ep-text-sm);
   text-align: center;
 }
 
 .trend-chart__legend {
   display: flex;
   flex-wrap: wrap;
-  gap: 12px;
-  margin: 0 0 8px;
+  gap: var(--ep-space-3);
+  margin: 0 0 var(--ep-space-2);
   padding: 0;
   list-style: none;
 }
@@ -336,15 +337,15 @@ const legend = computed(() =>
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  color: #475569;
-  font-size: 12px;
+  color: var(--ep-ink-2);
+  font-size: var(--ep-text-xs);
 }
 
 .trend-chart__swatch {
   display: inline-block;
   width: 10px;
   height: 10px;
-  border-radius: 2px;
+  border-radius: 1px;
 }
 
 .trend-chart__svg {
@@ -355,12 +356,13 @@ const legend = computed(() =>
 }
 
 .trend-chart__grid-line {
-  stroke: #eef2f7;
+  stroke: var(--ep-rule-soft);
   stroke-width: 1;
 }
 
 .trend-chart__axis-label {
-  fill: #94a3b8;
+  fill: var(--ep-ink-3);
   font-size: 10px;
+  font-variant-numeric: tabular-nums;
 }
 </style>

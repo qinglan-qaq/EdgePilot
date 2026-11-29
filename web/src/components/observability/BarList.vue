@@ -89,16 +89,16 @@ function barWidth(value: number | null): string {
 
 .bar-list__empty {
   margin: 0;
-  padding: 32px 0;
-  color: #94a3b8;
-  font-size: 13px;
+  padding: var(--ep-space-6) 0;
+  color: var(--ep-ink-3);
+  font-size: var(--ep-text-sm);
   text-align: center;
 }
 
 .bar-list__items {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: var(--ep-space-3);
   margin: 0;
   padding: 0;
   list-style: none;
@@ -108,61 +108,60 @@ function barWidth(value: number | null): string {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 6px;
+  gap: var(--ep-space-3);
+  margin-bottom: 5px;
 }
 
 .bar-list__label {
   overflow: hidden;
-  color: #334155;
-  font-size: 13px;
+  color: var(--ep-ink-2);
+  font-size: var(--ep-text-sm);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .bar-list__value {
   flex-shrink: 0;
-  color: #0f172a;
-  font-size: 13px;
+  color: var(--ep-ink);
+  font-size: var(--ep-text-sm);
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 .bar-list__track {
   width: 100%;
-  height: 8px;
+  height: 6px;
   overflow: hidden;
-  border-radius: 999px;
-  background: #f1f5f9;
+  background: var(--ep-surface-3);
 }
 
 .bar-list__bar {
   display: block;
   height: 100%;
-  border-radius: inherit;
-  background: #3b82f6;
+  background: var(--ep-ink);
   transition: width 0.2s ease;
 }
 
 .bar-list__bar--success {
-  background: #22c55e;
+  background: var(--ep-ok);
 }
 
 .bar-list__bar--warning {
-  background: #f59e0b;
+  background: var(--ep-signal);
 }
 
 .bar-list__bar--danger {
-  background: #ef4444;
+  background: var(--ep-alert);
 }
 
 .bar-list__bar--info {
-  background: #06b6d4;
+  background: var(--ep-info);
 }
 
 .bar-list__detail {
-  margin: 6px 0 0;
-  color: #94a3b8;
-  font-size: 12px;
+  margin: 5px 0 0;
+  color: var(--ep-ink-3);
+  font-size: var(--ep-text-xs);
   line-height: 1.5;
 }
 </style>

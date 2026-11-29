@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 
 import type { AnalyticsQuery } from '@/api/observability'
 import AsyncState from '@/components/common/AsyncState.vue'
+import PageHeader from '@/components/common/PageHeader.vue'
 import BarList from '@/components/observability/BarList.vue'
 import MetricCard from '@/components/observability/MetricCard.vue'
 import TrendChart from '@/components/observability/TrendChart.vue'
@@ -197,19 +198,19 @@ function formatBucketLabel(value: string): string {
 }
 
 const traceTrendSeries = [
-  { key: 'total', label: '总数', color: '#2563eb' },
-  { key: 'succeeded', label: '成功', color: '#16a34a' },
-  { key: 'failed', label: '失败', color: '#dc2626' },
+  { key: 'total', label: '总数', color: '#171a1d' },
+  { key: 'succeeded', label: '成功', color: '#2f6b4f' },
+  { key: 'failed', label: '失败', color: '#b4291f' },
 ]
 
 const latencyTrendSeries = [
-  { key: 'p50_ms', label: 'P50', color: '#2563eb' },
-  { key: 'p95_ms', label: 'P95', color: '#f97316' },
+  { key: 'p50_ms', label: 'P50', color: '#8a929c' },
+  { key: 'p95_ms', label: 'P95', color: '#171a1d' },
 ]
 
 const tokenTrendSeries = [
-  { key: 'total_tokens', label: '总 Token', color: '#2563eb' },
-  { key: 'cached_tokens', label: '缓存 Token', color: '#0891b2' },
+  { key: 'total_tokens', label: '总 Token', color: '#171a1d' },
+  { key: 'cached_tokens', label: '缓存 Token', color: '#2f6b4f' },
 ]
 
 const traceTrendPoints = computed(() =>
@@ -293,18 +294,21 @@ const slowestTraces = computed(() => store.overview?.charts.slowest_traces ?? []
 
 <template>
   <section class="overview">
-    <header class="overview__toolbar">
-      <div class="overview__intro">
-        <h2 class="overview__title">可观测概览</h2>
-        <p class="overview__subtitle">
-          全部数据来自真实 analytics API；每个指标卡与图表标题都标注了统计口径。
-        </p>
-        <p v-if="windowLabel" class="overview__window" data-test="overview-window">
+    <PageHeader
+      title="可观测概览"
+      description="全部数据来自真实 analytics API；每个指标卡与图表标题都标注了统计口径。"
+    >
+      <template #meta>
+        <p
+          v-if="windowLabel"
+          class="overview__window ep-num"
+          data-test="overview-window"
+        >
           统计窗口：{{ windowLabel }}
         </p>
-      </div>
+      </template>
 
-      <div class="overview__actions">
+      <template #actions>
         <el-radio-group
           v-model="range"
           size="small"
@@ -328,8 +332,8 @@ const slowestTraces = computed(() => store.overview?.charts.slowest_traces ?? []
         >
           刷新
         </el-button>
-      </div>
-    </header>
+      </template>
+    </PageHeader>
 
     <AsyncState :loading="store.loading" :error="store.error" @retry="load">
       <template v-if="store.overview">
@@ -485,61 +489,27 @@ const slowestTraces = computed(() => store.overview?.charts.slowest_traces ?? []
   width: 100%;
 }
 
-.overview__toolbar {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 16px;
-  padding: 18px 20px;
-  border-radius: 12px;
-  background: #ffffff;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
-}
-
-.overview__title {
-  margin: 0;
-  color: #111827;
-  font-size: 18px;
-  font-weight: 600;
-}
-
-.overview__subtitle {
-  margin: 6px 0 0;
-  color: #6b7280;
-  font-size: 13px;
-  line-height: 1.6;
-}
-
 .overview__window {
-  margin: 6px 0 0;
-  color: #94a3b8;
-  font-size: 12px;
-}
-
-.overview__actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 10px;
+  margin: var(--ep-space-1) 0 0;
+  color: var(--ep-ink-3);
+  font-size: var(--ep-text-xs);
 }
 
 .overview__cards {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-  gap: 12px;
+  gap: var(--ep-space-2);
 }
 
 .overview__charts {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
-  margin-top: 16px;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: var(--ep-space-3);
+  margin-top: var(--ep-space-3);
 }
 
 .overview__chart-card {
-  border-radius: 12px;
+  min-width: 0;
 }
 
 .overview__chart-card--wide {
@@ -548,16 +518,17 @@ const slowestTraces = computed(() => store.overview?.charts.slowest_traces ?? []
 
 .overview__chart-header h3 {
   margin: 0;
-  color: #111827;
-  font-size: 15px;
+  color: var(--ep-ink);
+  font-size: var(--ep-text-md);
   font-weight: 600;
 }
 
 .overview__chart-header p {
-  margin: 6px 0 0;
-  color: #94a3b8;
-  font-size: 12px;
-  line-height: 1.6;
+  max-width: 74ch;
+  margin: 3px 0 0;
+  color: var(--ep-ink-3);
+  font-size: var(--ep-text-xs);
+  line-height: 1.5;
 }
 
 .overview__trace-name {
@@ -565,29 +536,15 @@ const slowestTraces = computed(() => store.overview?.charts.slowest_traces ?? []
 }
 
 .overview__muted {
-  color: #94a3b8;
-  font-size: 13px;
+  color: var(--ep-ink-3);
+  font-size: var(--ep-text-sm);
 }
 
 .overview__empty {
   margin: 0;
-  padding: 32px 0;
-  color: #94a3b8;
-  font-size: 13px;
+  padding: var(--ep-space-6) 0;
+  color: var(--ep-ink-3);
+  font-size: var(--ep-text-sm);
   text-align: center;
-}
-
-@media (max-width: 960px) {
-  .overview__toolbar {
-    flex-direction: column;
-  }
-
-  .overview__actions {
-    justify-content: flex-start;
-  }
-
-  .overview__charts {
-    grid-template-columns: minmax(0, 1fr);
-  }
 }
 </style>

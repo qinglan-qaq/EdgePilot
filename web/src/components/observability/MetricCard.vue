@@ -32,12 +32,7 @@ const progressPct = computed(() => {
 </script>
 
 <template>
-  <el-card
-    shadow="never"
-    class="metric-card"
-    data-test="metric-card"
-    :data-metric="metric"
-  >
+  <div class="metric-card" data-test="metric-card" :data-metric="metric">
     <div class="metric-card__header">
       <span class="metric-card__label">{{ label }}</span>
       <el-tooltip :content="hint" placement="top" effect="dark">
@@ -53,9 +48,7 @@ const progressPct = computed(() => {
       </el-tooltip>
     </div>
 
-    <p class="metric-card__value">{{ value }}</p>
-
-    <p v-if="detail" class="metric-card__detail">{{ detail }}</p>
+    <p class="metric-card__value ep-num">{{ value }}</p>
 
     <div
       v-if="progressPct !== null"
@@ -67,74 +60,75 @@ const progressPct = computed(() => {
     >
       <span class="metric-card__progress-bar" :style="{ width: progressPct }" />
     </div>
-  </el-card>
+
+    <p v-if="detail" class="metric-card__detail ep-num">{{ detail }}</p>
+  </div>
 </template>
 
 <style scoped>
 .metric-card {
-  height: 100%;
-  border-radius: 10px;
-}
-
-.metric-card :deep(.el-card__body) {
   display: flex;
-  height: 100%;
+  min-width: 0;
   flex-direction: column;
-  gap: 6px;
-  padding: 16px;
+  gap: 2px;
+  padding: var(--ep-space-3) var(--ep-space-4);
+  border: 1px solid var(--ep-rule-soft);
+  border-radius: var(--ep-radius-panel);
+  background: var(--ep-surface);
+  box-shadow: var(--ep-shadow-1);
 }
 
 .metric-card__header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--ep-space-2);
 }
 
 .metric-card__label {
-  color: #64748b;
-  font-size: 13px;
+  color: var(--ep-ink-2);
+  font-size: var(--ep-text-sm);
+  line-height: 1.4;
 }
 
 .metric-card__hint {
   display: inline-flex;
-  color: #94a3b8;
+  flex-shrink: 0;
+  color: var(--ep-ink-4);
   cursor: help;
-  outline: none;
 }
 
 .metric-card__hint:hover,
 .metric-card__hint:focus-visible {
-  color: #2563eb;
+  color: var(--ep-focus);
 }
 
 .metric-card__value {
-  margin: 0;
-  color: #0f172a;
-  font-size: 22px;
+  margin: 2px 0 0;
+  color: var(--ep-ink);
+  font-size: var(--ep-text-xl);
   font-weight: 600;
-  line-height: 1.2;
+  letter-spacing: -0.02em;
+  line-height: var(--ep-leading-tight);
   word-break: break-all;
 }
 
-.metric-card__detail {
-  margin: 0;
-  color: #94a3b8;
-  font-size: 12px;
-  line-height: 1.5;
-}
-
 .metric-card__progress {
-  height: 6px;
-  overflow: hidden;
-  border-radius: 999px;
-  background: #eef2f7;
+  height: 3px;
+  margin-top: 6px;
+  background: var(--ep-surface-3);
 }
 
 .metric-card__progress-bar {
   display: block;
   height: 100%;
-  border-radius: inherit;
-  background: linear-gradient(90deg, #3b82f6, #06b6d4);
+  background: var(--ep-ink);
+}
+
+.metric-card__detail {
+  margin: 4px 0 0;
+  color: var(--ep-ink-3);
+  font-size: var(--ep-text-xs);
+  line-height: 1.45;
 }
 </style>
