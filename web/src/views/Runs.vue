@@ -5,6 +5,8 @@ import { useRouter } from 'vue-router'
 import { ApiError } from '@/api/http'
 import { listRuns, type ListRunsParams, type WorkflowRun } from '@/api/runs'
 import AsyncState from '@/components/common/AsyncState.vue'
+import PageHeader from '@/components/common/PageHeader.vue'
+import Panel from '@/components/common/Panel.vue'
 import { formatDateTime } from '@/utils/datetime'
 import {
   formatDurationBetween,
@@ -109,36 +111,32 @@ onMounted(() => {
 
 <template>
   <section class="runs-page">
-    <el-card shadow="never" class="runs-page__card">
-      <header class="runs-page__toolbar">
-        <div>
-          <h2 class="runs-page__title">运行追踪</h2>
-          <p class="runs-page__subtitle">
-            查看真实运行记录与节点执行情况；运行中的详情页每 3 秒自动刷新。
-          </p>
-        </div>
+    <PageHeader
+      title="运行追踪"
+      description="查看真实运行记录与节点执行情况；运行中的详情页每 3 秒自动刷新。"
+    >
+      <template #actions>
+        <el-select
+          v-model="statusFilter"
+          class="runs-page__filter"
+          data-test="run-status-filter"
+          placeholder="状态筛选"
+          @change="handleStatusChange"
+        >
+          <el-option
+            v-for="option in STATUS_OPTIONS"
+            :key="option.value"
+            :label="option.label"
+            :value="option.value"
+          />
+        </el-select>
+        <el-button data-test="runs-refresh" :loading="loading" @click="load()">
+          刷新
+        </el-button>
+      </template>
+    </PageHeader>
 
-        <div class="runs-page__actions">
-          <el-select
-            v-model="statusFilter"
-            class="runs-page__filter"
-            data-test="run-status-filter"
-            placeholder="状态筛选"
-            @change="handleStatusChange"
-          >
-            <el-option
-              v-for="option in STATUS_OPTIONS"
-              :key="option.value"
-              :label="option.label"
-              :value="option.value"
-            />
-          </el-select>
-          <el-button data-test="runs-refresh" :loading="loading" @click="load()">
-            刷新
-          </el-button>
-        </div>
-      </header>
-
+    <Panel dense>
       <AsyncState :loading="loading" :error="error" :empty="empty" @retry="load()">
         <template #empty>
           <el-empty description="暂无运行记录">
@@ -242,7 +240,7 @@ onMounted(() => {
           />
         </div>
       </AsyncState>
-    </el-card>
+    </Panel>
   </section>
 </template>
 
@@ -251,45 +249,8 @@ onMounted(() => {
   width: 100%;
 }
 
-.runs-page__card {
-  border-radius: 12px;
-}
-
-.runs-page__toolbar {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  padding-bottom: 16px;
-  border-bottom: 1px solid #eef1f6;
-}
-
-.runs-page__title {
-  margin: 0;
-  font-size: 18px;
-  font-weight: 600;
-  color: #111827;
-}
-
-.runs-page__subtitle {
-  margin: 6px 0 0;
-  color: #6b7280;
-  font-size: 13px;
-  line-height: 1.6;
-}
-
-.runs-page__actions {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
 .runs-page__filter {
-  width: 140px;
-}
-
-.runs-page__table {
-  margin-top: 8px;
+  width: 148px;
 }
 
 .runs-page :deep(.el-table__row) {
@@ -301,13 +262,13 @@ onMounted(() => {
 }
 
 .runs-page__muted {
-  color: #94a3b8;
-  font-size: 13px;
+  color: var(--ep-ink-3);
+  font-size: var(--ep-text-sm);
 }
 
 .runs-page__trace {
-  color: #2563eb;
-  font-size: 13px;
+  color: var(--ep-ok);
+  font-size: var(--ep-text-sm);
   font-weight: 500;
 }
 
@@ -319,8 +280,8 @@ onMounted(() => {
 
 .runs-page__empty-hint {
   margin: 0;
-  color: #6b7280;
-  font-size: 13px;
+  color: var(--ep-ink-2);
+  font-size: var(--ep-text-sm);
   line-height: 1.7;
 }
 </style>

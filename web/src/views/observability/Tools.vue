@@ -81,15 +81,11 @@ function openTool(row: ToolAnalyticsItem): void {
 
 <template>
   <section class="analytics-page">
-    <header class="analytics-page__toolbar">
-      <div>
-        <h2 class="analytics-page__title">工具分析</h2>
-        <p class="analytics-page__subtitle">
-          数据来自真实 analytics API；逻辑 tool span（attempt=1）口径，点击行可查看对应 Trace。
-        </p>
-      </div>
-
-      <div class="analytics-page__actions">
+    <PageHeader
+      title="工具分析"
+      description="数据来自真实 analytics API；逻辑 tool span（attempt=1）口径，点击行可查看对应 Trace。"
+    >
+      <template #actions>
         <el-radio-group
           v-model="range"
           size="small"
@@ -108,8 +104,8 @@ function openTool(row: ToolAnalyticsItem): void {
         <el-button size="small" :loading="store.analyticsToolsLoading" @click="load">
           刷新
         </el-button>
-      </div>
-    </header>
+      </template>
+    </PageHeader>
 
     <AsyncState
       :loading="store.analyticsToolsLoading"
@@ -149,7 +145,7 @@ function openTool(row: ToolAnalyticsItem): void {
         />
       </div>
 
-      <el-card shadow="never" class="analytics-page__table-card">
+      <Panel dense class="analytics-page__table-card">
         <el-table
           :data="items"
           row-key="tool_id"
@@ -182,7 +178,7 @@ function openTool(row: ToolAnalyticsItem): void {
           <el-table-column prop="retry_count" label="重试" width="80" />
           <el-table-column prop="permission_denied" label="拒绝" width="80" />
         </el-table>
-      </el-card>
+      </Panel>
     </AsyncState>
   </section>
 </template>
@@ -192,62 +188,17 @@ function openTool(row: ToolAnalyticsItem): void {
   width: 100%;
 }
 
-.analytics-page__toolbar {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 16px;
-  padding: 18px 20px;
-  border-radius: 12px;
-  background: #ffffff;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
-}
-
-.analytics-page__title {
-  margin: 0;
-  color: #111827;
-  font-size: 18px;
-  font-weight: 600;
-}
-
-.analytics-page__subtitle {
-  margin: 6px 0 0;
-  color: #6b7280;
-  font-size: 13px;
-  line-height: 1.6;
-}
-
-.analytics-page__actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 10px;
-}
-
 .analytics-page__cards {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-  gap: 12px;
+  gap: var(--ep-space-2);
 }
 
 .analytics-page__table-card {
-  margin-top: 16px;
-  border-radius: 12px;
+  margin-top: var(--ep-space-3);
 }
 
 .analytics-page__table-card :deep(.el-table__row) {
   cursor: pointer;
-}
-
-@media (max-width: 960px) {
-  .analytics-page__toolbar {
-    flex-direction: column;
-  }
-
-  .analytics-page__actions {
-    justify-content: flex-start;
-  }
 }
 </style>

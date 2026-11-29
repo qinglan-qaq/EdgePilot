@@ -14,6 +14,7 @@ import {
 } from '@/api/observability'
 import { ApiError } from '@/api/http'
 import AsyncState from '@/components/common/AsyncState.vue'
+import PageHeader from '@/components/common/PageHeader.vue'
 import JsonViewer from '@/components/observability/JsonViewer.vue'
 import PromptDiff from '@/components/observability/PromptDiff.vue'
 import { useAuthStore } from '@/stores/auth'
@@ -332,23 +333,22 @@ async function confirmSwitch(action: 'publish' | 'rollback', version: number): P
 
 <template>
   <section class="prompts">
-    <header class="prompts__toolbar">
-      <div>
-        <h2 class="prompts__title">提示词</h2>
-        <p class="prompts__subtitle">
-          模板版本不可变；发布与回滚只切换当前发布版本。全部数据来自真实 Prompt API。
-        </p>
-      </div>
-      <el-button
-        v-if="isAdmin"
-        type="primary"
-        size="small"
-        data-test="prompts-create"
-        @click="openCreate"
-      >
-        新建模板
-      </el-button>
-    </header>
+    <PageHeader
+      title="提示词"
+      description="模板版本不可变；发布与回滚只切换当前发布版本。全部数据来自真实 Prompt API。"
+    >
+      <template #actions>
+        <el-button
+          v-if="isAdmin"
+          type="primary"
+          size="small"
+          data-test="prompts-create"
+          @click="openCreate"
+        >
+          新建模板
+        </el-button>
+      </template>
+    </PageHeader>
 
     <div class="prompts__layout">
       <el-card shadow="never" class="prompts__list-card">
@@ -718,43 +718,17 @@ async function confirmSwitch(action: 'publish' | 'rollback', version: number): P
   width: 100%;
 }
 
-.prompts__toolbar {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 16px;
-  padding: 18px 20px;
-  border-radius: 12px;
-  background: #ffffff;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
-}
-
-.prompts__title {
-  margin: 0;
-  color: #111827;
-  font-size: 18px;
-  font-weight: 600;
-}
-
-.prompts__subtitle {
-  margin: 6px 0 0;
-  color: #6b7280;
-  font-size: 13px;
-  line-height: 1.6;
-}
-
 .prompts__layout {
   display: grid;
   grid-template-columns: 300px minmax(0, 1fr);
-  gap: 16px;
+  gap: var(--ep-space-3);
   align-items: start;
 }
 
 .prompts__list-card,
 .prompts__detail-head,
 .prompts__section {
-  border-radius: 12px;
+  border-radius: var(--ep-radius-panel);
 }
 
 .prompts__list-header,
@@ -771,8 +745,8 @@ async function confirmSwitch(action: 'publish' | 'rollback', version: number): P
 }
 
 .prompts__template-name {
-  color: #0f172a;
-  font-size: 13px;
+  color: var(--ep-ink);
+  font-size: var(--ep-text-sm);
   font-weight: 500;
 }
 

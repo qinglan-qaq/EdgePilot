@@ -4,6 +4,8 @@ import { useRouter } from 'vue-router'
 
 import type { ModelAnalyticsItem } from '@/api/observability'
 import AsyncState from '@/components/common/AsyncState.vue'
+import PageHeader from '@/components/common/PageHeader.vue'
+import Panel from '@/components/common/Panel.vue'
 import MetricCard from '@/components/observability/MetricCard.vue'
 import { useObservabilityStore } from '@/stores/observability'
 import { formatCost, formatTokens } from '@/utils/status'
@@ -102,15 +104,11 @@ function modelRowKey(row: ModelAnalyticsItem): string {
 
 <template>
   <section class="analytics-page">
-    <header class="analytics-page__toolbar">
-      <div>
-        <h2 class="analytics-page__title">模型分析</h2>
-        <p class="analytics-page__subtitle">
-          provider / model 维度的真实调用、Token、成本与错误统计；缺失成本不做估算。
-        </p>
-      </div>
-
-      <div class="analytics-page__actions">
+    <PageHeader
+      title="模型分析"
+      description="provider / model 维度的真实调用、Token、成本与错误统计；缺失成本不做估算。"
+    >
+      <template #actions>
         <el-radio-group
           v-model="range"
           size="small"
@@ -129,8 +127,8 @@ function modelRowKey(row: ModelAnalyticsItem): string {
         <el-button size="small" :loading="store.analyticsModelsLoading" @click="load">
           刷新
         </el-button>
-      </div>
-    </header>
+      </template>
+    </PageHeader>
 
     <AsyncState
       :loading="store.analyticsModelsLoading"
@@ -170,7 +168,7 @@ function modelRowKey(row: ModelAnalyticsItem): string {
         />
       </div>
 
-      <el-card shadow="never" class="analytics-page__table-card">
+      <Panel dense class="analytics-page__table-card">
         <el-table
           :data="items"
           :row-key="modelRowKey"
@@ -211,7 +209,7 @@ function modelRowKey(row: ModelAnalyticsItem): string {
             <template #default="{ row }">{{ row.errors }}</template>
           </el-table-column>
         </el-table>
-      </el-card>
+      </Panel>
     </AsyncState>
   </section>
 </template>
@@ -221,62 +219,17 @@ function modelRowKey(row: ModelAnalyticsItem): string {
   width: 100%;
 }
 
-.analytics-page__toolbar {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 16px;
-  padding: 18px 20px;
-  border-radius: 12px;
-  background: #ffffff;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
-}
-
-.analytics-page__title {
-  margin: 0;
-  color: #111827;
-  font-size: 18px;
-  font-weight: 600;
-}
-
-.analytics-page__subtitle {
-  margin: 6px 0 0;
-  color: #6b7280;
-  font-size: 13px;
-  line-height: 1.6;
-}
-
-.analytics-page__actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 10px;
-}
-
 .analytics-page__cards {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-  gap: 12px;
+  gap: var(--ep-space-2);
 }
 
 .analytics-page__table-card {
-  margin-top: 16px;
-  border-radius: 12px;
+  margin-top: var(--ep-space-3);
 }
 
 .analytics-page__table-card :deep(.el-table__row) {
   cursor: pointer;
-}
-
-@media (max-width: 960px) {
-  .analytics-page__toolbar {
-    flex-direction: column;
-  }
-
-  .analytics-page__actions {
-    justify-content: flex-start;
-  }
 }
 </style>

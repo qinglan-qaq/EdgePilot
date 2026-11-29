@@ -11,6 +11,8 @@ import {
   type WorkflowStatus,
 } from '@/api/workflows'
 import AsyncState from '@/components/common/AsyncState.vue'
+import PageHeader from '@/components/common/PageHeader.vue'
+import Panel from '@/components/common/Panel.vue'
 import { useAuthStore } from '@/stores/auth'
 import { formatDateTime } from '@/utils/datetime'
 import { runStatusLabel, runStatusTagType } from '@/utils/status'
@@ -159,14 +161,11 @@ onMounted(() => {
 
 <template>
   <section class="workflows-page">
-    <el-card shadow="never" class="workflows-page__card">
-      <header class="workflows-page__toolbar">
-        <div>
-          <h2 class="workflows-page__title">工作流</h2>
-          <p class="workflows-page__subtitle">
-            查看工作流草稿、发布状态与最近运行；点击名称或“编辑”进入编辑器。
-          </p>
-        </div>
+    <PageHeader
+      title="工作流"
+      description="查看工作流草稿、发布状态与最近运行；点击名称或「编辑」进入编辑器。"
+    >
+      <template #actions>
         <el-button
           v-if="canWrite"
           type="primary"
@@ -175,8 +174,10 @@ onMounted(() => {
         >
           新建工作流
         </el-button>
-      </header>
+      </template>
+    </PageHeader>
 
+    <Panel dense>
       <AsyncState
         :loading="loading"
         :error="error"
@@ -276,7 +277,7 @@ onMounted(() => {
           />
         </div>
       </AsyncState>
-    </el-card>
+    </Panel>
 
     <el-dialog v-model="dialogVisible" title="新建工作流" width="480px">
       <el-alert
@@ -338,37 +339,6 @@ onMounted(() => {
   width: 100%;
 }
 
-.workflows-page__card {
-  border-radius: 12px;
-}
-
-.workflows-page__toolbar {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  padding-bottom: 16px;
-  border-bottom: 1px solid #eef1f6;
-}
-
-.workflows-page__title {
-  margin: 0;
-  font-size: 18px;
-  font-weight: 600;
-  color: #111827;
-}
-
-.workflows-page__subtitle {
-  margin: 6px 0 0;
-  color: #6b7280;
-  font-size: 13px;
-  line-height: 1.6;
-}
-
-.workflows-page__table {
-  margin-top: 8px;
-}
-
 .workflows-page :deep(.el-table__row) {
   cursor: pointer;
 }
@@ -378,7 +348,7 @@ onMounted(() => {
 }
 
 .workflows-page__muted {
-  color: #94a3b8;
+  color: var(--ep-ink-3);
   font-size: 13px;
 }
 

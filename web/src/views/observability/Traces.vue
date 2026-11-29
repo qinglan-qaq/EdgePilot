@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 
 import type { TraceSummary } from '@/api/observability'
 import AsyncState from '@/components/common/AsyncState.vue'
+import PageHeader from '@/components/common/PageHeader.vue'
 import FilterBar from '@/components/observability/FilterBar.vue'
 import { useObservabilityStore } from '@/stores/observability'
 import { formatDateTime } from '@/utils/datetime'
@@ -166,23 +167,21 @@ function traceName(trace: TraceSummary): string {
 
 <template>
   <section class="traces">
-    <header class="traces__header">
-      <div>
-        <h2 class="traces__title">Trace Explorer</h2>
-        <p class="traces__subtitle">
-          筛选条件全部写入 URL 并由后端执行；刷新或分享链接会还原同一组条件，
-          前端不会拉取全量 Trace 再过滤。
-        </p>
-      </div>
-      <el-button
-        size="small"
-        :loading="store.tracesLoading"
-        data-test="traces-refresh"
-        @click="reload"
-      >
-        刷新
-      </el-button>
-    </header>
+    <PageHeader
+      title="Trace Explorer"
+      description="筛选条件全部写入 URL 并由后端执行；刷新或分享链接会还原同一组条件，前端不会拉取全量 Trace 再过滤。"
+    >
+      <template #actions>
+        <el-button
+          size="small"
+          :loading="store.tracesLoading"
+          data-test="traces-refresh"
+          @click="reload"
+        >
+          刷新
+        </el-button>
+      </template>
+    </PageHeader>
 
     <FilterBar
       :model-value="filters"
@@ -320,38 +319,13 @@ function traceName(trace: TraceSummary): string {
   width: 100%;
 }
 
-.traces__header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 12px;
-  padding: 18px 20px;
-  border-radius: 12px;
-  background: #ffffff;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
-}
-
-.traces__title {
-  margin: 0;
-  color: #111827;
-  font-size: 18px;
-  font-weight: 600;
-}
-
-.traces__subtitle {
-  margin: 6px 0 0;
-  color: #6b7280;
-  font-size: 13px;
-  line-height: 1.6;
-}
-
 .traces__body {
-  margin-top: 12px;
-  padding: 16px;
-  border-radius: 12px;
-  background: #ffffff;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  margin-top: var(--ep-space-3);
+  padding: var(--ep-space-4);
+  border: 1px solid var(--ep-rule);
+  border-radius: var(--ep-radius-panel);
+  background: var(--ep-surface);
+  box-shadow: var(--ep-shadow-1);
 }
 
 .traces__table-wrap {
@@ -370,17 +344,17 @@ function traceName(trace: TraceSummary): string {
   gap: 8px;
   height: 44px;
   padding: 0 12px;
-  border-bottom: 1px solid #f1f5f9;
-  color: #334155;
-  font-size: 13px;
+  border-bottom: 1px solid var(--ep-rule-soft);
+  color: var(--ep-ink-2);
+  font-size: var(--ep-text-sm);
 }
 
 .traces__row--head {
   height: 40px;
-  border-bottom: 1px solid #e5e9f2;
-  color: #6b7280;
-  font-size: 12px;
-  font-weight: 600;
+  border-bottom: 1px solid var(--ep-rule);
+  color: var(--ep-ink-2);
+  font-size: var(--ep-text-xs);
+  font-weight: 500;
 }
 
 .traces__viewport {
@@ -406,7 +380,7 @@ function traceName(trace: TraceSummary): string {
 
 .traces__row:not(.traces__row--head):hover,
 .traces__row:not(.traces__row--head):focus-visible {
-  background: #f8fafc;
+  background: var(--ep-surface-2);
   outline: none;
 }
 
@@ -419,7 +393,7 @@ function traceName(trace: TraceSummary): string {
 
 .traces__name-text {
   overflow: hidden;
-  color: #111827;
+  color: var(--ep-ink);
   font-weight: 500;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -427,7 +401,7 @@ function traceName(trace: TraceSummary): string {
 
 .traces__trace-id {
   overflow: hidden;
-  color: #94a3b8;
+  color: var(--ep-ink-4);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11px;
   text-overflow: ellipsis;
@@ -435,20 +409,20 @@ function traceName(trace: TraceSummary): string {
 }
 
 .traces__muted {
-  color: #64748b;
-  font-size: 12px;
+  color: var(--ep-ink-3);
+  font-size: var(--ep-text-xs);
 }
 
 .traces__pagination {
   display: flex;
   justify-content: flex-end;
-  padding-top: 16px;
+  padding-top: var(--ep-space-4);
 }
 
 .traces__empty-hint {
   margin: 0;
-  color: #6b7280;
-  font-size: 13px;
+  color: var(--ep-ink-2);
+  font-size: var(--ep-text-sm);
   line-height: 1.7;
 }
 </style>

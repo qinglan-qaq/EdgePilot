@@ -5,6 +5,7 @@ import { useRouter } from 'vue-router'
 import { ApiError } from '@/api/http'
 import { visionApi, type VisionTask, type VisionTaskListParams } from '@/api/vision'
 import AsyncState from '@/components/common/AsyncState.vue'
+import PageHeader from '@/components/common/PageHeader.vue'
 import { formatDateTime } from '@/utils/datetime'
 import { formatDurationMs } from '@/utils/status'
 
@@ -186,15 +187,14 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="vision-records">
-    <header class="vision-records__header">
-      <div>
-        <h2 class="vision-records__title">识别记录</h2>
-        <p class="vision-records__subtitle">
-          按创建时间倒序展示识别任务；状态与文件名筛选全部交给后端执行。
-        </p>
-      </div>
-      <el-button size="small" :loading="loading" @click="load">刷新</el-button>
-    </header>
+    <PageHeader
+      title="识别记录"
+      description="按创建时间倒序展示识别任务；状态与文件名筛选全部交给后端执行。"
+    >
+      <template #actions>
+        <el-button size="small" :loading="loading" @click="load">刷新</el-button>
+      </template>
+    </PageHeader>
 
     <div class="vision-records__filters">
       <el-select
@@ -284,41 +284,16 @@ onBeforeUnmount(() => {
   width: 100%;
 }
 
-.vision-records__header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 12px;
-  padding: 18px 20px;
-  border-radius: 12px;
-  background: #ffffff;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
-}
-
-.vision-records__title {
-  margin: 0;
-  color: #111827;
-  font-size: 18px;
-  font-weight: 600;
-}
-
-.vision-records__subtitle {
-  margin: 6px 0 0;
-  color: #6b7280;
-  font-size: 13px;
-  line-height: 1.6;
-}
-
 .vision-records__filters {
   display: flex;
   flex-wrap: wrap;
-  gap: 10px;
-  margin-bottom: 12px;
-  padding: 12px 16px;
-  border-radius: 12px;
-  background: #ffffff;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  gap: var(--ep-space-2);
+  margin-bottom: var(--ep-space-3);
+  padding: var(--ep-space-3) var(--ep-space-4);
+  border: 1px solid var(--ep-rule);
+  border-radius: var(--ep-radius-panel);
+  background: var(--ep-surface);
+  box-shadow: var(--ep-shadow-1);
 }
 
 .vision-records__status {
@@ -330,21 +305,22 @@ onBeforeUnmount(() => {
 }
 
 .vision-records__body {
-  padding: 16px;
-  border-radius: 12px;
-  background: #ffffff;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  padding: var(--ep-space-4);
+  border: 1px solid var(--ep-rule);
+  border-radius: var(--ep-radius-panel);
+  background: var(--ep-surface);
+  box-shadow: var(--ep-shadow-1);
 }
 
 .vision-records__muted {
-  color: #94a3b8;
-  font-size: 13px;
+  color: var(--ep-ink-3);
+  font-size: var(--ep-text-sm);
 }
 
 .vision-records__pagination {
   display: flex;
   justify-content: flex-end;
-  padding-top: 16px;
+  padding-top: var(--ep-space-4);
 }
 
 .vision-records__body :deep(.el-table__row) {
