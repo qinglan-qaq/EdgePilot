@@ -34,10 +34,16 @@ def test_credentials_in_endpoint_are_rejected():
 @pytest.mark.parametrize("mutate, needle", [
     ({"protocol": "carrier-pigeon"}, "protocol"),
     ({"endpoint": ""}, "endpoint"),
-    ({"capabilities": ["video.ptz"]}, "video.ptz"),
+    ({"capabilities": ["video.unknown"]}, "video.unknown"),
     ({"points": [{"key": "a", "direction": "read"}, {"key": "a", "direction": "read"}]}, "重复"),
 ])
 def test_invalid_fields_are_located(mutate, needle):
     with pytest.raises(AdapterError) as exc:
         validate_profile({**OK, **mutate})
     assert needle in exc.value.message
+
+
+def test_reserved_capability_is_accepted():
+    # spec §5.2：video.ptz 仅词表保留，名字合法但无驱动实现，由能力路由返回 409。
+    profile = validate_profile({**OK, "capabilities": ["device.health", "video.ptz"]})
+    assert "video.ptz" in profile.capabilities

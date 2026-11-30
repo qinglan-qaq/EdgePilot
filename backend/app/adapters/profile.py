@@ -10,8 +10,6 @@ CAPABILITIES = frozenset({
     "device.describe", "device.health", "video.frame", "video.stream", "video.ptz",
     "telemetry.read", "telemetry.subscribe", "actuator.write", "alarm.notify",
 })
-# 词表保留但本轮不实现的能力；画像声明这些能力会被拒绝。
-RESERVED_CAPABILITIES = frozenset({"video.ptz"})
 DIRECTIONS = frozenset({"read", "write"})
 
 
@@ -57,9 +55,6 @@ def validate_profile(profile: dict) -> ValidatedProfile:
     unknown = [c for c in declared if c not in CAPABILITIES]
     if unknown:
         raise _fail("capabilities", f"未知能力 {unknown[0]!r}")
-    reserved = [c for c in declared if c in RESERVED_CAPABILITIES]
-    if reserved:
-        raise _fail("capabilities", f"能力仅词表保留，本轮不实现 {reserved[0]!r}")
 
     params = profile.get("params", {})
     if not isinstance(params, dict):
