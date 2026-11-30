@@ -342,7 +342,6 @@ def test_valid_profile_is_normalised():
     p = validate_profile(OK)
     assert p.protocol == "rtsp"
     assert p.capabilities == frozenset({"device.health", "video.frame"})
-    assert p.timeout_ms("probe") == 5000
 
 
 def test_missing_schema_version_is_rejected():
@@ -361,9 +360,15 @@ def test_credentials_in_endpoint_are_rejected():
 @pytest.mark.parametrize("mutate, needle", [
     ({"protocol": "carrier-pigeon"}, "protocol"),
     ({"endpoint": ""}, "endpoint"),
-    ({"capabilities": ["video.ptz"]}, "video.ptz"),
+    ({"capabilities": ["video.unknown"]}, "video.unknown"),
     ({"points": [{"key": "a", "direction": "read"}, {"key": "a", "direction": "read"}]}, "重复"),
 ])
+def test_reserved_capability_is_accepted():
+    # spec §5.2：video.ptz 仅词表保留，名字合法但无驱动实现，由能力路由返回 409。
+    profile = validate_profile({**OK, "capabilities": ["device.health", "video.ptz"]})
+    assert "video.ptz" in profile.capabilities
+
+
 def test_invalid_fields_are_located(mutate, needle):
     with pytest.raises(AdapterError) as exc:
         validate_profile({**OK, **mutate})
@@ -430,10 +435,6 @@ class ValidatedProfile:
     capabilities: frozenset[str]
     points: tuple[PointConfig, ...]
     params: dict
-
-    def timeout_ms(self, kind: str) -> int | None:
-        raw = self.params.get(f"{kind}_timeout_ms")
-        return int(raw) if raw is not None else None
 
 
 def _fail(field: str, reason: str) -> AdapterError:
@@ -1186,7 +1187,7 @@ git commit -m "feat(adapters): RTSP 抓帧与文件驱动"
 
 **Files:**
 - Create: `backend/app/adapters/simulated.py`, `backend/tests/contract/__init__.py`, `backend/tests/contract/test_capability_contract.py`
-- Modify: `backend/tests/unit/adapters/test_registry.py`（补一条默认注册表断言）
+- Modify: `backend/tests/unit/adapters/test_registry.py`（不需要改：默认注册表在 Task 5–7 齐备后由契约测试覆盖）
 
 **Interfaces:**
 - Produces: `SimulatedDriver(runner=None)`，protocol `simulated`，能力含 `device.health/video.frame/telemetry.read/actuator.write`；契约用例函数 `assert_driver_contract(driver, cfg)`
@@ -1299,7 +1300,7 @@ class SimulatedDriver(BaseDriver):
     )
 
     async def _probe(self, cfg: ConnectionConfig) -> ProbeResult:
-        return ProbeResult(ok=True, condition="ok", width=1280, height=720,
+        return ProbeResult(ok=True, condition="ok", width=2, height=2,
                            codec="h264", fps=25.0, bitrate=2_000_000, latency_ms=1)
 
     async def _capture(self, cfg: ConnectionConfig, at_ms: int | None) -> Frame:
@@ -1391,14 +1392,14 @@ def test_probe_outcome_rules():
 async def test_probe_records_result_and_updates_status(session, device):
     service = DeviceLinkService(session, AdapterRegistry([SimulatedDriver()]), storage_dir="/tmp")
     result = await service.probe(device.id)
-    assert result.ok and result.width == 1280
+    assert result.ok and result.width == 2
     await session.refresh(device)
     assert device.status == "online" and device.last_seen_at is not None
 
     rows = await session.execute(__import__("sqlalchemy").text(
         "SELECT ok, condition, width FROM device_probe_results WHERE device_id=:d"),
         {"d": device.id})
-    assert rows.all() == [(True, "ok", 1280)]
+    assert rows.all() == [(True, "ok", 2)]
 
 
 @pytest.mark.asyncio
@@ -1576,7 +1577,7 @@ async def test_upsert_probe_capture_and_probes(client, admin_token, device):
     probe = await client.post(f"/api/v1/devices/{device['id']}/probe",
                               headers=auth_headers(admin_token))
     assert probe.status_code == 200
-    assert probe.json()["data"]["width"] == 1280
+    assert probe.json()["data"]["width"] == 2
 
     capture = await client.post(f"/api/v1/devices/{device['id']}/capture",
                                 headers=auth_headers(admin_token))
@@ -1594,7 +1595,7 @@ async def test_probe_without_connection_returns_409(client, admin_token, device)
     r = await client.post(f"/api/v1/devices/{device['id']}/probe",
                           headers=auth_headers(admin_token))
     assert r.status_code == 409
-    assert r.json()["detail"]["error_code"] == "connection_not_configured"
+    assert r.json()["data"]["error_code"] == "connection_not_configured"
 
 
 @pytest.mark.asyncio
@@ -1862,13 +1863,14 @@ export interface DeviceProbeResult {
 }
 
 export const platformApiDeviceLink = {
-  listConnections: (id: number) => api.get(`/devices/${id}/connections`).then((r) => r.data.data),
-  probe: (id: number) => api.post(`/devices/${id}/probe`).then((r) => r.data.data as DeviceProbeResult),
+  listConnections: (id: number) => api.get(`/devices/${id}/connections`),
+  probe: (id: number) => api.post<DeviceProbeResult>(`/devices/${id}/probe`),
   capture: (id: number) =>
-    api.post(`/devices/${id}/capture`, null, { responseType: 'blob', timeout: 10_000 })
-      .then((r) => URL.createObjectURL(r.data as Blob)),
+    api
+      .post<Blob>(`/devices/${id}/capture`, null, { responseType: 'blob', timeout: 10_000 })
+      .then((blob) => URL.createObjectURL(blob)),
   probes: (id: number, size = 10) =>
-    api.get(`/devices/${id}/probes`, { params: { size } }).then((r) => r.data.data),
+    api.get(`/devices/${id}/probes`, { params: { size } }),
 }
 ```
 

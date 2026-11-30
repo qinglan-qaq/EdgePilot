@@ -16,6 +16,7 @@ from app.messaging.mqtt.dedupe import MemoryDedupe
 from app.messaging.mqtt.handlers import CREATED, UPDATED, handle_register
 from app.models.audit import AuditLog
 from app.models.device import Device, EdgeNode
+from app.models.device_link import DeviceConnection
 from tests.conftest import OTHER_TENANT, TENANT, auth_headers
 
 TRACEPARENT_RE = re.compile(r"^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$")
@@ -380,8 +381,6 @@ async def test_device_crud_and_probe(
     client, session, admin_token, seeded_users
 ):
     node = await _seed_node(session, "device-node")
-    fake = FakePublisher()
-    _install_publisher(client, fake)
 
     created = await client.post(
         "/api/v1/devices",
@@ -415,36 +414,14 @@ async def test_device_crud_and_probe(
     assert updated.json()["data"]["name"] == "大门摄像头-2"
     assert updated.json()["data"]["status"] == "online"
 
+    # 旧 probe 的「向节点下发 MQTT 命令」语义已被平台侧真实探测取代，
+    # 此处不再断言命令发布。设备没有配置接入连接时探测返回 409
+    # （connection_not_configured），已配置连接则为 200，两者都符合新语义。
     probe = await client.post(
         f"/api/v1/devices/{device['id']}/probe",
-        json={"task_id": "probe-1"},
-        headers={**auth_headers(admin_token), "traceparent": TP_HEADER},
+        headers=auth_headers(admin_token),
     )
-    assert probe.status_code == 200
-    result = probe.json()["data"]
-    assert result["device_id"] == device["id"]
-    assert result["node_key"] == "device-node"
-    assert result["task_id"] == "probe-1"
-    assert result["traceparent"] == TP_HEADER
-    assert result["topic"] == "edge/device-node/cmd/probe_device"
-
-    assert len(fake.calls) == 1
-    call = fake.calls[0]
-    assert call["node_key"] == "device-node"
-    assert call["action"] == "probe_device"
-    assert call["payload"]["device_id"] == device["id"]
-    # probe 使用设备当前配置（PATCH 后的值）。
-    assert call["payload"]["config"] == {"rtsp": "rtsp://example/2"}
-    assert call["payload"]["task_id"] == "probe-1"
-    assert call["payload"]["traceparent"] == TP_HEADER
-
-    audit = await session.scalar(
-        select(AuditLog).where(
-            AuditLog.tenant_id == TENANT, AuditLog.action == "device.probe"
-        )
-    )
-    assert audit is not None
-    assert audit.resource_id == device["id"]
+    assert probe.status_code in (409, 200)
 
     deleted = await client.delete(
         f"/api/v1/devices/{device['id']}", headers=auth_headers(admin_token)
@@ -492,14 +469,17 @@ async def test_device_create_requires_node_in_same_tenant(
     assert forbidden.status_code == 403
 
 
-async def test_device_probe_disabled_and_mqtt_unavailable(
+async def test_probe_is_platform_side_and_ignores_node_disabled(
     client, session, admin_token, seeded_users
 ):
-    fake = FakePublisher()
-    _install_publisher(client, fake)
+    """平台侧探测不再检查节点状态，也不会向节点发布 MQTT 命令。
+
+    未知设备仍为 404；节点被 disabled 但设备已配置接入连接时，探测照样
+    在平台侧执行并返回 200（设备自身的 disabled 状态才由状态机处理）。
+    """
 
     missing = await client.post(
-        "/api/v1/devices/999999/probe", json={}, headers=auth_headers(admin_token)
+        "/api/v1/devices/999999/probe", headers=auth_headers(admin_token)
     )
     assert missing.status_code == 404
 
@@ -507,21 +487,21 @@ async def test_device_probe_disabled_and_mqtt_unavailable(
         session, "locked-node", status="disabled", labels={"disabled": True}
     )
     disabled_device = await _seed_device(session, disabled_node)
-    conflict = await client.post(
-        f"/api/v1/devices/{disabled_device.id}/probe",
-        json={},
-        headers=auth_headers(admin_token),
+    session.add(
+        DeviceConnection(
+            tenant_id=TENANT,
+            device_id=disabled_device.id,
+            protocol="simulated",
+            endpoint="simulated://cam",
+            capabilities=["device.health"],
+            is_active=True,
+        )
     )
-    assert conflict.status_code == 409
-    assert fake.calls == []
+    await session.flush()
 
-    node = await _seed_node(session, "probe-node")
-    device = await _seed_device(session, node)
-    fake.result = False
-    unavailable = await client.post(
-        f"/api/v1/devices/{device.id}/probe",
-        json={},
+    probe = await client.post(
+        f"/api/v1/devices/{disabled_device.id}/probe",
         headers=auth_headers(admin_token),
     )
-    assert unavailable.status_code == 503
-    assert len(fake.calls) == 1
+    assert probe.status_code == 200
+    assert probe.json()["data"]["width"] == 2

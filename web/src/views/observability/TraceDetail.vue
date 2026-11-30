@@ -134,8 +134,8 @@ function traceName(): string {
 </script>
 
 <template>
-  <section class="trace-detail">
-    <header class="trace-detail__header">
+  <section id="trace-detail" class="trace-detail">
+    <header id="trace-detail-header" class="trace-detail__header">
       <div class="trace-detail__heading">
         <el-button size="small" data-test="back-to-traces" @click="backToList">
           返回 Trace 列表
@@ -162,7 +162,7 @@ function traceName(): string {
         </div>
       </div>
 
-      <div v-if="detail" class="trace-detail__summary">
+      <div v-if="detail" id="trace-detail-summary" class="trace-detail__summary">
         <span class="trace-detail__summary-item">
           <el-tag :type="runStatusTagType(detail.status)" effect="light" size="small">
             {{ runStatusLabel(detail.status) }}
@@ -211,8 +211,8 @@ function traceName(): string {
         </el-empty>
       </template>
 
-      <div class="trace-detail__grid">
-        <aside class="trace-detail__left" data-test="trace-detail-left">
+      <div id="trace-detail-grid" class="trace-detail__grid">
+        <aside id="trace-detail-tree" class="trace-detail__left" data-test="trace-detail-left">
           <h3 class="trace-detail__pane-title">Span 树</h3>
           <SpanTree
             :nodes="store.traceTree"
@@ -222,7 +222,7 @@ function traceName(): string {
           />
         </aside>
 
-        <section class="trace-detail__center" data-test="trace-detail-center">
+        <section id="trace-detail-timeline" class="trace-detail__center" data-test="trace-detail-center">
           <SpanTimeline
             :spans="store.traceSpans"
             :selected-span-id="store.selectedSpanId"
@@ -230,7 +230,7 @@ function traceName(): string {
           />
         </section>
 
-        <aside class="trace-detail__right" data-test="trace-detail-right">
+        <aside id="trace-detail-inspector" class="trace-detail__right" data-test="trace-detail-right">
           <SpanInspector
             :span="store.spanDetail"
             :events="store.traceEvents"
@@ -317,16 +317,36 @@ function traceName(): string {
 
 .trace-detail__grid {
   display: grid;
-  /* 侧边栏占用后 1280px 视口的内容区约 1000px，固定 300+420 会裁掉右侧检查器。
-     这里收窄左右栏并让中栏吃剩余空间，三栏在常见桌面宽度下都能完整显示。 */
-  grid-template-columns: 240px minmax(220px, 1fr) 330px;
-  align-items: start;
+  /* 上排：Span 树 + 时间线；下排：Span 详情独占整行。
+     详情放回时间线下方后，检查器不再挤在 330px 的窄列里。 */
+  grid-template-columns: minmax(220px, 260px) minmax(0, 1fr);
+  grid-template-areas:
+    'tree timeline'
+    'inspector inspector';
+  align-items: stretch;
   gap: var(--ep-space-3);
   padding: var(--ep-space-3);
   border: 1px solid var(--ep-rule);
   border-radius: var(--ep-radius-panel);
   background: var(--ep-surface);
   box-shadow: var(--ep-shadow-1);
+}
+
+#trace-detail-tree {
+  grid-area: tree;
+}
+
+#trace-detail-timeline {
+  grid-area: timeline;
+  padding-left: var(--ep-space-3);
+  border-left: 1px solid var(--ep-rule-soft);
+}
+
+#trace-detail-inspector {
+  grid-area: inspector;
+  min-width: 0;
+  padding-top: var(--ep-space-3);
+  border-top: 1px solid var(--ep-rule-soft);
 }
 
 .trace-detail__pane-title {
@@ -342,9 +362,14 @@ function traceName(): string {
   min-width: 0;
 }
 
-.trace-detail__left,
-.trace-detail__right {
-  max-height: 720px;
+/* 树与时间线同排时限制各自高度：内容多就内部滚动，避免整行被拉长后留下空白。 */
+.trace-detail__left {
+  max-height: 460px;
+  overflow: auto;
+}
+
+.trace-detail__center {
+  max-height: 460px;
   overflow: auto;
 }
 
@@ -355,14 +380,23 @@ function traceName(): string {
   line-height: 1.7;
 }
 
-/* 窄屏改为上下堆叠，但左/中/右三块始终保留。 */
+/* 窄屏改为上下堆叠，但树/时间线/详情三块始终保留。 */
 @media (max-width: 1200px) {
   .trace-detail__grid {
     grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      'tree'
+      'timeline'
+      'inspector';
+  }
+
+  #trace-detail-timeline {
+    padding-left: 0;
+    border-left: none;
   }
 
   .trace-detail__left,
-  .trace-detail__right {
+  .trace-detail__center {
     max-height: none;
   }
 }

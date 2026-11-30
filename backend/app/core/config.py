@@ -30,6 +30,15 @@ class Settings(BaseSettings):
     node_offline_after_s: float = 15.0
     node_sweep_interval_s: float = 5.0
 
+    # ---------------------------------------------------------------- 设备接入适配层
+    # 超过该秒数未上报即视为陈旧；允许探测的网段为空时视为全部拒绝。
+    device_stale_after_s: float = 900.0
+    device_adapter_allow_private: bool = False
+    device_allowed_cidrs: str = ""          # 逗号分隔；为空即拒绝
+    device_max_concurrent_probes: int = 4
+    ffmpeg_binary: str = "ffmpeg"
+    ffprobe_binary: str = "ffprobe"
+
     jwt_secret: str = "dev-only-change-me"
     # 独立的密钥加密密钥（Fernet）；生产必须由 SECRET_ENCRYPTION_KEY 提供。
     # 留空时仅开发环境由 jwt_secret 派生稳定密钥，见 app/core/crypto.py。

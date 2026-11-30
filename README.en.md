@@ -176,9 +176,9 @@ See [architecture](./docs/architecture.md) and [data model](./docs/er.md).
 ## Tests
 
 ```bash
-cd backend && python -m pytest -q          # 710 passed, 1 skipped
+cd backend && python -m pytest -q          # 833 passed, 1 skipped
 cd edge-agent && python -m pytest -q       # 8 passed
-cd web && npm test                          # 131 passed
+cd web && npm test                          # 145 passed
 cd web && npm run build                    # type check + build
 ```
 
@@ -224,3 +224,6 @@ Reproduction commands and limits: [evaluation report](./docs/eval.md).
 - In the frontend only **Settings** is still a placeholder; overview, agents, nodes, devices, events and knowledge base are wired to real APIs.
 - The knowledge base has no embedding provider configured, so the vector leg is excluded from fusion; Chinese full-text search does not match under the `simple` configuration, and hits come from trigram similarity.
 - Trace first-paint and export optimisation at scale, run-level realtime events and automatic evidence anchoring remain future work.
+- The platform-side adapter layer requires the platform to reach the device network directly (RTSP for video; HTTP/Modbus are planned for PR3); when it cannot, the adapter layer must move to the edge (out of scope for this PR).
+- Probing and frame capture depend on ffmpeg/ffprobe in the runtime environment: when missing, `POST /devices/{id}/probe` returns `data.error_code = codec_unsupported` and `POST /devices/{id}/capture` returns `capture_failed`.
+- PR1 has no connection configuration UI; connections are configured via `PUT /devices/{id}/connections/{protocol}`.

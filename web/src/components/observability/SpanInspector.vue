@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import type {
   LLMCallRecord,
@@ -36,6 +36,29 @@ const emit = defineEmits<{
 }>()
 
 const activeTab = ref('overview')
+
+/** 详情区已移到时间线下方、独占整行；宽屏用两列键值对，避免右侧留白。 */
+const overviewWide = ref(true)
+let overviewQuery: MediaQueryList | null = null
+
+function syncOverviewLayout(): void {
+  overviewWide.value = overviewQuery ? overviewQuery.matches : true
+}
+
+onMounted(() => {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return
+  }
+  overviewQuery = window.matchMedia('(min-width: 900px)')
+  syncOverviewLayout()
+  overviewQuery.addEventListener('change', syncOverviewLayout)
+})
+
+onBeforeUnmount(() => {
+  overviewQuery?.removeEventListener('change', syncOverviewLayout)
+})
+
+const overviewColumns = computed(() => (overviewWide.value ? 2 : 1))
 
 // 切换 Span 后回到“概览”，避免停留在上一个 Span 的 Tab。
 watch(
@@ -254,8 +277,8 @@ function retry(spanId: string): void {
 </script>
 
 <template>
-  <section class="span-inspector" data-test="span-inspector">
-    <header class="span-inspector__header">
+  <section id="span-detail-panel" class="span-inspector" data-test="span-inspector">
+    <header id="span-detail-header" class="span-inspector__header">
       <div class="span-inspector__title-row">
         <h3 class="span-inspector__title" data-test="span-inspector-title">
           {{ span?.name ?? 'Span 详情' }}
@@ -296,15 +319,15 @@ function retry(spanId: string): void {
     </div>
 
     <template v-else>
-      <div class="span-inspector__meta">
+      <div id="span-detail-meta" class="span-inspector__meta">
         <span>状态：{{ runStatusLabel(span.status) }}</span>
         <span>耗时：{{ formatDurationMs(span.duration_ms) }}</span>
         <span>attempt：{{ numberOrUnknown(span.attempt) }}</span>
       </div>
 
-      <el-tabs v-model="activeTab" class="span-inspector__tabs">
+      <el-tabs id="span-detail-tabs" v-model="activeTab" class="span-inspector__tabs">
         <el-tab-pane label="概览" name="overview" lazy>
-          <el-descriptions :column="1" border size="small" data-test="span-overview">
+          <el-descriptions id="span-detail-overview" :column="overviewColumns" border size="small" data-test="span-overview">
             <el-descriptions-item label="Span ID">
               <span class="span-inspector__mono">{{ span.span_id }}</span>
             </el-descriptions-item>
@@ -354,14 +377,19 @@ function retry(spanId: string): void {
         </el-tab-pane>
 
         <el-tab-pane label="输入" name="input" lazy>
-          <JsonViewer :value="span.input" :filename="`span-${span.span_id}-input.json`" />
+          <div id="span-detail-input" class="span-detail-block">
+            <JsonViewer :value="span.input" :filename="`span-${span.span_id}-input.json`" />
+          </div>
         </el-tab-pane>
 
         <el-tab-pane label="输出" name="output" lazy>
-          <JsonViewer :value="span.output" :filename="`span-${span.span_id}-output.json`" />
+          <div id="span-detail-output" class="span-detail-block">
+            <JsonViewer :value="span.output" :filename="`span-${span.span_id}-output.json`" />
+          </div>
         </el-tab-pane>
 
         <el-tab-pane label="模型" name="model" lazy>
+          <div id="span-detail-model" class="span-detail-block">
           <p v-if="llmCalls.length === 0" class="span-inspector__muted" data-test="no-llm-calls">
             该 Span 没有模型调用记录
           </p>
@@ -394,9 +422,11 @@ function retry(spanId: string): void {
               </template>
             </article>
           </div>
+                  </div>
         </el-tab-pane>
 
         <el-tab-pane label="工具" name="tool" lazy>
+          <div id="span-detail-tool" class="span-detail-block">
           <p v-if="toolCalls.length === 0" class="span-inspector__muted" data-test="no-tool-calls">
             该 Span 没有工具调用记录
           </p>
@@ -437,9 +467,11 @@ function retry(spanId: string): void {
               </template>
             </article>
           </div>
+                  </div>
         </el-tab-pane>
 
         <el-tab-pane label="检索" name="retrieval" lazy>
+          <div id="span-detail-retrieval" class="span-detail-block">
           <p v-if="retrievals.length === 0" class="span-inspector__muted" data-test="no-retrievals">
             该 Span 没有检索记录
           </p>
@@ -517,9 +549,11 @@ function retry(spanId: string): void {
               </template>
             </article>
           </div>
+                  </div>
         </el-tab-pane>
 
         <el-tab-pane label="Prompt" name="prompt" lazy>
+          <div id="span-detail-prompt" class="span-detail-block">
           <p
             v-if="promptExecutions.length === 0"
             class="span-inspector__muted"
@@ -573,9 +607,11 @@ function retry(spanId: string): void {
               </div>
             </section>
           </template>
+                  </div>
         </el-tab-pane>
 
         <el-tab-pane label="事件" name="events" lazy>
+          <div id="span-detail-events" class="span-detail-block">
           <p v-if="sortedEvents.length === 0" class="span-inspector__muted" data-test="no-events">
             该 Trace 暂无事件
           </p>
@@ -606,10 +642,11 @@ function retry(spanId: string): void {
               </tr>
             </tbody>
           </table>
+                  </div>
         </el-tab-pane>
 
         <el-tab-pane label="错误" name="error" lazy>
-          <section data-test="span-error-tab">
+          <section id="span-detail-error" data-test="span-error-tab">
             <h4 class="span-inspector__label">span.error</h4>
             <p v-if="!span.error" class="span-inspector__muted" data-test="no-span-error">
               无错误
@@ -644,6 +681,7 @@ function retry(spanId: string): void {
         </el-tab-pane>
 
         <el-tab-pane label="元数据" name="metadata" lazy>
+          <div id="span-detail-metadata" class="span-detail-block">
           <h4 class="span-inspector__label">meta</h4>
           <JsonViewer :value="span.meta" :filename="`span-${span.span_id}-meta.json`" />
 
@@ -652,6 +690,7 @@ function retry(spanId: string): void {
 
           <h4 class="span-inspector__label">完整 Span 原始 JSON</h4>
           <JsonViewer :value="span" :filename="`span-${span.span_id}.json`" />
+          </div>
         </el-tab-pane>
       </el-tabs>
     </template>
@@ -723,9 +762,14 @@ function retry(spanId: string): void {
 }
 
 .span-inspector__list {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  align-items: start;
   gap: 10px;
+}
+
+.span-detail-block {
+  min-width: 0;
 }
 
 .span-inspector__card {
@@ -744,8 +788,8 @@ function retry(spanId: string): void {
 }
 
 .span-inspector__fields {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
   gap: 4px 14px;
   margin-bottom: 6px;
   color: #64748b;

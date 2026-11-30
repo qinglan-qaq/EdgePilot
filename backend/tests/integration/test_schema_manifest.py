@@ -6,8 +6,10 @@ EXPECTED_TABLES = {
     "workflows", "workflow_versions", "workflow_runs", "workflow_node_runs",
     "edge_nodes", "devices", "vision_events", "agent_runs", "knowledge_chunks", "audit_logs",
     "vision_tasks", "vision_results", "vision_models",
+    "device_connections", "device_points", "device_probe_results",
 }
 EXPECTED_COLUMNS = {
+    "devices": {"category", "fail_streak", "external_key"},
     "workflow_runs": {"root_span_id"},
     "workflow_node_runs": {"span_id"},
     "agent_runs": {"span_id", "total_tokens", "total_cost"},
@@ -23,7 +25,8 @@ TENANT_TABLES = {"users", "agents", "agent_versions", "model_configs", "tools",
                  "agent_tool_bindings", "workflows", "workflow_versions", "workflow_runs",
                  "workflow_node_runs", "edge_nodes", "devices", "vision_events",
                  "agent_runs", "knowledge_chunks", "audit_logs",
-                 "vision_tasks", "vision_results", "vision_models"}
+                 "vision_tasks", "vision_results", "vision_models",
+                 "device_connections", "device_points", "device_probe_results"}
 
 
 @pytest.mark.asyncio

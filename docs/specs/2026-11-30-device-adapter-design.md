@@ -214,7 +214,7 @@ class Reading:
 - **不复用** `vision/snapshot.py` 的 Pillow 占位图分支；只复用其子进程调用方式（带超时）。
 - **协议白名单**：`rtsp|rtsps|file`。`file` 仅允许落在 `storage_dir` 内（复用现有路径校验）。
 - **reconnect**：清空该设备在驱动内的会话缓存并重探；不重启设备。
-- **凭据**：`auth.secret_ref` 指向 Fernet 加密的密文列，驱动内存中拼装，日志与响应一律脱敏为 `rtsp://user:***@host/...`。
+- **凭据**：`auth.secret_ref` 指向 Fernet 加密的密文列，驱动内存中拼装，日志与响应一律脱敏为 `rtsp://user:***@host/...`。PR1 只存储密文、不注入驱动；非空 secret 在配置时被拒绝，注入在 PR2 实现。
 
 ### 5.7 工业硬件驱动（Modbus TCP）
 
@@ -332,7 +332,7 @@ occurred_at = reading.observed_at
 | GET | `/devices/{id}/probes` | 全部 | 最近探测记录 |
 | GET | `/devices/{id}/commands` | 全部 | 命令日志（不含密钥） |
 
-兼容性：现有 `GET/POST/PATCH/DELETE /devices` 与 `POST /devices/{id}/probe` 路径不变，后者行为由「发命令」改为「平台侧真实探测」，返回结构扩展但保留原有字段。
+兼容性：现有 `GET/POST/PATCH/DELETE /devices` 与 `POST /devices/{id}/probe` 路径不变；后者行为由「发命令」改为「平台侧真实探测」。**返回结构改为 `ProbeResultOut`，原 MQTT 语义字段（`accepted`/`topic`/`task_id`/`traceparent`）不再返回**——保留它们会误导调用方以为命令已下发，属有意的破坏性变更，需在 PR 描述中标注。
 
 ## 8 验收标准
 

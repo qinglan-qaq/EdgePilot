@@ -4,6 +4,7 @@ from app.models.agent import Agent, AgentToolBinding, AgentVersion
 from app.models.audit import AuditLog
 from app.models.base import Base, TenantMixin, TimestampMixin
 from app.models.device import Device, EdgeNode
+from app.models.device_link import DeviceConnection, DevicePoint, DeviceProbeResult
 from app.models.event import VisionEvent
 from app.models.knowledge import KnowledgeChunk
 from app.models.model_config import ModelConfig
@@ -30,6 +31,9 @@ __all__ = [
     "AgentRun",
     "EdgeNode",
     "Device",
+    "DeviceConnection",
+    "DevicePoint",
+    "DeviceProbeResult",
     "VisionEvent",
     "KnowledgeChunk",
     "AuditLog",

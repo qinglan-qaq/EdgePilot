@@ -87,11 +87,33 @@ curl -s -X POST http://127.0.0.1:8000/api/v1/auth/login \
 | POST | `/devices` | admin/operator | 创建设备 |
 | PATCH | `/devices/{device_id}` | admin/operator | 修改设备 |
 | DELETE | `/devices/{device_id}` | admin/operator | 删除设备 |
-| POST | `/devices/{device_id}/probe` | admin/operator | 触发 RTSP/抓帧探测（dry-run 语义，写审计） |
+| POST | `/devices/{device_id}/probe` | admin/operator | 平台侧 ffprobe 探测，返回宽高/编码/延迟；失败时响应 `data.error_code` 为 `codec_unsupported`/`probe_unreachable`/`probe_timeout`/`probe_auth_failed`/`connection_not_configured`/`connection_disabled`/`capability_not_supported`（写审计） |
+| POST | `/devices/{device_id}/capture` | admin/operator | 平台侧抓取单帧，可选查询参数 `at_ms`（毫秒偏移），返回 `image/jpeg`；ffmpeg 缺失时为 `capture_failed` |
+| GET | `/devices/{device_id}/connections` | 登录 | 列出设备全部连接（含已停用），返回协议、endpoint、能力、点位、`has_secret`、版本 |
+| PUT | `/devices/{device_id}/connections/{protocol}` | admin | 新增或覆盖指定协议的连接与点位（PUT 即启用，版本自增，写审计）；PR1 不支持凭据注入，非空 `secret` 返回 422 `profile_invalid` |
+| GET | `/devices/{device_id}/capabilities` | 登录 | 返回画像声明能力的可用性 `[{name, available}]`；驱动未实现的能力 `available=false`；未配置连接返回 409 |
+| POST | `/devices/{device_id}/reconnect` | admin/operator | 清理驱动会话后重新探测，返回探测结果；成功/失败都写一条 `device.probe` 审计（`reconnect=true`） |
+| GET | `/devices/{device_id}/probes` | 登录 | 最近探测记录，`size` 默认 10、范围 1–50，按时间倒序返回 `{items}` |
+| DELETE | `/devices/{device_id}/connections/{protocol}` | admin | 停用指定协议的连接配置；对不存在的连接幂等返回成功（软停用，写审计） |
 | GET | `/events` | 登录 | 事件列表，支持 `start/end/node_id/device_id/event_type/severity/status` |
 | GET | `/events/{event_id}` | 登录 | 事件详情 |
 | POST | `/events/{event_id}/ack` | admin/operator | 确认事件，写审计 |
 | GET | `/events/{event_id}/snapshot` | 登录 | 读取截图；路径必须落在 `storage_dir` 内 |
+
+最小连接画像（RTSP，无认证）：
+
+```json
+{
+  "schema_version": 1,
+  "protocol": "rtsp",
+  "endpoint": "rtsp://10.0.0.2:554/main",
+  "capabilities": ["device.health", "video.frame"],
+  "params": {"probe_timeout_ms": 5000},
+  "points": []
+}
+```
+
+`endpoint` 禁止内嵌 `user:pass@` 或 `password=`/`token=` 查询参数；`params` 中的 `password/passwd/pwd/token/secret` 键同样会被拒绝。目标地址还必须落在 `device_allowed_cidrs` 内（`device_adapter_allow_private=true` 时额外允许 RFC1918、loopback 与 IPv6 ULA；链路本地/云元数据/未指定地址始终拒绝），否则探测返回 422。
 
 事件写入不走 HTTP，而是 edge-agent 通过 MQTT 上行：
 

@@ -44,19 +44,28 @@ export interface ApiEnvelope<T> {
 
 /**
  * 前端统一的业务异常。
- * status 为 HTTP 状态码，网络错误时为 0；code 为后端信封中的业务码。
+ * status 为 HTTP 状态码，网络错误时为 0；code 为后端信封中的数字业务码；
+ * data 保留信封中的 `data`（设备探测/抓图的字符串错误码放在这里）。
  */
 export class ApiError extends Error {
   readonly status: number
   readonly code: number
   readonly traceId: string | null
+  readonly data: unknown
 
-  constructor(status: number, code: number, message: string, traceId: string | null = null) {
+  constructor(
+    status: number,
+    code: number,
+    message: string,
+    traceId: string | null = null,
+    data: unknown = null,
+  ) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.code = code
     this.traceId = traceId
+    this.data = data
   }
 }
 
@@ -124,6 +133,7 @@ function toApiError(error: unknown): ApiError {
         payload.code || status,
         payload.message || `请求失败（HTTP ${status}）`,
         payload.trace_id ?? null,
+        payload.data,
       )
     }
 
@@ -134,7 +144,8 @@ function toApiError(error: unknown): ApiError {
         message = detail
       }
     }
-    return new ApiError(status, status, message, null)
+    // 非信封错误体（例如 responseType: 'blob' 抓图失败时的 Blob）原样留给调用方解析。
+    return new ApiError(status, status, message, null, payload)
   }
 
   if (error instanceof Error && error.message) {
@@ -186,7 +197,13 @@ function unwrapResponse<T>(response: AxiosResponse<unknown>): T {
       return payload.data as T
     }
     const status = response.status >= 400 ? response.status : payload.code
-    throw new ApiError(status, payload.code, payload.message || '请求失败', payload.trace_id ?? null)
+    throw new ApiError(
+      status,
+      payload.code,
+      payload.message || '请求失败',
+      payload.trace_id ?? null,
+      payload.data,
+    )
   }
   // 非信封响应（例如网关直出）按原样返回，保证兼容性
   return payload as T
