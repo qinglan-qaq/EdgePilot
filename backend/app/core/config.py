@@ -79,7 +79,7 @@ class Settings(BaseSettings):
     vision_target_frames: int = 900
     vision_max_samples: int = 2000
     vision_max_frame_stride: int = 300
-    vision_default_conf: float = 0.25
+    vision_default_conf: float = 0.6
     vision_event_conf: float = 0.6
     vision_event_cooldown_s: int = 5
     vision_trigger_enabled: bool = True

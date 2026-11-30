@@ -67,7 +67,7 @@ class Settings:
     imgsz: int = 640
     iou: float = 0.45
     max_det: int = 100
-    default_conf: float = 0.25
+    default_conf: float = 0.6
     token: str = ""
     preload: bool = True
     max_workers: int = 1
