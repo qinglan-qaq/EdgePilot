@@ -134,11 +134,16 @@ class BaseDriver(ABC):
 
     async def _guard(self, cfg: ConnectionConfig, kind: str,
                      call: Callable[[ConnectionConfig], object]):
+        cm = asyncio.timeout(cfg.timeout_s(kind))
         try:
-            async with asyncio.timeout(cfg.timeout_s(kind)):
+            async with cm:
                 return await call(cfg)  # type: ignore[misc]
         except TimeoutError as exc:
-            raise AdapterError(TIMEOUT_CODES[kind], f"{kind} 超时") from exc
+            # 内建 TimeoutError 也可能来自驱动内部（如 socket 超时），
+            # 只有预算到期才归为对应动作的超时码，其余按协议错误处理。
+            if cm.expired():
+                raise AdapterError(TIMEOUT_CODES[kind], f"{kind} 超时") from exc
+            raise AdapterError("protocol_error", str(exc)) from exc
         except AdapterError:
             raise
         except ValueError as exc:
