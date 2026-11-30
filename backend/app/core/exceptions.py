@@ -47,3 +47,15 @@ class PayloadTooLarge(AppError):
 
 class InsufficientStorage(AppError):
     code = http_status = 507
+
+
+class Unprocessable(AppError):
+    code = http_status = 422
+
+
+class BadGateway(AppError):
+    code = http_status = 502
+
+
+class GatewayTimeout(AppError):
+    code = http_status = 504

@@ -1,0 +1,153 @@
+from __future__ import annotations
+
+import asyncio
+from abc import ABC, abstractmethod
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import ClassVar, Literal
+
+ERROR_HTTP_STATUS = {
+    "capability_not_supported": 409,
+    "connection_not_configured": 409,
+    "connection_disabled": 409,
+    "profile_invalid": 422,
+    "point_not_found": 422,
+    "value_out_of_range": 422,
+    "probe_auth_failed": 502,
+    "codec_unsupported": 502,
+    "capture_failed": 502,
+    "protocol_error": 502,
+    "write_rejected": 502,
+    "probe_unreachable": 504,
+    "probe_timeout": 504,
+    "circuit_open": 503,
+}
+
+# 超时预算按动作类型换算成对应错误码；捕获类超时归入 capture_failed（spec §5.4 未单列 capture_timeout）。
+TIMEOUT_CODES = {"probe": "probe_timeout", "capture": "capture_failed",
+                 "read": "protocol_error", "write": "write_rejected"}
+DEFAULT_TIMEOUT_MS = {"probe": 5000, "capture": 8000, "read": 3000, "write": 5000}
+
+QUALITIES = ("good", "uncertain", "bad")
+CONDITIONS = ("ok", "failure", "check", "out_of_spec", "maintenance")
+
+
+class AdapterError(Exception):
+    def __init__(self, code: str, message: str | None = None) -> None:
+        if code not in ERROR_HTTP_STATUS:
+            raise ValueError(f"未知错误码: {code}")
+        self.code = code
+        self.message = message or code
+        self.http_status = ERROR_HTTP_STATUS[code]
+        super().__init__(self.message)
+
+
+@dataclass(frozen=True)
+class Reading:
+    point: str
+    value: float | int | str | bool
+    quality: Literal["good", "uncertain", "bad"]
+    unit: str | None
+    observed_at: datetime
+    seq: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.quality not in QUALITIES:
+            raise ValueError(f"quality 非法: {self.quality}")
+        if self.observed_at.tzinfo is None:
+            raise ValueError("observed_at 必须带时区")
+
+
+@dataclass(frozen=True)
+class Frame:
+    data: bytes
+    captured_at: datetime
+    width: int | None = None
+    height: int | None = None
+
+
+@dataclass(frozen=True)
+class ProbeResult:
+    ok: bool
+    condition: str = "ok"
+    error_code: str | None = None
+    width: int | None = None
+    height: int | None = None
+    codec: str | None = None
+    fps: float | None = None
+    bitrate: int | None = None
+    latency_ms: int | None = None
+
+
+@dataclass(frozen=True)
+class PointConfig:
+    key: str
+    direction: Literal["read", "write"] = "read"
+    address: dict = field(default_factory=dict)
+    data_type: str | None = None
+    unit: str | None = None
+    scale: float = 1.0
+    deadband: float = 0.0
+    enabled: bool = True
+
+
+@dataclass(frozen=True)
+class ConnectionConfig:
+    device_id: int
+    protocol: str
+    endpoint: str
+    secret: str | None
+    params: dict
+    points: tuple[PointConfig, ...]
+    capabilities: frozenset[str]
+
+    def timeout_s(self, kind: str) -> float:
+        raw = self.params.get(f"{kind}_timeout_ms", DEFAULT_TIMEOUT_MS[kind])
+        return float(raw) / 1000.0
+
+
+class BaseDriver(ABC):
+    protocol: ClassVar[str]
+    capabilities: ClassVar[frozenset[str]] = frozenset()
+
+    def supports(self, capability: str) -> bool:
+        return capability in self.capabilities
+
+    def require(self, capability: str) -> None:
+        if not self.supports(capability):
+            raise AdapterError("capability_not_supported", capability)
+
+    async def describe(self) -> dict:
+        return {"protocol": self.protocol, "capabilities": sorted(self.capabilities)}
+
+    async def probe(self, cfg: ConnectionConfig) -> ProbeResult:
+        self.require("device.health")
+        return await self._guard(cfg, "probe", self._probe)
+
+    async def capture(self, cfg: ConnectionConfig, at_ms: int | None = None) -> Frame:
+        self.require("video.frame")
+        return await self._guard(cfg, "capture", lambda c: self._capture(c, at_ms))
+
+    async def reconnect(self, cfg: ConnectionConfig) -> None:
+        return None
+
+    async def _guard(self, cfg: ConnectionConfig, kind: str,
+                     call: Callable[[ConnectionConfig], object]):
+        try:
+            async with asyncio.timeout(cfg.timeout_s(kind)):
+                return await call(cfg)  # type: ignore[misc]
+        except TimeoutError as exc:
+            raise AdapterError(TIMEOUT_CODES[kind], f"{kind} 超时") from exc
+        except AdapterError:
+            raise
+        except ValueError as exc:
+            raise AdapterError("protocol_error", str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001 - 驱动内部异常统一分类
+            raise AdapterError("protocol_error", str(exc)) from exc
+
+    @abstractmethod
+    async def _probe(self, cfg: ConnectionConfig) -> ProbeResult: ...
+
+    async def _capture(self, cfg: ConnectionConfig, at_ms: int | None) -> Frame:
+        raise AdapterError("capability_not_supported", "video.frame")
