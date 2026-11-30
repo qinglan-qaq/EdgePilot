@@ -342,7 +342,6 @@ def test_valid_profile_is_normalised():
     p = validate_profile(OK)
     assert p.protocol == "rtsp"
     assert p.capabilities == frozenset({"device.health", "video.frame"})
-    assert p.timeout_ms("probe") == 5000
 
 
 def test_missing_schema_version_is_rejected():
@@ -436,10 +435,6 @@ class ValidatedProfile:
     capabilities: frozenset[str]
     points: tuple[PointConfig, ...]
     params: dict
-
-    def timeout_ms(self, kind: str) -> int | None:
-        raw = self.params.get(f"{kind}_timeout_ms")
-        return int(raw) if raw is not None else None
 
 
 def _fail(field: str, reason: str) -> AdapterError:
