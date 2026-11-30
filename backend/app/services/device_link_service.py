@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -72,8 +73,11 @@ class DeviceLinkService:
         cfg = self.repo.to_config(connection, points)
         settings = get_settings()
         # 出站边界统一在拿到连接后、调驱动前校验，避免绕过 API 直接探测任意网段。
-        ensure_target_allowed(
+        # getaddrinfo 是阻塞调用，必须放到线程里，否则会卡住整个事件循环。
+        await asyncio.to_thread(
+            ensure_target_allowed,
             cfg.endpoint,
+            protocol=cfg.protocol,
             allowed_cidrs=settings.device_allowed_cidrs,
             allow_private=settings.device_adapter_allow_private,
         )

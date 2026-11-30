@@ -95,6 +95,10 @@ curl -s -X POST http://127.0.0.1:8000/api/v1/auth/login \
 | POST | `/devices/{device_id}/reconnect` | admin/operator | 清理驱动会话后重新探测，返回探测结果；成功/失败都写一条 `device.probe` 审计（`reconnect=true`） |
 | GET | `/devices/{device_id}/probes` | 登录 | 最近探测记录，`size` 默认 10、范围 1–50，按时间倒序返回 `{items}` |
 | DELETE | `/devices/{device_id}/connections/{protocol}` | admin | 停用指定协议的连接配置；对不存在的连接幂等返回成功（软停用，写审计） |
+| GET | `/events` | 登录 | 事件列表，支持 `start/end/node_id/device_id/event_type/severity/status` |
+| GET | `/events/{event_id}` | 登录 | 事件详情 |
+| POST | `/events/{event_id}/ack` | admin/operator | 确认事件，写审计 |
+| GET | `/events/{event_id}/snapshot` | 登录 | 读取截图；路径必须落在 `storage_dir` 内 |
 
 最小连接画像（RTSP，无认证）：
 
@@ -109,11 +113,7 @@ curl -s -X POST http://127.0.0.1:8000/api/v1/auth/login \
 }
 ```
 
-`endpoint` 禁止内嵌 `user:pass@` 或 `password=`/`token=` 查询参数；`params` 中的 `password/passwd/pwd/token/secret` 键同样会被拒绝。目标地址还必须落在 `device_allowed_cidrs` 内（或 `device_adapter_allow_private=true` 时允许 loopback/private），否则探测返回 422。
-| GET | `/events` | 登录 | 事件列表，支持 `start/end/node_id/device_id/event_type/severity/status` |
-| GET | `/events/{event_id}` | 登录 | 事件详情 |
-| POST | `/events/{event_id}/ack` | admin/operator | 确认事件，写审计 |
-| GET | `/events/{event_id}/snapshot` | 登录 | 读取截图；路径必须落在 `storage_dir` 内 |
+`endpoint` 禁止内嵌 `user:pass@` 或 `password=`/`token=` 查询参数；`params` 中的 `password/passwd/pwd/token/secret` 键同样会被拒绝。目标地址还必须落在 `device_allowed_cidrs` 内（`device_adapter_allow_private=true` 时额外允许 RFC1918、loopback 与 IPv6 ULA；链路本地/云元数据/未指定地址始终拒绝），否则探测返回 422。
 
 事件写入不走 HTTP，而是 edge-agent 通过 MQTT 上行：
 
