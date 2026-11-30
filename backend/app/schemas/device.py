@@ -60,3 +60,52 @@ class DeviceProbeOut(BaseModel):
     task_id: str
     traceparent: str
     topic: str
+
+
+class ConnectionUpsert(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    profile: dict
+    secret: str | None = Field(default=None, max_length=512)
+
+
+class ConnectionOut(BaseModel):
+    id: int
+    protocol: str
+    endpoint: str
+    capabilities: list[str]
+    params: dict
+    is_active: bool
+    has_secret: bool
+    version: int
+
+
+class CapabilityOut(BaseModel):
+    name: str
+    available: bool
+
+
+class ProbeResultOut(BaseModel):
+    ok: bool
+    condition: str
+    error_code: str | None = None
+    width: int | None = None
+    height: int | None = None
+    codec: str | None = None
+    fps: float | None = None
+    bitrate: int | None = None
+    latency_ms: int | None = None
+
+
+class ProbeRecordOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    ok: bool
+    condition: str
+    error_code: str | None
+    width: int | None
+    height: int | None
+    codec: str | None
+    latency_ms: int | None
+    checked_at: datetime

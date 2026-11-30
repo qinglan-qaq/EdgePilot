@@ -13,7 +13,7 @@ from app.adapters.base import AdapterError, ConnectionConfig, PointConfig
 from app.adapters.profile import ValidatedProfile
 from app.core.crypto import decrypt_key, encrypt_key
 from app.core.tenancy import get_tenant_id
-from app.models.device_link import DeviceConnection, DevicePoint
+from app.models.device_link import DeviceConnection, DevicePoint, DeviceProbeResult
 from app.repositories.base import BaseRepository
 from app.repositories.device_repo import DeviceRepo
 
@@ -123,6 +123,19 @@ class DeviceLinkRepo(BaseRepository[DeviceConnection]):
         """列出设备名下全部连接（含已停用），按创建顺序返回。"""
         rows = await self.session.scalars(
             self.select(DeviceConnection.device_id == device_id).order_by(DeviceConnection.id)
+        )
+        return list(rows.all())
+
+    async def recent_probes(self, device_id: int, limit: int = 10) -> list[DeviceProbeResult]:
+        """按探测时间倒序返回设备最近的探测记录。"""
+        rows = await self.session.scalars(
+            select(DeviceProbeResult)
+            .where(
+                DeviceProbeResult.tenant_id == get_tenant_id(),
+                DeviceProbeResult.device_id == device_id,
+            )
+            .order_by(DeviceProbeResult.checked_at.desc(), DeviceProbeResult.id.desc())
+            .limit(limit)
         )
         return list(rows.all())
 

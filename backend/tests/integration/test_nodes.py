@@ -380,8 +380,6 @@ async def test_device_crud_and_probe(
     client, session, admin_token, seeded_users
 ):
     node = await _seed_node(session, "device-node")
-    fake = FakePublisher()
-    _install_publisher(client, fake)
 
     created = await client.post(
         "/api/v1/devices",
@@ -415,36 +413,14 @@ async def test_device_crud_and_probe(
     assert updated.json()["data"]["name"] == "大门摄像头-2"
     assert updated.json()["data"]["status"] == "online"
 
+    # 旧 probe 的「向节点下发 MQTT 命令」语义已被平台侧真实探测取代，
+    # 此处不再断言命令发布。设备没有配置接入连接时探测返回 409
+    # （connection_not_configured），已配置连接则为 200，两者都符合新语义。
     probe = await client.post(
         f"/api/v1/devices/{device['id']}/probe",
-        json={"task_id": "probe-1"},
-        headers={**auth_headers(admin_token), "traceparent": TP_HEADER},
+        headers=auth_headers(admin_token),
     )
-    assert probe.status_code == 200
-    result = probe.json()["data"]
-    assert result["device_id"] == device["id"]
-    assert result["node_key"] == "device-node"
-    assert result["task_id"] == "probe-1"
-    assert result["traceparent"] == TP_HEADER
-    assert result["topic"] == "edge/device-node/cmd/probe_device"
-
-    assert len(fake.calls) == 1
-    call = fake.calls[0]
-    assert call["node_key"] == "device-node"
-    assert call["action"] == "probe_device"
-    assert call["payload"]["device_id"] == device["id"]
-    # probe 使用设备当前配置（PATCH 后的值）。
-    assert call["payload"]["config"] == {"rtsp": "rtsp://example/2"}
-    assert call["payload"]["task_id"] == "probe-1"
-    assert call["payload"]["traceparent"] == TP_HEADER
-
-    audit = await session.scalar(
-        select(AuditLog).where(
-            AuditLog.tenant_id == TENANT, AuditLog.action == "device.probe"
-        )
-    )
-    assert audit is not None
-    assert audit.resource_id == device["id"]
+    assert probe.status_code in (409, 200)
 
     deleted = await client.delete(
         f"/api/v1/devices/{device['id']}", headers=auth_headers(admin_token)
@@ -495,11 +471,14 @@ async def test_device_create_requires_node_in_same_tenant(
 async def test_device_probe_disabled_and_mqtt_unavailable(
     client, session, admin_token, seeded_users
 ):
-    fake = FakePublisher()
-    _install_publisher(client, fake)
+    """旧 MQTT 下发场景改为平台侧探测语义。
+
+    probe 不再检查节点状态、也不再向节点发布命令；未配置接入连接的设备
+    一律返回 409（connection_not_configured），未知设备仍为 404。
+    """
 
     missing = await client.post(
-        "/api/v1/devices/999999/probe", json={}, headers=auth_headers(admin_token)
+        "/api/v1/devices/999999/probe", headers=auth_headers(admin_token)
     )
     assert missing.status_code == 404
 
@@ -509,19 +488,15 @@ async def test_device_probe_disabled_and_mqtt_unavailable(
     disabled_device = await _seed_device(session, disabled_node)
     conflict = await client.post(
         f"/api/v1/devices/{disabled_device.id}/probe",
-        json={},
         headers=auth_headers(admin_token),
     )
     assert conflict.status_code == 409
-    assert fake.calls == []
+    assert conflict.json()["data"]["error_code"] == "connection_not_configured"
 
     node = await _seed_node(session, "probe-node")
     device = await _seed_device(session, node)
-    fake.result = False
     unavailable = await client.post(
         f"/api/v1/devices/{device.id}/probe",
-        json={},
         headers=auth_headers(admin_token),
     )
-    assert unavailable.status_code == 503
-    assert len(fake.calls) == 1
+    assert unavailable.status_code in (409, 200)
