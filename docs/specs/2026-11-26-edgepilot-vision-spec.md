@@ -511,6 +511,7 @@ CREATE TABLE vision_models (
 | GET | `/vision/tasks/{task_uid}/results` | 登录 | 帧级结果（过滤/分页） |
 | POST | `/vision/tasks/{task_uid}/cancel` | admin/operator | 取消 |
 | POST | `/vision/tasks/{task_uid}/retry` | admin/operator | 失败/取消后重试 |
+| DELETE | `/vision/tasks/{task_uid}` | admin | 删除视频/artifact/截图，保留任务摘要；幂等，运行中 409 `task_running` |
 | GET | `/vision/tasks/{task_uid}/events` | 登录 | 该任务事件 |
 | GET | `/vision/tasks/{task_uid}/video?token=…` | 签名 | Range 视频流 |
 | POST | `/vision/tasks/{task_uid}/analyze` | admin/operator | 直接 Agent 研判 |
@@ -956,7 +957,7 @@ CREATE TABLE vision_models (
 
 ## 13. 安全与权限
 
-- **角色**：读接口所有登录角色；上传/取消/重试/研判仅 admin、operator；viewer 上传按钮隐藏且接口 403。
+- **角色**：读接口所有登录角色；上传/取消/重试/研判仅 admin、operator；删除任务仅 admin；viewer 上传按钮隐藏且接口 403。
 - **租户**：所有查询显式带 `tenant_id`；跨租户统一 404。签名 token 绑定租户与任务。
 - **路径**：服务器生成 `task_uid` 作为文件名；`video_path` 存相对路径；读取前 `resolve()` 并校验在 `VISION_STORAGE_DIR` 内，阻止 `..`。
 - **上传**：后缀 + 魔数 + 大小；不信任 `Content-Type`；`UploadFile` 分块写盘。

@@ -25,7 +25,7 @@
 
 | 类别 | 文件 |
 | --- | --- |
-| API | `backend/app/api/v1/vision.py`（新增，14 路由）、`backend/app/api/v1/router.py`（挂载） |
+| API | `backend/app/api/v1/vision.py`（新增，15 路由）、`backend/app/api/v1/router.py`（挂载） |
 | 配置/入口 | `backend/app/core/config.py`（25 个 `VISION_*` 配置）、`backend/app/core/exceptions.py`（Conflict→409）、`backend/app/main.py`（轮询器 lifespan、关闭时停轮询） |
 | 模型 | `backend/app/models/vision.py`（3 表）、`backend/app/models/__init__.py` |
 | 仓储 | `backend/app/repositories/vision_repo.py`、`backend/app/repositories/workflow_repo.py`（按事件类型/载荷查找运行） |
@@ -161,9 +161,9 @@
 
 ## 4. 新增 API 清单
 
-### 4.1 后端（14，前缀 `/api/v1/vision`）
+### 4.1 后端（15，前缀 `/api/v1/vision`）
 
-读接口任意登录角色；写接口 `admin/operator`；视频路由只认签名 token，不需要 `Authorization`。
+读接口任意登录角色；写接口 `admin/operator`；删除任务仅 `admin`；视频路由只认签名 token，不需要 `Authorization`。
 
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
@@ -177,6 +177,7 @@
 | POST | `/vision/tasks` | admin/operator | multipart 上传；可选 `conf_threshold/frame_stride/target_samples/zones`；幂等返回 `deduplicated=true` |
 | POST | `/vision/tasks/{task_uid}/cancel` | admin/operator | 终态幂等；推理服务不可达时仍在平台侧取消 |
 | POST | `/vision/tasks/{task_uid}/retry` | admin/operator | 仅 `failed/cancelled`；重派同一任务，最多 3 次 |
+| DELETE | `/vision/tasks/{task_uid}` | admin | 删除视频/artifact/截图，保留任务摘要并写审计；幂等，运行中 409 `task_running` |
 | POST | `/vision/tasks/{task_uid}/trigger` | admin/operator | 受控重触发工作流；复用任务级幂等运行 |
 | POST | `/vision/tasks/{task_uid}/analyze` | admin/operator | 用任务最新事件做 Agent 研判；同任务复用运行 |
 | POST | `/vision/events/{event_id}/analyze` | admin/operator | 研判指定事件（归属其任务） |
@@ -197,7 +198,7 @@
 
 ### 4.3 错误码
 
-- 上传/查询 HTTP 原因：`invalid_file_type`、`invalid_zones`、`invalid_media_token`、`task_not_found`、`event_not_found`、`artifact_missing`、`video_missing`、`result_not_found`、`task_not_retryable`、`retry_limit_exceeded`、`trigger_pending`、`no_vision_events`、`vision_agent_missing`、`vision_agent_running`、`upload_conflict`、`file_too_large`、`video_too_long`、`artifact_unreadable`、`vision_disabled`、`artifact_corrupted`、`storage_write_failed`。
+- 上传/查询/删除 HTTP 原因：`invalid_file_type`、`invalid_zones`、`invalid_media_token`、`task_not_found`、`task_running`、`event_not_found`、`artifact_missing`、`video_missing`、`result_not_found`、`task_not_retryable`、`retry_limit_exceeded`、`trigger_pending`、`no_vision_events`、`vision_agent_missing`、`vision_agent_running`、`upload_conflict`、`file_too_large`、`video_too_long`、`artifact_unreadable`、`vision_disabled`、`artifact_corrupted`、`storage_write_failed`。admin 专用接口（DELETE）对非 admin 返回 403（无 `data.reason`）。
 - 任务级 `error_code`：`video_missing`、`decode_failed`、`empty_video`、`model_unavailable`、`inference_failed`、`queue_full`、`service_shutting_down`、`timeout`、`cancelled`、`service_restarted`、`vision_job_lost`、`vision_service_unavailable`、`vision_failed`、`artifact_unreadable`、`purged`。
 - 统一响应包络 `{code, message, data, trace_id}`；`code` 与 HTTP 状态一致，业务原因在 `data.reason`。
 
@@ -234,7 +235,9 @@ WHERE trigger_type = 'event'
 
 ### 5.4 开发库实际状态
 
-- 开发库已升级到 `0006_vision`（head），迁移链 `0005_obs_analytics_indexes → 0006_vision` 无分叉。
+- 截至 2026-12-01，开发库已升级到 `0008_vision_trace`（head），迁移链
+  `0005_obs_analytics_indexes → 0006_vision → 0007_device_adapter → 0008_vision_trace`
+  无分叉；2026-11-26 交付时为 `0006_vision`。
 - 已写入：演示用户（seed 幂等，`unchanged=3`）、演示 Agent、`园区周界巡检（演示）`（id 1，已发布）、`视觉事件研判（演示）`（id 4，已发布）、`vision_models` 的 `yolo11n` 登记行（`model_version=yolo11n-0ebbc80d4a76`）。
 
 ## 6. 前端功能

@@ -176,12 +176,14 @@ See [architecture](./docs/architecture.md) and [data model](./docs/er.md).
 ## Tests
 
 ```bash
-cd backend && python -m pytest -q          # 882 passed, 1 skipped
+cd backend && REDIS_URL=redis://localhost:16379/0 python -m pytest -q   # 882 passed, 1 skipped
 cd edge-agent && python -m pytest -q       # 8 passed
 cd web && npm test                          # 145 passed
 cd web && npm run build                    # type check + build
 ```
 
+> Backend tests need a reachable Redis; compose maps it to 16379, and the stack-health and
+> rate-limit cases fail when nothing listens on the default 6379.
 > The frontend `npm test` run occasionally flakes on timer-dependent cases when files run in parallel; it passes reliably with `--no-file-parallelism`.
 
 Measured delivery numbers (mocks and real LLM reported separately):
