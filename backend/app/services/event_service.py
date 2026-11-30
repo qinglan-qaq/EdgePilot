@@ -86,12 +86,24 @@ class EventService:
         )
         return row
 
-    def snapshot_file(self, row: VisionEvent, storage_dir: str | Path) -> tuple[Path, str]:
+    def snapshot_file(
+        self,
+        row: VisionEvent,
+        storage_dir: str | Path,
+        vision_root: str | Path | None = None,
+    ) -> tuple[Path, str]:
         """返回快照绝对路径与 media type；无快照/越界/文件缺失统一 404。"""
         if not row.snapshot_path:
             raise NotFound("事件没有快照")
+        payload = row.payload or {}
+        # 视频事件的 snapshot_path 相对 vision 存储根；其余来源（edge-agent/MQTT）沿用 storage_dir。
+        root = (
+            vision_root
+            if payload.get("source") == "video_upload" and vision_root
+            else storage_dir
+        )
         try:
-            path = resolve_snapshot_path(storage_dir, row.snapshot_path)
+            path = resolve_snapshot_path(root, row.snapshot_path)
         except ValueError:
             raise NotFound("快照不存在") from None
         if not path.is_file():

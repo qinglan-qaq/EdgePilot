@@ -29,6 +29,11 @@ def get_storage_dir() -> str:
     return get_settings().storage_dir
 
 
+def get_vision_storage_dir() -> str:
+    """视觉事件快照根；与 storage_dir 分开，测试可 override。"""
+    return str(get_settings().vision_storage_root)
+
+
 @router.get("")
 async def list_events(
     params: PageParams = Depends(),
@@ -92,10 +97,11 @@ async def ack_event(
 async def get_event_snapshot(
     event_id: int,
     storage_dir: str = Depends(get_storage_dir),
+    vision_root: str = Depends(get_vision_storage_dir),
     _: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db),
 ) -> FileResponse:
     service = EventService(session)
     row = await service.get(event_id)
-    path, media_type = service.snapshot_file(row, storage_dir)
+    path, media_type = service.snapshot_file(row, storage_dir, vision_root)
     return FileResponse(path, media_type=media_type)
