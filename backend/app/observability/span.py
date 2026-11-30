@@ -69,7 +69,7 @@ class SpanHandle:
         self._retrievals.append(rec)
         return self
 
-    def finish(self, status: str = "succeeded") -> None:
+    def finish(self, status: str = "succeeded", *, end_time: datetime | None = None) -> None:
         """结束 span：一次性投递 span.close（含全部子记录）并恢复父 span。
 
         关键节点：
@@ -80,10 +80,16 @@ class SpanHandle:
 
         Args:
             status: 终态，succeeded / failed / timeout / cancelled / waiting_approval。
+            end_time: 显式结束时间，None 时按墙钟推导（默认行为不变）。
         """
         if self._status != "running":
             return
         self._status = status
+        duration_ms = (
+            (end_time - self.start_time).total_seconds() * 1000
+            if end_time is not None
+            else _now_ms() - self._started
+        )
         self.tracer.emit({
             "kind": "span.close",
             "tenant_id": self.tenant_id,
@@ -100,7 +106,7 @@ class SpanHandle:
             "tool_id": self.tool_id,
             "version": self.version,
             "start_time": self.start_time,
-            "duration_ms": _now_ms() - self._started,
+            "duration_ms": duration_ms,
             "input": self._input,
             "output": self._output,
             "error": self._error,
@@ -142,7 +148,7 @@ class NullSpan:
     def record_llm_call(self, rec): return self
     def record_tool_call(self, rec): return self
     def record_retrieval(self, rec): return self
-    def finish(self, status="succeeded"): return None
+    def finish(self, status="succeeded", *, end_time=None): return None
 
     async def __aenter__(self): return self
     async def __aexit__(self, exc_type, exc, tb): return False
@@ -166,7 +172,7 @@ class TraceHandle:
         self._output = value
         return self
 
-    def close(self, status: str = "succeeded") -> None:
+    def close(self, status: str = "succeeded", *, end_time: datetime | None = None) -> None:
         """结束 trace：投递 trace.close，并把上下文还给外层。
 
         关键节点：
@@ -176,10 +182,16 @@ class TraceHandle:
 
         Args:
             status: 终态，succeeded / failed / timeout / cancelled。
+            end_time: 显式结束时间，None 时按墙钟推导（默认行为不变）。
         """
         if self._status != "running":
             return
         self._status = status
+        duration_ms = (
+            (end_time - self.start_time).total_seconds() * 1000
+            if end_time is not None
+            else _now_ms() - (self.start_time.timestamp() * 1000)
+        )
         self.tracer.emit({
             "kind": "trace.close",
             "tenant_id": self.tenant_id,
@@ -190,7 +202,7 @@ class TraceHandle:
             "status": status,
             "output": self._output,
             "start_time": self.start_time,
-            "duration_ms": _now_ms() - (self.start_time.timestamp() * 1000),
+            "duration_ms": duration_ms,
         })
         # trace 结束后把上下文还给外层（嵌套 trace 或复用的 worker 上下文）
         from app.observability import context as obs_context
@@ -220,7 +232,7 @@ class NullTrace:
 
     def set_output(self, value): return self
 
-    def close(self, status="succeeded"):
+    def close(self, status="succeeded", *, end_time=None):
         from app.observability import context as obs_context
         if obs_context.current_trace.get() is self:
             obs_context.current_trace.set(self._prev_trace)

@@ -54,7 +54,7 @@ class Tracer:
         return True
 
     def start_trace(self, name, *, source="workflow_run", user_id=None, session_id=None,
-                    input=None, metadata=None):
+                    input=None, metadata=None, start_time=None):
         """开启一条 trace，并立即写入 trace.start 与根 workflow span。
 
         关键节点：
@@ -70,6 +70,7 @@ class Tracer:
             session_id: 会话标识，可为 None。
             input: trace 输入，按采集模式脱敏后保存。
             metadata: 附加元数据。
+            start_time: 显式起始时间，None 时取当前时间（默认行为不变）。
 
         Returns:
             TraceHandle；未采集时为 NullTrace。
@@ -92,10 +93,11 @@ class Tracer:
         except TenantNotSetError:
             # 观测不因缺租户而抛异常，但也不会写入任何记录
             return _null("no_tenant")
+        started_at = start_time or datetime.now(timezone.utc)
         trace = TraceHandle(
             tracer=self, tenant_id=tenant_id, trace_id=_hex32(),
             root_span_id=_hex16(), name=name,
-            source=source, start_time=datetime.now(timezone.utc),
+            source=source, start_time=started_at,
             _prev_trace=prev_trace, _prev_span=prev_span,
         )
         # 关键节点 2：先写 trace 头，再写根 span；两者都走同一条采集队列。
@@ -134,7 +136,7 @@ class Tracer:
         return trace
 
     def start_span(self, name, span_type, *, attempt=1, agent_id=None, agent_version=None,
-                   node_id=None, tool_id=None, version=None):
+                   node_id=None, tool_id=None, version=None, start_time=None):
         """在当前 trace 下开启子 span；未采集时返回 NullSpan 占位。
 
         关键节点：
@@ -151,6 +153,7 @@ class Tracer:
             node_id: 关联工作流节点 ID，可为 None。
             tool_id: 关联工具标识，可为 None。
             version: 关联 Prompt/Agent 版本，可为 None。
+            start_time: 显式起始时间，None 时取当前时间（默认行为不变）。
 
         Returns:
             SpanHandle；未采集时为 NullSpan。
@@ -160,14 +163,16 @@ class Tracer:
         if not self.enabled or trace is None or isinstance(trace, NullTrace):
             return NullSpan()
         parent = context.current_span.get()
+        started_at = start_time or datetime.now(timezone.utc)
         span = SpanHandle(
             tracer=self, tenant_id=trace.tenant_id, trace_id=trace.trace_id,
             span_id=_hex16(),
             parent_span_id=(parent.span_id if parent else trace.root_span_id),
             name=name, span_type=span_type,
-            start_time=datetime.now(timezone.utc), attempt=attempt,
+            start_time=started_at, attempt=attempt,
             agent_id=agent_id, agent_version=agent_version, node_id=node_id,
             tool_id=tool_id, version=version,
+            _started=started_at.timestamp() * 1000.0,
             _prev_span=parent,
         )
         context.current_span.set(span)
