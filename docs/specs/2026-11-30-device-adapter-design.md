@@ -332,7 +332,7 @@ occurred_at = reading.observed_at
 | GET | `/devices/{id}/probes` | 全部 | 最近探测记录 |
 | GET | `/devices/{id}/commands` | 全部 | 命令日志（不含密钥） |
 
-兼容性：现有 `GET/POST/PATCH/DELETE /devices` 与 `POST /devices/{id}/probe` 路径不变，后者行为由「发命令」改为「平台侧真实探测」，返回结构扩展但保留原有字段。
+兼容性：现有 `GET/POST/PATCH/DELETE /devices` 与 `POST /devices/{id}/probe` 路径不变；后者行为由「发命令」改为「平台侧真实探测」。**返回结构改为 `ProbeResultOut`，原 MQTT 语义字段（`accepted`/`topic`/`task_id`/`traceparent`）不再返回**——保留它们会误导调用方以为命令已下发，属有意的破坏性变更，需在 PR 描述中标注。
 
 ## 8 验收标准
 
