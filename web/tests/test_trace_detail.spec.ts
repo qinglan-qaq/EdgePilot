@@ -487,3 +487,33 @@ describe('Trace 详情三栏页', () => {
     expect(wrapper.find('[data-test="span-timeline"]').exists()).toBe(true)
   })
 })
+
+describe('Trace 详情布局锚点', () => {
+  it('Span 树与时间线同排，详情区排在两者下方', async () => {
+    const { wrapper } = await mountPage()
+    const grid = wrapper.find('#trace-detail-grid')
+    expect(grid.exists()).toBe(true)
+
+    const order = Array.from((grid.element as HTMLElement).children).map((el) => el.id)
+    expect(order).toEqual(['trace-detail-tree', 'trace-detail-timeline', 'trace-detail-inspector'])
+  })
+
+  it('详情区各个 Tab 内容带稳定 id，便于后续定位修改', async () => {
+    const { wrapper } = await mountPage()
+    await wrapper.find('[data-test="span-tree-node-span-3"]').trigger('click')
+    await flushPromises()
+
+    for (const id of [
+      'span-detail-panel',
+      'span-detail-header',
+      'span-detail-meta',
+      'span-detail-tabs',
+      'span-detail-overview',
+    ]) {
+      expect(wrapper.find(`#${id}`).exists(), `missing #${id}`).toBe(true)
+    }
+    expect((wrapper.find('#span-detail-overview').element as HTMLElement).className).toContain(
+      'el-descriptions',
+    )
+  })
+})
