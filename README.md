@@ -225,5 +225,5 @@ cd web && npm run build                    # 类型检查 + 产物
 - 前端仅「系统设置」仍为占位页；概览、Agent 管理、节点、设备、事件中心、知识库均已接入真实接口。
 - 知识库当前未接入 embedding，向量腿不参与融合；中文全文检索在 `simple` 配置下不生效，实际命中来自 trigram 相似度。
 - 大数据量下的 Trace 首屏/导出优化、运行级实时事件、证据 Markdown 自动定位留待后续迭代。
-- 平台侧适配层要求平台能直连设备网络（RTSP/Modbus 等），不能穿透时需把适配层下沉到边缘（不在本 PR）。
-- 探测与抓帧依赖运行环境内的 ffmpeg/ffprobe，缺失时 `device.health` 返回 `codec_unsupported`。
+- 平台侧适配层要求平台能直连设备网络：当前仅 RTSP（视频），HTTP/Modbus 计划在 PR3；不能穿透时需把适配层下沉到边缘（不在本 PR）。
+- 探测与抓帧依赖运行环境内的 ffmpeg/ffprobe：缺失时 `POST /devices/{id}/probe` 返回 `data.error_code = codec_unsupported`，`POST /devices/{id}/capture` 返回 `capture_failed`。

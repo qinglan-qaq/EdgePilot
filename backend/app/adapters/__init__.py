@@ -4,7 +4,7 @@ __all__ = ["AdapterRegistry", "build_default_registry", "tooling_status"]
 
 
 def tooling_status() -> dict:
-    """ffmpeg/ffprobe 可用性；缺失时探测会以 codec_unsupported 失败而不是静默降级。"""
+    """ffmpeg/ffprobe 可用性；缺失时探测以 codec_unsupported、抓帧以 capture_failed 失败，不做静默降级。"""
     import subprocess
 
     out: dict[str, dict] = {}
@@ -15,8 +15,8 @@ def tooling_status() -> dict:
             first_line = (text.splitlines() or [""])[0]
             out[name] = {
                 "available": proc.returncode == 0,
-                "version": first_line[:80],
+                "version": first_line[:80] or None,
             }
-        except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.TimeoutExpired):
             out[name] = {"available": False, "version": None}
     return out

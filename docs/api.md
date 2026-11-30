@@ -87,9 +87,9 @@ curl -s -X POST http://127.0.0.1:8000/api/v1/auth/login \
 | POST | `/devices` | admin/operator | 创建设备 |
 | PATCH | `/devices/{device_id}` | admin/operator | 修改设备 |
 | DELETE | `/devices/{device_id}` | admin/operator | 删除设备 |
-| POST | `/devices/{device_id}/probe` | admin/operator | 平台侧 ffprobe 探测，返回宽高/编码/延迟，失败返回分类错误码（写审计） |
-| POST | `/devices/{device_id}/capture` | admin/operator | 平台侧抓取单帧，返回 `image/jpeg` |
-| DELETE | `/devices/{device_id}/connections/{protocol}` | admin | 停用指定协议的连接配置（写审计） |
+| POST | `/devices/{device_id}/probe` | admin/operator | 平台侧 ffprobe 探测，返回宽高/编码/延迟；失败时响应 `data.error_code` 为 `codec_unsupported`/`probe_unreachable`/`probe_timeout`/`probe_auth_failed`/`connection_not_configured`/`connection_disabled`/`capability_not_supported`（写审计） |
+| POST | `/devices/{device_id}/capture` | admin/operator | 平台侧抓取单帧，可选查询参数 `at_ms`（毫秒偏移），返回 `image/jpeg`；ffmpeg 缺失时为 `capture_failed` |
+| DELETE | `/devices/{device_id}/connections/{protocol}` | admin | 停用指定协议的连接配置；对不存在的连接幂等返回成功（软停用，写审计） |
 | GET | `/events` | 登录 | 事件列表，支持 `start/end/node_id/device_id/event_type/severity/status` |
 | GET | `/events/{event_id}` | 登录 | 事件详情 |
 | POST | `/events/{event_id}/ack` | admin/operator | 确认事件，写审计 |
