@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -25,22 +26,47 @@ Runner = Callable[[list[str]], ProcResult]
 
 
 def run_process(cmd: list[str]) -> ProcResult:
-    """同步执行子进程；超时统一折算为 returncode=124，交给 classify_failure 归类。"""
+    """同步执行子进程；超时与可执行文件缺失统一折算为固定 returncode，交给 classify_failure 归类。"""
     try:
         proc = subprocess.run(cmd, capture_output=True, timeout=PROCESS_TIMEOUT_S)
     except subprocess.TimeoutExpired:
         return ProcResult(returncode=124, stdout=b"", stderr=b"timeout")
+    except OSError:
+        # 含 FileNotFoundError：ffmpeg/ffprobe 未安装或不可执行。按 spec §9 归入 codec_unsupported。
+        return ProcResult(returncode=127, stdout=b"", stderr=b"ffmpeg not found")
     return ProcResult(proc.returncode, proc.stdout, proc.stderr)
 
 
-def classify_failure(stderr: bytes) -> AdapterError:
+# 认证失败只认明确短语，避免 Channels/401、端口 4010 之类裸数字误判。
+_AUTH_RE = re.compile(r"401\s+unauthorized|unauthorized|authentication")
+# timeout 作为独立单词出现，但排除 timeout=30 这类 URL 查询参数。
+_TIMEOUT_RE = re.compile(r"\btimeout\b(?!\s*=)")
+_UNREACHABLE_TOKENS = (
+    "connection refused", "no route", "timed out", "network is unreachable",
+    "could not connect", "name or service not known",
+    "temporary failure in name resolution", "connection reset",
+)
+
+
+def classify_failure(stderr: bytes, returncode: int | None = None) -> AdapterError:
     text = stderr.decode("utf-8", "replace").lower()
-    if "401" in text or "unauthorized" in text or "authentication" in text:
+    if returncode == 127 or "not found" in text:
+        return AdapterError("codec_unsupported", "ffmpeg/ffprobe 未安装")
+    if returncode == 124:
+        return AdapterError("probe_unreachable", text[-200:])
+    if _AUTH_RE.search(text):
         return AdapterError("probe_auth_failed", text[-200:])
-    if any(token in text for token in ("connection refused", "no route", "timed out",
-                                       "timeout", "network is unreachable", "could not connect")):
+    if _TIMEOUT_RE.search(text) or any(token in text for token in _UNREACHABLE_TOKENS):
         return AdapterError("probe_unreachable", text[-200:])
     return AdapterError("codec_unsupported", text[-200:])
+
+
+def _as_int(value: object) -> int | None:
+    """bit_rate 可能是 "N/A"/"unknown" 等非数字，解析失败降为 None 而不是抛 ValueError。"""
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
 
 
 def probe_stream(runner: Runner, endpoint: str, *, binary: str = "ffprobe") -> ProbeResult:
@@ -48,21 +74,23 @@ def probe_stream(runner: Runner, endpoint: str, *, binary: str = "ffprobe") -> P
            "-show_streams", "-show_format", endpoint]
     proc = runner(cmd)
     if proc.returncode != 0:
-        raise classify_failure(proc.stderr)
+        raise classify_failure(proc.stderr, proc.returncode)
     payload = json.loads(proc.stdout.decode("utf-8"))
     stream = next((s for s in payload.get("streams", []) if s.get("codec_type") == "video"), None)
     if stream is None:
         raise AdapterError("codec_unsupported", "没有视频流")
-    rate = stream.get("avg_frame_rate") or "0/1"
-    try:
-        fps = float(Fraction(rate))
-    except (ValueError, ZeroDivisionError):
-        # "0/0" 或非法表达式都视为帧率未知
-        fps = None
+    rate = stream.get("avg_frame_rate")
+    fps = None
+    if rate:
+        try:
+            fps = float(Fraction(rate))
+        except (ValueError, ZeroDivisionError):
+            # "0/0" 或非法表达式都视为帧率未知
+            fps = None
     bitrate = payload.get("format", {}).get("bit_rate") or stream.get("bit_rate")
     return ProbeResult(ok=True, condition="ok", width=stream.get("width"),
                        height=stream.get("height"), codec=stream.get("codec_name"),
-                       fps=fps, bitrate=int(bitrate) if bitrate else None)
+                       fps=fps, bitrate=_as_int(bitrate))
 
 
 def capture_frame(runner: Runner, endpoint: str, at_ms: int | None,

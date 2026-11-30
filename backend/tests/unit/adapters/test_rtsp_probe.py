@@ -37,6 +37,10 @@ async def test_probe_parses_stream_metadata():
     (b"method DESCRIBE failed: 401 Unauthorized", "probe_auth_failed"),
     (b"Connection refused", "probe_unreachable"),
     (b"No route to host", "probe_unreachable"),
+    (b"Name or service not known", "probe_unreachable"),
+    (b"Temporary failure in name resolution", "probe_unreachable"),
+    (b"Connection reset", "probe_unreachable"),
+    (b"Connection reset by peer", "probe_unreachable"),
     (b"Invalid data found when processing input", "codec_unsupported"),
 ])
 async def test_probe_classifies_ffprobe_failures(stderr, code):
@@ -51,6 +55,61 @@ async def test_probe_without_video_stream_is_codec_unsupported():
     with pytest.raises(AdapterError) as exc:
         await driver.probe(_cfg())
     assert exc.value.code == "codec_unsupported"
+
+
+@pytest.mark.parametrize("stderr", [
+    b"failed to open Channels/401",
+    b"connect to port 4010 failed",
+    b"DESCRIBE took 401ms",
+])
+async def test_probe_bare_401_number_is_not_auth_failure(stderr):
+    driver = RtspDriver(runner=_runner(ProcResult(1, b"", stderr)))
+    with pytest.raises(AdapterError) as exc:
+        await driver.probe(_cfg())
+    assert exc.value.code == "codec_unsupported"
+
+
+async def test_probe_timeout_query_param_is_not_unreachable():
+    driver = RtspDriver(runner=_runner(ProcResult(1, b"", b"rtsp://cam/main?timeout=30")))
+    with pytest.raises(AdapterError) as exc:
+        await driver.probe(_cfg())
+    assert exc.value.code == "codec_unsupported"
+
+
+async def test_probe_ffmpeg_not_found_is_codec_unsupported(monkeypatch):
+    def fake_run(cmd, capture_output=True, timeout=None):
+        raise FileNotFoundError(cmd[0])
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with pytest.raises(AdapterError) as exc:
+        await RtspDriver().probe(_cfg())
+    assert exc.value.code == "codec_unsupported"
+
+
+def test_run_process_maps_missing_binary_to_code_127(monkeypatch):
+    def fake_run(cmd, capture_output=True, timeout=None):
+        raise FileNotFoundError(cmd[0])
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert run_process(["ffprobe"]) == ProcResult(127, b"", b"ffmpeg not found")
+
+
+async def test_probe_non_numeric_bitrate_and_missing_frame_rate():
+    payload = json.dumps({"streams": [{"codec_type": "video", "width": 640, "height": 360,
+                                       "codec_name": "h264", "avg_frame_rate": "",
+                                       "bit_rate": "N/A"}]}).encode()
+    driver = RtspDriver(runner=_runner(ProcResult(0, payload, b"")))
+    result = await driver.probe(_cfg())
+    assert result.fps is None
+    assert result.bitrate is None
+
+
+async def test_probe_missing_frame_rate_is_none_not_zero():
+    payload = json.dumps({"streams": [{"codec_type": "video", "width": 640, "height": 360,
+                                       "codec_name": "h264"}]}).encode()
+    driver = RtspDriver(runner=_runner(ProcResult(0, payload, b"")))
+    result = await driver.probe(_cfg())
+    assert result.fps is None
 
 
 @pytest.mark.parametrize("rate", ["0/0", "not-a-rate"])
