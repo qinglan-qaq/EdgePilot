@@ -46,6 +46,9 @@ _UNREACHABLE_TOKENS = (
     "connection refused", "no route", "timed out", "network is unreachable",
     "could not connect", "name or service not known",
     "temporary failure in name resolution", "connection reset", "host not found",
+    # DNS 解析失败（ffprobe 9.x 对不可解析主机名输出 failed to resolve hostname）
+    "failed to resolve hostname", "failed to resolve",
+    "nodename nor servname", "name resolution",
 )
 
 

@@ -42,6 +42,8 @@ async def test_probe_parses_stream_metadata():
     (b"Temporary failure in name resolution", "probe_unreachable"),
     (b"Connection reset", "probe_unreachable"),
     (b"Connection reset by peer", "probe_unreachable"),
+    (b"failed to resolve hostname 'nope.local'", "probe_unreachable"),
+    (b"nodename nor servname provided", "probe_unreachable"),
     (b"Invalid data found when processing input", "codec_unsupported"),
 ])
 async def test_probe_classifies_ffprobe_failures(stderr, code):
