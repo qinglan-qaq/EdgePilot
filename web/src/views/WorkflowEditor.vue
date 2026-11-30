@@ -36,6 +36,7 @@ import {
   type WorkflowStatus,
 } from '@/api/workflows'
 import AsyncState from '@/components/common/AsyncState.vue'
+import Panel from '@/components/common/Panel.vue'
 import NodeInspector from '@/components/workflow/NodeInspector.vue'
 import NodePalette from '@/components/workflow/NodePalette.vue'
 import ValidationPanel from '@/components/workflow/ValidationPanel.vue'
