@@ -139,6 +139,7 @@ def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
         "model_path": tmp_path / "weights" / "none.pt",
         "preload": False,
         "max_file_bytes": 200 * 1024 * 1024,
+        "evidence_enabled": False,
     }
     base.update(overrides)
     return Settings(**base)

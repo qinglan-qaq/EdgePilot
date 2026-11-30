@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import LICENSE_NAME, Settings
+from .evidence import EvidenceWriter
 from .model import ModelRegistry, ModelUnavailable
 from .standardize import build_artifact, clamp_bbox, make_detection, make_frame
 
@@ -143,9 +144,17 @@ class YoloEngine:
     time.
     """
 
-    def __init__(self, registry: ModelRegistry, settings: Settings) -> None:
+    def __init__(
+        self,
+        registry: ModelRegistry,
+        settings: Settings,
+        evidence_writer: EvidenceWriter | None = None,
+    ) -> None:
         self.registry = registry
         self.settings = settings
+        self.evidence_writer = evidence_writer
+        if self.evidence_writer is None and settings.evidence_enabled:
+            self.evidence_writer = EvidenceWriter(settings)
 
     def run(
         self,
@@ -169,6 +178,7 @@ class YoloEngine:
         deadline = started + self.settings.job_timeout_s
 
         frames: list[dict[str, Any]] = []
+        job_dir = Path(self.settings.jobs_dir) / spec.task_uid
         processed = 0
         read_index = 0
         last_pts = -1.0
@@ -271,12 +281,18 @@ class YoloEngine:
                     )
                     for position, item in enumerate(raw_detections)
                 ]
+                evidence_path = None
+                if self.evidence_writer is not None:
+                    evidence_path = self.evidence_writer.write(
+                        job_dir, frame_index, frame, detections
+                    )
                 frames.append(
                     make_frame(
                         frame_id=frame_index,
                         timestamp_ms=timestamp_ms,
                         inference_ms=inference_ms,
                         detections=detections,
+                        evidence=evidence_path,
                     )
                 )
                 processed += 1
@@ -329,7 +345,7 @@ class YoloEngine:
             "imgsz": imgsz,
             "license": LICENSE_NAME,
         }
-        return build_artifact(
+        artifact = build_artifact(
             task_uid=spec.task_uid,
             device_id=spec.device_id,
             filename=spec.filename or path.name,
@@ -347,3 +363,11 @@ class YoloEngine:
             created_at=spec.created_at.astimezone(timezone.utc).isoformat(),
             finished_at=finished.isoformat(),
         )
+        if self.evidence_writer is not None:
+            stats = self.evidence_writer.stats
+            artifact["summary"]["evidence"] = {
+                "written": stats.written,
+                "truncated": stats.truncated,
+                "conf": self.settings.evidence_conf,
+            }
+        return artifact

@@ -48,13 +48,17 @@ def make_frame(
     timestamp_ms: int,
     inference_ms: float,
     detections: Iterable[dict[str, Any]],
+    evidence: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    frame = {
         "frame_id": int(frame_id),
         "timestamp_ms": int(timestamp_ms),
         "inference_ms": round(float(inference_ms), 2),
         "detections": list(detections),
     }
+    if evidence is not None:
+        frame["evidence"] = evidence
+    return frame
 
 
 def summarize(frames: Iterable[dict[str, Any]]) -> dict[str, Any]:

@@ -5,7 +5,13 @@ from pathlib import Path
 import pytest
 
 from app.inference import InferenceError, JobCancelled, JobSpec, YoloEngine, probe_video
-from fakes import FakeRegistry, install_fake_cv2, make_settings, write_video
+from fakes import (
+    FakeRegistry,
+    install_fake_cv2,
+    make_settings,
+    person_detection,
+    write_video,
+)
 
 
 def _engine(tmp_path, monkeypatch, capture: dict, settings: dict | None = None) -> YoloEngine:
