@@ -69,6 +69,19 @@ class ConnectionUpsert(BaseModel):
     secret: str | None = Field(default=None, max_length=512)
 
 
+class PointOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    key: str
+    direction: str
+    address: dict
+    data_type: str | None = None
+    unit: str | None = None
+    scale: float
+    deadband: float
+    enabled: bool
+
+
 class ConnectionOut(BaseModel):
     id: int
     protocol: str
@@ -78,6 +91,7 @@ class ConnectionOut(BaseModel):
     is_active: bool
     has_secret: bool
     version: int
+    points: list[PointOut]
 
 
 class CapabilityOut(BaseModel):

@@ -26,7 +26,13 @@ class AuditService:
         ip: str | None = None,
         user_agent: str | None = None,
         trace_id: str | None = None,
+        commit: bool = True,
     ) -> AuditLog | None:
+        """写入一条审计。
+
+        ``commit=False`` 供需要把审计与业务改动放在同一事务里的路由使用：
+        此时只 flush（内部用 SAVEPOINT 隔离审计失败），由调用方统一 commit。
+        """
         tenant_id = getattr(user, "tenant_id", None) if user is not None else None
         if tenant_id is None:
             tenant_id = current_tenant_id_or_none()
@@ -36,7 +42,10 @@ class AuditService:
             return None
 
         resolved_trace_id = trace_id if trace_id is not None else request_id_var.get()
+        savepoint = None
         try:
+            if not commit:
+                savepoint = await session.begin_nested()
             row = AuditLog(
                 tenant_id=tenant_id,
                 user_id=getattr(user, "id", None) if user is not None else None,
@@ -49,15 +58,26 @@ class AuditService:
                 trace_id=resolved_trace_id,
             )
             session.add(row)
-            await session.commit()
+            if commit:
+                await session.commit()
+            else:
+                await session.flush()
+                await savepoint.commit()
         except Exception as exc:  # noqa: BLE001 - 审计失败不影响主流程
             audit_write_total.labels(action=action, result="failed").inc()
             logger.warning("audit write failed (action=%s): %s", action, exc)
             try:
-                await session.rollback()
+                if savepoint is not None:
+                    if savepoint.is_active:
+                        await savepoint.rollback()
+                elif commit:
+                    await session.rollback()
             except Exception:  # noqa: BLE001 - 回滚失败也无需影响调用方
                 pass
             return None
+
+        audit_write_total.labels(action=action, result="success").inc()
+        return row
 
         audit_write_total.labels(action=action, result="success").inc()
         return row

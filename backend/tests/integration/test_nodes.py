@@ -16,6 +16,7 @@ from app.messaging.mqtt.dedupe import MemoryDedupe
 from app.messaging.mqtt.handlers import CREATED, UPDATED, handle_register
 from app.models.audit import AuditLog
 from app.models.device import Device, EdgeNode
+from app.models.device_link import DeviceConnection
 from tests.conftest import OTHER_TENANT, TENANT, auth_headers
 
 TRACEPARENT_RE = re.compile(r"^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$")
@@ -468,13 +469,13 @@ async def test_device_create_requires_node_in_same_tenant(
     assert forbidden.status_code == 403
 
 
-async def test_device_probe_disabled_and_mqtt_unavailable(
+async def test_probe_is_platform_side_and_ignores_node_disabled(
     client, session, admin_token, seeded_users
 ):
-    """旧 MQTT 下发场景改为平台侧探测语义。
+    """平台侧探测不再检查节点状态，也不会向节点发布 MQTT 命令。
 
-    probe 不再检查节点状态、也不再向节点发布命令；未配置接入连接的设备
-    一律返回 409（connection_not_configured），未知设备仍为 404。
+    未知设备仍为 404；节点被 disabled 但设备已配置接入连接时，探测照样
+    在平台侧执行并返回 200（设备自身的 disabled 状态才由状态机处理）。
     """
 
     missing = await client.post(
@@ -486,17 +487,21 @@ async def test_device_probe_disabled_and_mqtt_unavailable(
         session, "locked-node", status="disabled", labels={"disabled": True}
     )
     disabled_device = await _seed_device(session, disabled_node)
-    conflict = await client.post(
+    session.add(
+        DeviceConnection(
+            tenant_id=TENANT,
+            device_id=disabled_device.id,
+            protocol="simulated",
+            endpoint="simulated://cam",
+            capabilities=["device.health"],
+            is_active=True,
+        )
+    )
+    await session.flush()
+
+    probe = await client.post(
         f"/api/v1/devices/{disabled_device.id}/probe",
         headers=auth_headers(admin_token),
     )
-    assert conflict.status_code == 409
-    assert conflict.json()["data"]["error_code"] == "connection_not_configured"
-
-    node = await _seed_node(session, "probe-node")
-    device = await _seed_device(session, node)
-    unavailable = await client.post(
-        f"/api/v1/devices/{device.id}/probe",
-        headers=auth_headers(admin_token),
-    )
-    assert unavailable.status_code in (409, 200)
+    assert probe.status_code == 200
+    assert probe.json()["data"]["width"] == 2

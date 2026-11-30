@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import pytest
+from sqlalchemy import select
 
 from app.adapters.base import AdapterError, ProbeResult
 from app.adapters.registry import AdapterRegistry
 from app.adapters.simulated import SimulatedDriver
 from app.api.v1 import devices as devices_api
+from app.models.audit import AuditLog
 from app.models.device import Device, EdgeNode
 from tests.conftest import TENANT, auth_headers
 
@@ -19,6 +21,21 @@ PROFILE = {
     "points": [],
 }
 HEALTH_ONLY_PROFILE = {**PROFILE, "capabilities": ["device.health"]}
+POINT_PROFILE = {
+    **HEALTH_ONLY_PROFILE,
+    "points": [
+        {
+            "key": "temp",
+            "direction": "read",
+            "address": {"register": 7},
+            "data_type": "float",
+            "unit": "C",
+            "scale": 0.1,
+            "deadband": 0.5,
+            "enabled": True,
+        }
+    ],
+}
 
 
 class UnreachableDriver(SimulatedDriver):
@@ -67,7 +84,7 @@ async def _put_profile(client, token, device_id, profile=PROFILE, protocol="simu
 
 
 @pytest.mark.asyncio
-async def test_upsert_probe_capture_and_probes(client, admin_token, device):
+async def test_upsert_probe_capture_and_probes(client, admin_token, device, session):
     put = await _put_profile(client, admin_token, device["id"])
     assert put.status_code == 200
     assert put.json()["data"]["protocol"] == "simulated"
@@ -78,6 +95,17 @@ async def test_upsert_probe_capture_and_probes(client, admin_token, device):
     )
     assert probe.status_code == 200
     assert probe.json()["data"]["width"] == 2
+
+    audit = await session.scalar(
+        select(AuditLog).where(AuditLog.action == "device.probe")
+    )
+    assert audit is not None
+    assert audit.resource_type == "device"
+    assert audit.resource_id == device["id"]
+    assert audit.detail["protocol"] == "simulated"
+    assert audit.detail["ok"] is True
+    assert audit.detail["error_code"] is None
+    assert "latency_ms" in audit.detail
 
     capture = await client.post(
         f"/api/v1/devices/{device['id']}/capture", headers=auth_headers(admin_token)
@@ -96,19 +124,41 @@ async def test_upsert_probe_capture_and_probes(client, admin_token, device):
 
 @pytest.mark.asyncio
 async def test_connections_and_capabilities_are_listed(client, admin_token, device):
-    await _put_profile(client, admin_token, device["id"], HEALTH_ONLY_PROFILE)
+    await _put_profile(client, admin_token, device["id"], POINT_PROFILE)
 
     connections = await client.get(
         f"/api/v1/devices/{device['id']}/connections", headers=auth_headers(admin_token)
     )
     assert connections.status_code == 200
-    assert [c["protocol"] for c in connections.json()["data"]] == ["simulated"]
+    connection = connections.json()["data"][0]
+    assert connection["protocol"] == "simulated"
+    assert connection["points"] == [
+        {
+            "key": "temp",
+            "direction": "read",
+            "address": {"register": 7},
+            "data_type": "float",
+            "unit": "C",
+            "scale": 0.1,
+            "deadband": 0.5,
+            "enabled": True,
+        }
+    ]
 
     capabilities = await client.get(
         f"/api/v1/devices/{device['id']}/capabilities", headers=auth_headers(admin_token)
     )
     assert capabilities.status_code == 200
     assert capabilities.json()["data"] == [{"name": "device.health", "available": True}]
+
+
+@pytest.mark.asyncio
+async def test_capabilities_without_connection_returns_409(client, admin_token, device):
+    r = await client.get(
+        f"/api/v1/devices/{device['id']}/capabilities", headers=auth_headers(admin_token)
+    )
+    assert r.status_code == 409
+    assert r.json()["data"]["error_code"] == "connection_not_configured"
 
 
 @pytest.mark.asyncio
@@ -137,6 +187,53 @@ async def test_capture_on_device_without_frame_capability_returns_409(
 async def test_path_protocol_must_match_profile(client, admin_token, device):
     r = await _put_profile(client, admin_token, device["id"], protocol="rtsp")
     assert r.status_code == 422
+    assert r.json()["data"]["error_code"] == "profile_invalid"
+
+
+@pytest.mark.asyncio
+async def test_disable_connection_blocks_probe(
+    client, admin_token, device, session
+):
+    assert (await _put_profile(client, admin_token, device["id"])).status_code == 200
+
+    disabled = await client.delete(
+        f"/api/v1/devices/{device['id']}/connections/simulated",
+        headers=auth_headers(admin_token),
+    )
+    assert disabled.status_code == 200
+    assert disabled.json()["data"] is None
+
+    probe = await client.post(
+        f"/api/v1/devices/{device['id']}/probe", headers=auth_headers(admin_token)
+    )
+    assert probe.status_code == 409
+    assert probe.json()["data"]["error_code"] == "connection_disabled"
+
+    audit = await session.scalar(
+        select(AuditLog).where(AuditLog.action == "device.connection.disable")
+    )
+    assert audit is not None
+    assert audit.detail == {"protocol": "simulated"}
+
+
+@pytest.mark.asyncio
+async def test_read_endpoints_404_for_unknown_device(client, admin_token):
+    for path in ("connections", "capabilities", "probes"):
+        r = await client.get(
+            f"/api/v1/devices/999999/{path}", headers=auth_headers(admin_token)
+        )
+        assert r.status_code == 404, path
+
+
+@pytest.mark.asyncio
+async def test_probe_list_size_is_bounded(client, admin_token, device):
+    await _put_profile(client, admin_token, device["id"])
+    for size in (0, 51):
+        r = await client.get(
+            f"/api/v1/devices/{device['id']}/probes?size={size}",
+            headers=auth_headers(admin_token),
+        )
+        assert r.status_code == 422, size
 
 
 @pytest.mark.asyncio
@@ -165,9 +262,21 @@ async def test_three_failed_probes_commit_records_and_mark_offline(
         assert r.status_code == 504
         assert r.json()["data"]["error_code"] == "probe_unreachable"
 
+    # 先回滚当前 session，强制从库中重新读取：若路由未在异常分支提交，
+    # 失败记录与 fail_streak 会随回滚消失，这里的断言就会失败。
+    await session.rollback()
     row = await session.get(Device, device["id"])
     assert row.fail_streak == 3
     assert row.status == "offline"
+
+    audits = (
+        await session.scalars(
+            select(AuditLog).where(AuditLog.action == "device.probe")
+        )
+    ).all()
+    assert len(audits) == 3
+    assert {a.detail["error_code"] for a in audits} == {"probe_unreachable"}
+    assert all(a.detail["ok"] is False for a in audits)
 
     probes = await client.get(
         f"/api/v1/devices/{device['id']}/probes", headers=auth_headers(admin_token)

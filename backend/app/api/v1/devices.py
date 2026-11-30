@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.base import AdapterError
@@ -24,6 +24,7 @@ from app.schemas.device import (
     ProbeRecordOut,
     ProbeResultOut,
 )
+from app.services.audit_service import AuditService
 from app.services.device_link_service import DeviceLinkService, to_app_error
 from app.services.device_service import DeviceService
 
@@ -44,7 +45,44 @@ def _service(session: AsyncSession) -> DeviceLinkService:
     return DeviceLinkService(session, _registry(), _storage_dir())
 
 
-def _conn_dict(row) -> dict:
+def _client_meta(request: Request) -> tuple[str | None, str | None]:
+    ip = request.client.host if request.client else None
+    return ip, request.headers.get("user-agent")
+
+
+async def _audit_device(
+    session: AsyncSession,
+    request: Request,
+    user: User,
+    *,
+    action: str,
+    resource_id: int,
+    detail: dict,
+) -> None:
+    """写设备审计；``commit=False`` 让路由把审计与业务改动一起提交。"""
+    ip, user_agent = _client_meta(request)
+    await AuditService.write(
+        session,
+        action=action,
+        resource_type="device",
+        resource_id=resource_id,
+        detail=detail,
+        user=user,
+        ip=ip,
+        user_agent=user_agent,
+        commit=False,
+    )
+
+
+async def _active_protocol(repo: DeviceLinkRepo, device_id: int) -> str | None:
+    try:
+        connection, _ = await repo.active_connection(device_id)
+    except AdapterError:
+        return None
+    return connection.protocol
+
+
+def _conn_dict(row, points) -> dict:
     return {
         "id": row.id,
         "protocol": row.protocol,
@@ -54,6 +92,7 @@ def _conn_dict(row) -> dict:
         "is_active": row.is_active,
         "has_secret": bool(row.auth_enc),
         "version": row.version,
+        "points": points,
     }
 
 
@@ -121,20 +160,34 @@ async def upsert_connection(
     device_id: int,
     protocol: str,
     body: ConnectionUpsert,
+    request: Request,
     session: AsyncSession = Depends(get_db),
-    _: User = Depends(require_role("admin")),
+    user: User = Depends(require_role("admin")),
 ) -> dict:
     try:
         profile = validate_profile(body.profile)
     except AdapterError as exc:
         raise to_app_error(exc) from exc
     if profile.protocol != protocol:
-        raise Unprocessable("路径协议与画像不一致")
-    conn = await DeviceLinkRepo(session).upsert_connection(
-        device_id, profile, secret=body.secret
+        raise Unprocessable("路径协议与画像不一致", detail={"error_code": "profile_invalid"})
+    repo = DeviceLinkRepo(session)
+    conn = await repo.upsert_connection(device_id, profile, secret=body.secret)
+    points = await repo.points(conn.id)
+    await _audit_device(
+        session,
+        request,
+        user,
+        action="device.connection.update",
+        resource_id=device_id,
+        detail={
+            "protocol": conn.protocol,
+            "endpoint": conn.endpoint,
+            "version": conn.version,
+            "has_secret": bool(conn.auth_enc),
+        },
     )
     await session.commit()
-    return ok(ConnectionOut(**_conn_dict(conn)))
+    return ok(ConnectionOut(**_conn_dict(conn, points)))
 
 
 @router.get("/{device_id}/connections")
@@ -143,8 +196,37 @@ async def list_connections(
     session: AsyncSession = Depends(get_db),
     _: User = Depends(get_current_user),
 ) -> dict:
-    rows = await DeviceLinkRepo(session).list_connections(device_id)
-    return ok([ConnectionOut(**_conn_dict(row)) for row in rows])
+    repo = DeviceLinkRepo(session)
+    await repo.devices.get_or_404(device_id)
+    rows = await repo.list_connections(device_id)
+    items = [
+        ConnectionOut(**_conn_dict(row, await repo.points(row.id)))
+        for row in rows
+    ]
+    return ok(items)
+
+
+@router.delete("/{device_id}/connections/{protocol}")
+async def disable_connection(
+    device_id: int,
+    protocol: str,
+    request: Request,
+    session: AsyncSession = Depends(get_db),
+    user: User = Depends(require_role("admin")),
+) -> dict:
+    repo = DeviceLinkRepo(session)
+    await repo.devices.get_or_404(device_id)
+    await repo.disable(device_id, protocol)
+    await _audit_device(
+        session,
+        request,
+        user,
+        action="device.connection.disable",
+        resource_id=device_id,
+        detail={"protocol": protocol},
+    )
+    await session.commit()
+    return ok(None)
 
 
 @router.get("/{device_id}/capabilities")
@@ -153,22 +235,53 @@ async def device_capabilities(
     session: AsyncSession = Depends(get_db),
     _: User = Depends(get_current_user),
 ) -> dict:
+    await DeviceLinkRepo(session).devices.get_or_404(device_id)
     return ok(await _service(session).capabilities(device_id))
 
 
 @router.post("/{device_id}/probe")
 async def probe_device(
     device_id: int,
+    request: Request,
     session: AsyncSession = Depends(get_db),
-    _: User = Depends(require_role("operator", "admin")),
+    user: User = Depends(require_role("operator", "admin")),
 ) -> dict:
+    repo = DeviceLinkRepo(session)
+    await repo.devices.get_or_404(device_id)
+    protocol = await _active_protocol(repo, device_id)
     # 探测失败时服务层已写入探测记录并 flush；路由必须在异常分支提交，
     # 否则失败记录与 fail_streak 会被回滚，「连续失败置 offline」永不生效。
     try:
         result = await _service(session).probe(device_id)
-    except AppError:
+    except AppError as exc:
+        await _audit_device(
+            session,
+            request,
+            user,
+            action="device.probe",
+            resource_id=device_id,
+            detail={
+                "protocol": protocol,
+                "ok": False,
+                "error_code": (exc.detail or {}).get("error_code"),
+                "latency_ms": None,
+            },
+        )
         await session.commit()
         raise
+    await _audit_device(
+        session,
+        request,
+        user,
+        action="device.probe",
+        resource_id=device_id,
+        detail={
+            "protocol": protocol,
+            "ok": True,
+            "error_code": None,
+            "latency_ms": result.latency_ms,
+        },
+    )
     await session.commit()
     return ok(ProbeResultOut(**result.__dict__))
 
@@ -180,12 +293,7 @@ async def capture_device(
     session: AsyncSession = Depends(get_db),
     _: User = Depends(require_role("operator", "admin")),
 ):
-    try:
-        frame = await _service(session).capture(device_id, at_ms)
-    except AppError:
-        await session.commit()
-        raise
-    await session.commit()
+    frame = await _service(session).capture(device_id, at_ms)
     return Response(
         content=frame.data,
         media_type="image/jpeg",
@@ -212,9 +320,11 @@ async def reconnect_device(
 @router.get("/{device_id}/probes")
 async def list_probes(
     device_id: int,
-    size: int = 10,
+    size: int = Query(10, ge=1, le=50),
     session: AsyncSession = Depends(get_db),
     _: User = Depends(get_current_user),
 ) -> dict:
-    rows = await DeviceLinkRepo(session).recent_probes(device_id, limit=min(size, 50))
+    repo = DeviceLinkRepo(session)
+    await repo.devices.get_or_404(device_id)
+    rows = await repo.recent_probes(device_id, limit=size)
     return ok({"items": [ProbeRecordOut.model_validate(row) for row in rows]})
