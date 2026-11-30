@@ -152,9 +152,8 @@ class YoloEngine:
     ) -> None:
         self.registry = registry
         self.settings = settings
+        # 只保存注入的 writer；None 表示每次 run 按任务新建，计数器不跨任务。
         self.evidence_writer = evidence_writer
-        if self.evidence_writer is None and settings.evidence_enabled:
-            self.evidence_writer = EvidenceWriter(settings)
 
     def run(
         self,
@@ -162,6 +161,9 @@ class YoloEngine:
         progress: Callable[[int, dict[str, Any]], None] | None = None,
         cancelled: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
+        writer = self.evidence_writer
+        if writer is None and self.settings.evidence_enabled:
+            writer = EvidenceWriter(self.settings)
         path = Path(spec.video_path)
         size = validate_video_file(path, self.settings)
         params = dict(spec.params or {})
@@ -282,10 +284,8 @@ class YoloEngine:
                     for position, item in enumerate(raw_detections)
                 ]
                 evidence_path = None
-                if self.evidence_writer is not None:
-                    evidence_path = self.evidence_writer.write(
-                        job_dir, frame_index, frame, detections
-                    )
+                if writer is not None:
+                    evidence_path = writer.write(job_dir, frame_index, frame, detections)
                 frames.append(
                     make_frame(
                         frame_id=frame_index,
@@ -363,8 +363,8 @@ class YoloEngine:
             created_at=spec.created_at.astimezone(timezone.utc).isoformat(),
             finished_at=finished.isoformat(),
         )
-        if self.evidence_writer is not None:
-            stats = self.evidence_writer.stats
+        if writer is not None:
+            stats = writer.stats
             artifact["summary"]["evidence"] = {
                 "written": stats.written,
                 "truncated": stats.truncated,
