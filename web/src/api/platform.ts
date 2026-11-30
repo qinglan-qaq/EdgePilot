@@ -1,4 +1,4 @@
-import { api } from '@/api/http'
+import { ApiError, api } from '@/api/http'
 import type { PageResult } from '@/api/types'
 
 /** GET /dashboard/summary 的响应；窗口内统计与全量计数分列。 */
@@ -158,6 +158,36 @@ export const platformApi = {
 }
 
 /**
+ * 抓图接口用 `responseType: 'blob'`，错误响应体也会被读成 Blob。
+ * 这里把 Blob 里的统一信封解析出来，让页面仍能拿到 `error_code`。
+ */
+async function readCaptureError(cause: unknown): Promise<unknown> {
+  if (!(cause instanceof ApiError) || !(cause.data instanceof Blob)) {
+    return cause
+  }
+  try {
+    const text = await cause.data.text()
+    const payload = JSON.parse(text) as {
+      message?: unknown
+      data?: { error_code?: unknown }
+    }
+    const errorCode = payload?.data?.error_code
+    if (typeof errorCode !== 'string') {
+      return cause
+    }
+    return new ApiError(
+      cause.status,
+      cause.code,
+      typeof payload.message === 'string' && payload.message ? payload.message : cause.message,
+      cause.traceId,
+      { error_code: errorCode },
+    )
+  } catch {
+    return cause
+  }
+}
+
+/**
  * 设备接入适配层的读写接口。
  *
  * 探测失败时后端用 4xx/5xx 信封返回 `data.error_code`，错误码为字符串；
@@ -170,10 +200,17 @@ export const platformApiDeviceLink = {
   probe: (id: number): Promise<DeviceProbeResult> =>
     api.post<DeviceProbeResult>(`/devices/${id}/probe`),
 
-  capture: (id: number): Promise<string> =>
-    api
-      .post<Blob>(`/devices/${id}/capture`, null, { responseType: 'blob', timeout: 10_000 })
-      .then((blob) => URL.createObjectURL(blob)),
+  capture: async (id: number): Promise<string> => {
+    try {
+      const blob = await api.post<Blob>(`/devices/${id}/capture`, null, {
+        responseType: 'blob',
+        timeout: 10_000,
+      })
+      return URL.createObjectURL(blob)
+    } catch (cause) {
+      throw await readCaptureError(cause)
+    }
+  },
 
   probes: (id: number, size = 10): Promise<{ items: DeviceProbeRecord[] }> =>
     api.get<{ items: DeviceProbeRecord[] }>(`/devices/${id}/probes`, {

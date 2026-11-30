@@ -130,22 +130,41 @@ const DEVICE_ERROR_TEXT: Record<string, string> = {
   capture_failed: '抓图失败',
 }
 
+/** 安全读取 `{ error_code }` 结构里的字符串错误码。 */
+function errorCodeOfData(data: unknown): string | null {
+  if (!data || typeof data !== 'object') {
+    return null
+  }
+  const code = (data as Record<string, unknown>).error_code
+  return typeof code === 'string' && code ? code : null
+}
+
 /**
  * 从异常中取字符串错误码。
  *
- * 后端把错误码放在错误信封的 `data.error_code`；ApiError 只保留了
- * status/code/message，因此这里同时兼容原始 axios 异常与直接抛出的
- * 带字符串 code 的对象（测试替身会走这一支）。
+ * 后端把错误码放在错误信封的 `data.error_code`，ApiError.data 保留了这一层；
+ * 同时兼容原始 axios 异常与直接抛出的带字符串 code 的对象。
  */
 function deviceErrorCode(value: unknown): string | null {
   if (!value || typeof value !== 'object') {
     return null
   }
+  if (value instanceof ApiError) {
+    const apiDataCode = errorCodeOfData(value.data)
+    if (apiDataCode) {
+      return apiDataCode
+    }
+  }
   const record = value as Record<string, unknown>
-  if (typeof record.error_code === 'string') {
+  const fromData = errorCodeOfData(record.data)
+  if (fromData) {
+    return fromData
+  }
+  if (typeof record.error_code === 'string' && record.error_code) {
     return record.error_code
   }
-  if (typeof record.code === 'string') {
+  // 兼容直接抛带字符串 code 的对象（旧测试替身 / 驱动错误）。
+  if (typeof record.code === 'string' && record.code) {
     return record.code
   }
   const response = record.response
@@ -153,15 +172,13 @@ function deviceErrorCode(value: unknown): string | null {
     const body = (response as { data?: unknown }).data
     if (body && typeof body === 'object') {
       const envelope = body as Record<string, unknown>
-      if (typeof envelope.error_code === 'string') {
-        return envelope.error_code
+      const envelopeCode = errorCodeOfData(envelope)
+      if (envelopeCode) {
+        return envelopeCode
       }
-      const detail = envelope.data
-      if (detail && typeof detail === 'object') {
-        const code = (detail as Record<string, unknown>).error_code
-        if (typeof code === 'string') {
-          return code
-        }
+      const detailCode = errorCodeOfData(envelope.data)
+      if (detailCode) {
+        return detailCode
       }
     }
   }
@@ -192,8 +209,10 @@ interface LastProbe {
   error_code: string | null
 }
 
-const probingId = ref<number | null>(null)
-const capturingId = ref<number | null>(null)
+type DeviceAction = 'probe' | 'capture'
+
+/** 按设备记录进行中的操作，只有当前行会被禁用。 */
+const busy = ref<Record<number, DeviceAction>>({})
 const probeMessage = ref<string | null>(null)
 const probeError = ref<string | null>(null)
 /** 仅缓存本次会话内探测过的设备，避免每行都请求 /probes 造成 N+1。 */
@@ -204,20 +223,33 @@ function clearFeedback(): void {
   probeError.value = null
 }
 
-/** 探测单台设备：刷新提示条，并把结果记入「上次探测」。 */
+function setBusy(deviceId: number, action: DeviceAction): void {
+  busy.value = { ...busy.value, [deviceId]: action }
+}
+
+function clearBusy(deviceId: number): void {
+  const next = { ...busy.value }
+  delete next[deviceId]
+  busy.value = next
+}
+
+/** 探测单台设备：刷新提示条，并把结果记入「本次会话探测」。 */
 async function handleProbe(deviceId: number): Promise<void> {
-  if (probingId.value !== null) {
+  if (busy.value[deviceId]) {
     return
   }
-  probingId.value = deviceId
+  setBusy(deviceId, 'probe')
   probeMessage.value = null
   probeError.value = null
   try {
     const result = await platformApiDeviceLink.probe(deviceId)
     if (result.ok) {
-      probeMessage.value = `${result.width ?? '—'}×${result.height ?? '—'} · ${
-        result.latency_ms ?? '—'
-      }ms`
+      probeMessage.value =
+        result.width !== null && result.height !== null
+          ? `${result.width}×${result.height}${
+              result.latency_ms !== null ? ` · ${result.latency_ms}ms` : ''
+            }`
+          : '探测成功'
     } else {
       probeError.value = deviceErrorText(result)
     }
@@ -246,26 +278,43 @@ async function handleProbe(deviceId: number): Promise<void> {
       },
     }
   } finally {
-    probingId.value = null
+    clearBusy(deviceId)
   }
 }
 
-/** 抓图成功后在新窗口打开对象 URL；失败与探测共用错误提示。 */
+/**
+ * 抓图：点击时同步预开空白窗口，避免 await 之后被浏览器拦截；
+ * 拿到对象 URL 后再把窗口导航过去，失败时关闭空白窗口。
+ */
 async function handleCapture(deviceId: number): Promise<void> {
-  if (capturingId.value !== null) {
+  if (busy.value[deviceId]) {
     return
   }
-  capturingId.value = deviceId
+  const win = window.open('', '_blank')
+  if (!win) {
+    probeMessage.value = null
+    probeError.value = '浏览器拦截了新窗口，请允许弹窗后重试'
+    return
+  }
+  setBusy(deviceId, 'capture')
   probeMessage.value = null
   probeError.value = null
   try {
     const objectUrl = await platformApiDeviceLink.capture(deviceId)
-    window.open(objectUrl, '_blank')
+    win.location.href = objectUrl
     probeMessage.value = '抓图已在新窗口打开'
+    setTimeout(() => {
+      if (typeof URL.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(objectUrl)
+      }
+    }, 60_000)
   } catch (cause) {
+    if (typeof win.close === 'function') {
+      win.close()
+    }
     probeError.value = deviceErrorText(cause)
   } finally {
-    capturingId.value = null
+    clearBusy(deviceId)
   }
 }
 </script>
@@ -328,7 +377,7 @@ async function handleCapture(deviceId: number): Promise<void> {
               </span>
             </template>
           </el-table-column>
-          <el-table-column label="上次探测" width="190">
+          <el-table-column label="本次会话探测" width="190">
             <template #default="{ row }">
               <template v-if="lastProbe[row.id]">
                 <el-tag
@@ -349,8 +398,8 @@ async function handleCapture(deviceId: number): Promise<void> {
             <template #default="{ row }">
               <el-button
                 size="small"
-                :loading="probingId === row.id"
-                :disabled="probingId !== null || capturingId !== null"
+                :loading="busy[row.id] === 'probe'"
+                :disabled="busy[row.id] === 'probe'"
                 data-test="device-probe"
                 @click="handleProbe(row.id)"
               >
@@ -358,8 +407,8 @@ async function handleCapture(deviceId: number): Promise<void> {
               </el-button>
               <el-button
                 size="small"
-                :loading="capturingId === row.id"
-                :disabled="probingId !== null || capturingId !== null"
+                :loading="busy[row.id] === 'capture'"
+                :disabled="busy[row.id] === 'capture'"
                 data-test="device-capture"
                 @click="handleCapture(row.id)"
               >
