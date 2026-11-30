@@ -68,6 +68,54 @@ export interface DeviceItem {
   updated_at: string | null
 }
 
+/** GET /devices/{id}/connections 的列表项。 */
+export interface DeviceConnectionItem {
+  id: number
+  protocol: string
+  endpoint: string
+  capabilities: string[]
+  params: Record<string, unknown>
+  is_active: boolean
+  has_secret: boolean
+  version: number
+  points: Array<{
+    key: string
+    direction: string
+    address: Record<string, unknown>
+    data_type: string | null
+    unit: string | null
+    scale: number
+    deadband: number
+    enabled: boolean
+  }>
+}
+
+/** POST /devices/{id}/probe 的探测结果。 */
+export interface DeviceProbeResult {
+  ok: boolean
+  condition: string
+  error_code: string | null
+  width: number | null
+  height: number | null
+  codec: string | null
+  fps: number | null
+  bitrate: number | null
+  latency_ms: number | null
+}
+
+/** GET /devices/{id}/probes 的历史探测记录。 */
+export interface DeviceProbeRecord {
+  id: number
+  ok: boolean
+  condition: string
+  error_code: string | null
+  width: number | null
+  height: number | null
+  codec: string | null
+  latency_ms: number | null
+  checked_at: string
+}
+
 /** GET /agents 的列表项。 */
 export interface AgentItem {
   id: number
@@ -107,6 +155,30 @@ export const platformApi = {
 
   agents: (params: ListQuery = {}): Promise<PageResult<AgentItem>> =>
     api.get<PageResult<AgentItem>>('/agents', { params: query(params) }),
+}
+
+/**
+ * 设备接入适配层的读写接口。
+ *
+ * 探测失败时后端用 4xx/5xx 信封返回 `data.error_code`，错误码为字符串；
+ * 抓图成功返回 `image/jpeg`，这里直接转成可用于 `window.open` 的对象 URL。
+ */
+export const platformApiDeviceLink = {
+  listConnections: (id: number): Promise<DeviceConnectionItem[]> =>
+    api.get<DeviceConnectionItem[]>(`/devices/${id}/connections`),
+
+  probe: (id: number): Promise<DeviceProbeResult> =>
+    api.post<DeviceProbeResult>(`/devices/${id}/probe`),
+
+  capture: (id: number): Promise<string> =>
+    api
+      .post<Blob>(`/devices/${id}/capture`, null, { responseType: 'blob', timeout: 10_000 })
+      .then((blob) => URL.createObjectURL(blob)),
+
+  probes: (id: number, size = 10): Promise<{ items: DeviceProbeRecord[] }> =>
+    api.get<{ items: DeviceProbeRecord[] }>(`/devices/${id}/probes`, {
+      params: { size },
+    }),
 }
 
 /** GET /events 的列表项。 */

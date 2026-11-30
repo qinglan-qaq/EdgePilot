@@ -2,7 +2,12 @@
 import { computed, onMounted, ref } from 'vue'
 
 import { ApiError } from '@/api/http'
-import { platformApi, type DeviceItem, type EdgeNodeItem } from '@/api/platform'
+import {
+  platformApi,
+  platformApiDeviceLink,
+  type DeviceItem,
+  type EdgeNodeItem,
+} from '@/api/platform'
 import AsyncState from '@/components/common/AsyncState.vue'
 import PageHeader from '@/components/common/PageHeader.vue'
 import Panel from '@/components/common/Panel.vue'
@@ -112,6 +117,157 @@ function nodeLabel(device: { node_id?: number | null }): string {
 function isSimulated(device: { config?: Record<string, unknown> | null }): boolean {
   return device.config?.simulated === true
 }
+
+/** 字符串错误码 → 面向操作员的中文提示。 */
+const DEVICE_ERROR_TEXT: Record<string, string> = {
+  connection_not_configured: '设备未配置连接',
+  connection_disabled: '设备连接已停用',
+  capability_not_supported: '设备不支持该能力',
+  probe_unreachable: '设备不可达',
+  probe_timeout: '探测超时',
+  probe_auth_failed: '探测鉴权失败',
+  codec_unsupported: '编码格式不支持',
+  capture_failed: '抓图失败',
+}
+
+/**
+ * 从异常中取字符串错误码。
+ *
+ * 后端把错误码放在错误信封的 `data.error_code`；ApiError 只保留了
+ * status/code/message，因此这里同时兼容原始 axios 异常与直接抛出的
+ * 带字符串 code 的对象（测试替身会走这一支）。
+ */
+function deviceErrorCode(value: unknown): string | null {
+  if (!value || typeof value !== 'object') {
+    return null
+  }
+  const record = value as Record<string, unknown>
+  if (typeof record.error_code === 'string') {
+    return record.error_code
+  }
+  if (typeof record.code === 'string') {
+    return record.code
+  }
+  const response = record.response
+  if (response && typeof response === 'object') {
+    const body = (response as { data?: unknown }).data
+    if (body && typeof body === 'object') {
+      const envelope = body as Record<string, unknown>
+      if (typeof envelope.error_code === 'string') {
+        return envelope.error_code
+      }
+      const detail = envelope.data
+      if (detail && typeof detail === 'object') {
+        const code = (detail as Record<string, unknown>).error_code
+        if (typeof code === 'string') {
+          return code
+        }
+      }
+    }
+  }
+  return null
+}
+
+/** 优先翻译已知错误码，拿不到码时退回后端/异常 message。 */
+function deviceErrorText(value: unknown): string {
+  const code = deviceErrorCode(value)
+  if (code) {
+    return DEVICE_ERROR_TEXT[code] ?? `设备操作失败（${code}）`
+  }
+  if (value instanceof ApiError && value.message) {
+    return value.message
+  }
+  if (value instanceof Error && value.message) {
+    return value.message
+  }
+  return '设备操作失败，请稍后重试'
+}
+
+interface LastProbe {
+  ok: boolean
+  at: string
+  width: number | null
+  height: number | null
+  latency_ms: number | null
+  error_code: string | null
+}
+
+const probingId = ref<number | null>(null)
+const capturingId = ref<number | null>(null)
+const probeMessage = ref<string | null>(null)
+const probeError = ref<string | null>(null)
+/** 仅缓存本次会话内探测过的设备，避免每行都请求 /probes 造成 N+1。 */
+const lastProbe = ref<Record<number, LastProbe>>({})
+
+function clearFeedback(): void {
+  probeMessage.value = null
+  probeError.value = null
+}
+
+/** 探测单台设备：刷新提示条，并把结果记入「上次探测」。 */
+async function handleProbe(deviceId: number): Promise<void> {
+  if (probingId.value !== null) {
+    return
+  }
+  probingId.value = deviceId
+  probeMessage.value = null
+  probeError.value = null
+  try {
+    const result = await platformApiDeviceLink.probe(deviceId)
+    if (result.ok) {
+      probeMessage.value = `${result.width ?? '—'}×${result.height ?? '—'} · ${
+        result.latency_ms ?? '—'
+      }ms`
+    } else {
+      probeError.value = deviceErrorText(result)
+    }
+    lastProbe.value = {
+      ...lastProbe.value,
+      [deviceId]: {
+        ok: result.ok,
+        at: new Date().toISOString(),
+        width: result.width,
+        height: result.height,
+        latency_ms: result.latency_ms,
+        error_code: result.error_code,
+      },
+    }
+  } catch (cause) {
+    probeError.value = deviceErrorText(cause)
+    lastProbe.value = {
+      ...lastProbe.value,
+      [deviceId]: {
+        ok: false,
+        at: new Date().toISOString(),
+        width: null,
+        height: null,
+        latency_ms: null,
+        error_code: deviceErrorCode(cause),
+      },
+    }
+  } finally {
+    probingId.value = null
+  }
+}
+
+/** 抓图成功后在新窗口打开对象 URL；失败与探测共用错误提示。 */
+async function handleCapture(deviceId: number): Promise<void> {
+  if (capturingId.value !== null) {
+    return
+  }
+  capturingId.value = deviceId
+  probeMessage.value = null
+  probeError.value = null
+  try {
+    const objectUrl = await platformApiDeviceLink.capture(deviceId)
+    window.open(objectUrl, '_blank')
+    probeMessage.value = '抓图已在新窗口打开'
+  } catch (cause) {
+    probeError.value = deviceErrorText(cause)
+  } finally {
+    capturingId.value = null
+  }
+}
 </script>
 
 <template>
@@ -124,6 +280,18 @@ function isSimulated(device: { config?: Record<string, unknown> | null }): boole
         <el-button size="small" :loading="loading" @click="load">刷新</el-button>
       </template>
     </PageHeader>
+
+    <div v-if="probeMessage || probeError" class="devices-page__feedback">
+      <el-alert
+        class="devices-page__alert"
+        data-test="devices-feedback"
+        :type="probeError ? 'error' : 'success'"
+        :title="probeError ?? probeMessage ?? ''"
+        closable
+        show-icon
+        @close="clearFeedback"
+      />
+    </div>
 
     <AsyncState :loading="loading" :error="error" @retry="load">
       <ReadoutStrip :items="readouts" data-test="devices-readouts" />
@@ -160,6 +328,45 @@ function isSimulated(device: { config?: Record<string, unknown> | null }): boole
               </span>
             </template>
           </el-table-column>
+          <el-table-column label="上次探测" width="190">
+            <template #default="{ row }">
+              <template v-if="lastProbe[row.id]">
+                <el-tag
+                  :type="lastProbe[row.id].ok ? 'success' : 'danger'"
+                  effect="light"
+                  size="small"
+                >
+                  {{ lastProbe[row.id].ok ? '正常' : '失败' }}
+                </el-tag>
+                <span class="devices-page__muted ep-num">
+                  {{ formatDateTime(lastProbe[row.id].at) }}
+                </span>
+              </template>
+              <span v-else class="devices-page__muted">—</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="170">
+            <template #default="{ row }">
+              <el-button
+                size="small"
+                :loading="probingId === row.id"
+                :disabled="probingId !== null || capturingId !== null"
+                data-test="device-probe"
+                @click="handleProbe(row.id)"
+              >
+                探测
+              </el-button>
+              <el-button
+                size="small"
+                :loading="capturingId === row.id"
+                :disabled="probingId !== null || capturingId !== null"
+                data-test="device-capture"
+                @click="handleCapture(row.id)"
+              >
+                抓图
+              </el-button>
+            </template>
+          </el-table-column>
         </el-table>
       </Panel>
     </AsyncState>
@@ -173,6 +380,16 @@ function isSimulated(device: { config?: Record<string, unknown> | null }): boole
 
 .devices-page__table {
   margin-top: var(--ep-space-3);
+}
+
+.devices-page__feedback {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: var(--ep-space-3);
+}
+
+.devices-page__alert {
+  width: min(100%, 440px);
 }
 
 .devices-page__name {
