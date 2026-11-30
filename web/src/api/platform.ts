@@ -108,3 +108,81 @@ export const platformApi = {
   agents: (params: ListQuery = {}): Promise<PageResult<AgentItem>> =>
     api.get<PageResult<AgentItem>>('/agents', { params: query(params) }),
 }
+
+/** GET /events 的列表项。 */
+export interface EventItem {
+  id: number
+  node_id: number | null
+  device_id: number | null
+  event_type: string
+  severity: string | null
+  occurred_at: string
+  received_at: string | null
+  confidence: number | null
+  track_id: string | null
+  snapshot_path: string | null
+  has_snapshot: boolean
+  bbox: Record<string, unknown> | null
+  model_version: string | null
+  payload: Record<string, unknown> | null
+  dedup_key: string
+  status: string
+}
+
+export interface EventQuery extends ListQuery {
+  event_type?: string
+  severity?: string
+  status?: string
+}
+
+/** GET /knowledge/documents 的列表项。 */
+export interface KnowledgeDocumentItem {
+  doc_id: string
+  title: string | null
+  source: string | null
+  chunk_count: number
+  created_at: string | null
+}
+
+/** POST /knowledge/search 的单条命中。 */
+export interface KnowledgeHit {
+  chunk_id: number
+  doc_id: string
+  title: string | null
+  source: string | null
+  chunk_no: number
+  snippet: string
+  score: number
+  scores: {
+    vector: number | null
+    fts: number | null
+    trigram: number | null
+    rrf: number | null
+    rerank: number | null
+  }
+}
+
+export const platformApiExtra = {
+  events: (params: EventQuery = {}): Promise<PageResult<EventItem>> =>
+    api.get<PageResult<EventItem>>('/events', {
+      params: {
+        ...query(params),
+        ...(params.event_type ? { event_type: params.event_type } : {}),
+        ...(params.severity ? { severity: params.severity } : {}),
+        ...(params.status ? { status: params.status } : {}),
+      },
+    }),
+
+  knowledgeDocuments: (
+    params: ListQuery = {},
+  ): Promise<PageResult<KnowledgeDocumentItem>> =>
+    api.get<PageResult<KnowledgeDocumentItem>>('/knowledge/documents', {
+      params: query(params),
+    }),
+
+  knowledgeSearch: (q: string, topK = 8): Promise<{ query: string; results: KnowledgeHit[] }> =>
+    api.post<{ query: string; results: KnowledgeHit[] }>('/knowledge/search', {
+      query: q,
+      top_k: topK,
+    }),
+}

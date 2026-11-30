@@ -8,6 +8,8 @@ import Forbidden from '@/views/Forbidden.vue'
 import Login from '@/views/Login.vue'
 import ModulePending from '@/views/ModulePending.vue'
 import PlatformAgents from '@/views/Agents.vue'
+import Events from '@/views/Events.vue'
+import Knowledge from '@/views/Knowledge.vue'
 import Dashboard from '@/views/Dashboard.vue'
 import Devices from '@/views/Devices.vue'
 import Nodes from '@/views/Nodes.vue'
@@ -164,7 +166,7 @@ const routes: RouteRecordRaw[] = [
       {
         path: 'events',
         name: 'events',
-        component: ModulePending,
+        component: Events,
         meta: {
           title: '事件中心',
           nav: true,
@@ -176,7 +178,7 @@ const routes: RouteRecordRaw[] = [
       {
         path: 'knowledge',
         name: 'knowledge',
-        component: ModulePending,
+        component: Knowledge,
         meta: {
           title: '知识库',
           nav: true,
