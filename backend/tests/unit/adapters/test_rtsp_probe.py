@@ -1,0 +1,82 @@
+import json
+import subprocess
+
+import pytest
+
+from app.adapters.base import AdapterError, ConnectionConfig
+from app.adapters.ffmpeg import ProcResult, run_process
+from app.adapters.rtsp import RtspDriver
+
+FFPROBE_OK = json.dumps({"streams": [{"codec_type": "video", "width": 1920, "height": 1080,
+                                      "codec_name": "h264", "avg_frame_rate": "25/1",
+                                      "bit_rate": "2048000"}]}).encode()
+
+
+def _cfg(endpoint="rtsp://10.0.0.2/main") -> ConnectionConfig:
+    return ConnectionConfig(device_id=1, protocol="rtsp", endpoint=endpoint, secret=None,
+                            params={"probe_timeout_ms": 500}, points=(),
+                            capabilities=frozenset({"device.health", "video.frame"}))
+
+
+def _runner(result: ProcResult):
+    def run(cmd):
+        assert "ffprobe" in cmd[0]
+        return result
+    return run
+
+
+async def test_probe_parses_stream_metadata():
+    driver = RtspDriver(runner=_runner(ProcResult(0, FFPROBE_OK, b"")))
+    result = await driver.probe(_cfg())
+    assert (result.width, result.height, result.codec) == (1920, 1080, "h264")
+    assert result.fps == 25.0 and result.bitrate == 2048000
+    assert result.ok is True and result.condition == "ok"
+
+
+@pytest.mark.parametrize("stderr, code", [
+    (b"method DESCRIBE failed: 401 Unauthorized", "probe_auth_failed"),
+    (b"Connection refused", "probe_unreachable"),
+    (b"No route to host", "probe_unreachable"),
+    (b"Invalid data found when processing input", "codec_unsupported"),
+])
+async def test_probe_classifies_ffprobe_failures(stderr, code):
+    driver = RtspDriver(runner=_runner(ProcResult(1, b"", stderr)))
+    with pytest.raises(AdapterError) as exc:
+        await driver.probe(_cfg())
+    assert exc.value.code == code
+
+
+async def test_probe_without_video_stream_is_codec_unsupported():
+    driver = RtspDriver(runner=_runner(ProcResult(0, b'{"streams": []}', b"")))
+    with pytest.raises(AdapterError) as exc:
+        await driver.probe(_cfg())
+    assert exc.value.code == "codec_unsupported"
+
+
+@pytest.mark.parametrize("rate", ["0/0", "not-a-rate"])
+async def test_probe_invalid_frame_rate_gives_none(rate):
+    payload = json.dumps({"streams": [{"codec_type": "video", "width": 640, "height": 360,
+                                       "codec_name": "h264", "avg_frame_rate": rate}]}).encode()
+    driver = RtspDriver(runner=_runner(ProcResult(0, payload, b"")))
+    result = await driver.probe(_cfg())
+    assert result.fps is None
+    assert result.bitrate is None
+
+
+def test_run_process_maps_subprocess_timeout_to_code_124(monkeypatch):
+    def fake_run(cmd, capture_output=True, timeout=None):
+        assert timeout == 15
+        raise subprocess.TimeoutExpired(cmd, timeout)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert run_process(["ffprobe", "-v", "error"]) == ProcResult(124, b"", b"timeout")
+
+
+async def test_probe_subprocess_timeout_is_unreachable(monkeypatch):
+    def fake_run(cmd, capture_output=True, timeout=None):
+        raise subprocess.TimeoutExpired(cmd, timeout or 15)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with pytest.raises(AdapterError) as exc:
+        await RtspDriver().probe(_cfg())
+    assert exc.value.code == "probe_unreachable"
