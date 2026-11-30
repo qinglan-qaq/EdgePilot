@@ -1,10 +1,10 @@
-"""Vision Center API（T16/T18）：14 个路由、权限与媒体签名。
+"""Vision Center API（T16/T18）：15 个路由、权限与媒体签名。
 
 路由分三类：
 
 * 读接口（health/overview/models/tasks/detail/results/events）任意登录角色可用，
   一切查询都显式带 ``tenant_id``，跨租户统一 404；
-* 写接口（上传/取消/重试/触发/研判）限 admin/operator；
+* 写接口（上传/取消/重试/触发/研判）限 admin/operator，单任务删除限 admin；
 * ``GET /vision/tasks/{uid}/video`` 不依赖 Bearer，只用签名 token 校验
   租户 + 任务 + 视频 SHA-256。
 
@@ -45,6 +45,7 @@ from app.schemas.common import ok
 from app.schemas.event import EventOut
 from app.schemas.vision import VisionResultOut, VisionTaskOut, VisionZonesIn
 from app.services.vision_agent_service import VisionAgentService
+from app.services.vision_cleanup_service import CLEANUP_ACTION, VisionCleanupService
 from app.services.vision_client import VisionClient, VisionServiceError
 from app.services.vision_media import (
     RangeNotSatisfiable,
@@ -578,6 +579,50 @@ async def retry_vision_task(
 ) -> dict:
     task = await VisionTaskService(session).retry(task_uid, user)
     return ok({"task": _task_out(task)})
+
+
+@router.delete("/tasks/{task_uid}")
+async def delete_vision_task(
+    task_uid: str,
+    user: User = Depends(require_role("admin")),
+    session: AsyncSession = Depends(get_db),
+) -> dict:
+    """删除单个任务：删视频/artifact/截图，保留摘要并写审计。"""
+    settings = get_settings()
+    repo = VisionRepo(session)
+    task = await repo.get_task(user.tenant_id, task_uid, for_update=True)
+    if task is None:
+        raise NotFound("任务不存在", detail={"reason": "task_not_found"})
+    if task.status in ("pending", "running"):
+        raise Conflict("任务运行中，请先取消", detail={"reason": "task_running"})
+
+    storage = _storage()
+    result = await repo.get_result(user.tenant_id, task.id, for_update=True)
+    job_dir = storage.jobs_root / task.task_uid
+    if result is not None and result.purged_at is not None and not job_dir.exists():
+        return ok(
+            {
+                "task_uid": task.task_uid,
+                "deleted_files": 0,
+                "already_purged": True,
+                "purged_at": result.purged_at.isoformat(),
+                "audit_action": CLEANUP_ACTION,
+            }
+        )
+
+    deleted = await VisionCleanupService(
+        session, str(settings.vision_storage_root)
+    ).purge_task(task, actor=user.email)
+    result = await repo.get_result(user.tenant_id, task.id)
+    return ok(
+        {
+            "task_uid": task.task_uid,
+            "deleted_files": deleted,
+            "already_purged": False,
+            "purged_at": result.purged_at.isoformat() if result and result.purged_at else None,
+            "audit_action": CLEANUP_ACTION,
+        }
+    )
 
 
 @router.post("/tasks/{task_uid}/trigger")

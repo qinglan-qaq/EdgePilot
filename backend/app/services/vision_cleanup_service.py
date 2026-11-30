@@ -11,7 +11,8 @@
 * 每个任务写一条 ``audit_logs``（``action="vision.cleanup"``），
   ``detail`` 含 ``actor/task_uid/deleted_files/dry_run/purge_db``，租户取任务自身。
 
-HTTP 不暴露清理接口：仅由 ``scripts/vision_cleanup.py`` 在运维侧执行。
+HTTP 不暴露批量清理接口：由 ``scripts/vision_cleanup.py`` 在运维侧执行；
+单任务删除走 admin 的 ``DELETE /vision/tasks/{uid}``（复用同一清理语义）。
 """
 
 from __future__ import annotations
@@ -58,6 +59,13 @@ class VisionCleanupService:
         self.session = session
         self.repo = VisionRepo(session)
         self.storage = VisionStorage(storage_root)
+
+    async def purge_task(self, task: VisionTask, *, actor: str) -> int:
+        """删除单个任务的文件并保留摘要；语义与批量清理完全一致。"""
+        now = datetime.now(timezone.utc)
+        return await self._cleanup_task(
+            task, now=now, dry_run=False, purge_db=False, actor=actor
+        )
 
     async def run(
         self,
