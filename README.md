@@ -33,6 +33,25 @@ EdgePilot 是一个可离线部署的边缘智能运维平台，把「边缘设�
 - **多租户与审计** — admin/operator/viewer 三角色、JWT 刷新、跨租户隔离、审计日志
 - **离线优先** — 镜像、离线包与数据保留策略齐备，不依赖外网
 
+## 界面预览
+
+截图取自本地演示环境（演示数据 + 真实推理），窗口 1440×900。
+
+| 概览 | 运行追踪 |
+| :---: | :---: |
+| ![概览](docs/images/overview.png) | ![运行追踪](docs/images/runs.png) |
+| Agent / 工作流 / 运行 / 事件 / 节点 / 设备实时汇总 | 七节点链路：视觉 → 条件 → 审批 → 报告，含跳过分支 |
+
+| Trace 详情 | 视频识别 |
+| :---: | :---: |
+| ![Trace 详情](docs/images/trace.png) | ![视频识别](docs/images/vision.png) |
+| Span 树与时间线，审批节点占整条链路 99% 耗时 | 检测帧、目标数与置信度均来自后端 artifact 汇总 |
+
+| 事件中心 | 知识库 |
+| :---: | :---: |
+| ![事件中心](docs/images/events.png) | ![知识库](docs/images/knowledge.png) |
+| 按级别 / 类型 / 状态后端筛选，含去重键与 payload | 分块检索；当前为字面相似度，界面上标注未接入向量 |
+
 ## 5 分钟跑通
 
 前置：Docker Desktop（Linux 容器）、Python 3.11、Node.js 22 + npm。

@@ -33,6 +33,25 @@ In practice it answers three questions for an operations team from one console: 
 - **Multi-tenancy and audit** — admin/operator/viewer roles, JWT refresh, cross-tenant isolation, audit log
 - **Offline first** — images, offline bundles and retention policies included; no external network required
 
+## Screenshots
+
+Captured from the local demo environment (demo data plus real inference) at 1440×900.
+
+| Overview | Runs |
+| :---: | :---: |
+| ![Overview](docs/images/overview.png) | ![Runs](docs/images/runs.png) |
+| Live totals for agents, workflows, runs, events, nodes and devices | Seven-node chain: vision → condition → approval → report, including the skipped branch |
+
+| Trace detail | Vision |
+| :---: | :---: |
+| ![Trace detail](docs/images/trace.png) | ![Vision](docs/images/vision.png) |
+| Span tree and timeline; the approval node holds 99% of the chain | Frames, target counts and confidences aggregated from backend artifacts |
+
+| Events | Knowledge base |
+| :---: | :---: |
+| ![Events](docs/images/events.png) | ![Knowledge base](docs/images/knowledge.png) |
+| Server-side filtering by severity, type and status, with dedup key and payload | Chunk-level retrieval; lexical only, and the UI says the vector leg is off |
+
 ## Quick start (5 minutes)
 
 Prerequisites: Docker Desktop (Linux containers), Python 3.11, Node.js 22 + npm.
