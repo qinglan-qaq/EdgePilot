@@ -97,7 +97,8 @@ vision-service 抽帧推理
 - 判定：帧内存在 `class_name == "person"` 且 `confidence >= settings.evidence_conf` 的检测。
 - 绘制：只画命中阈值的人形框（颜色固定，线宽按分辨率取 2–4px），左上角写 `person 0.87`。
 - 命名：`evidence/frame-{frame_id:08d}.jpg`，与 `frame_id` 一一对应，可重放。
-- 上限：每个任务最多 `evidence_max`（默认 200）张，超出后停止写并标记 `truncated=true`；超出上限的帧没有 `evidence`，其事件 `snapshot_path` 为空（前端显示「无快照」，不伪造）。
+- 上限：每个任务最多 `evidence_max`（默认 200）张，由 writer 内部计数；达到上限后 `write()` 返回 `None` 并置 `stats.truncated=True`。超出上限的帧没有 `evidence`，其事件 `snapshot_path` 为空（前端显示「无快照」，不伪造）。
+- 统计：`writer.stats` 暴露 `EvidenceStats(written: int, truncated: bool)`，由引擎写入 `summary.evidence`。
 - 原子写：先写 `.tmp` 再 `os.replace`；失败只记 warning 并计数，**不让证据失败拖垮推理**。
 - 编码：`cv2.imencode(".jpg", ..., [IMWRITE_JPEG_QUALITY, quality])`，quality 默认 80。
 
@@ -337,3 +338,80 @@ vision.task.<task_uid>            source=vision_task, status=succeeded
 - 对象存储与多 API 副本。
 - 事件中心整体改版（仅增加视觉事件跳转与缩略图）。
 - 状态值重命名与数据库回填。
+
+## 13. 接口契约（测试锁定）
+
+以下签名是实现必须满足的最小契约；测试按此编写。
+
+### 13.1 vision-service
+
+```python
+# app/config.py
+evidence_enabled: bool = True      # VISION_EVIDENCE_ENABLED
+evidence_conf: float = 0.6         # VISION_EVIDENCE_CONF
+evidence_max: int = 200            # VISION_EVIDENCE_MAX
+evidence_quality: int = 80         # VISION_EVIDENCE_QUALITY
+
+# app/evidence.py
+class EvidenceStats:               # frozen dataclass
+    written: int
+    truncated: bool
+
+class EvidenceWriter:
+    def __init__(self, settings: Settings) -> None: ...
+    @property
+    def stats(self) -> EvidenceStats: ...
+    def write(self, job_dir: Path, frame_id: int,
+              frame: Any, detections: list[dict]) -> str | None: ...
+
+# app/standardize.py
+def make_frame(*, frame_id, timestamp_ms, inference_ms, detections,
+               evidence: str | None = None) -> dict: ...
+
+# app/inference.py
+class YoloEngine:
+    def __init__(self, registry, settings,
+                 evidence_writer: EvidenceWriter | None = None) -> None: ...
+```
+
+- 作业目录 = `settings.jobs_dir / spec.task_uid`；writer 返回相对该目录的路径。
+- 默认 `evidence_writer=None` 时：`settings.evidence_enabled` 为真则自建 `EvidenceWriter(settings)`，否则不写。
+- 写成功时 `frames[i]["evidence"]` 为该相对路径；`artifact["summary"]["evidence"] = {"written": n, "truncated": bool, "conf": 0.6}`，仅在启用证据时出现。
+
+### 13.2 主平台
+
+```python
+# app/observability/tracer.py
+def start_trace(self, name, *, source="workflow_run", user_id=None,
+                session_id=None, input=None, metadata=None,
+                start_time: datetime | None = None): ...
+def start_span(self, name, span_type, *, attempt=1, agent_id=None,
+               agent_version=None, node_id=None, tool_id=None,
+               version=None, start_time: datetime | None = None): ...
+
+# app/observability/span.py
+SpanHandle.finish(status="succeeded", *, end_time: datetime | None = None)
+TraceHandle.close(status="succeeded", *, end_time: datetime | None = None)
+
+# app/services/event_service.py
+EventService.snapshot_file(row, storage_dir, vision_root=None) -> tuple[Path, str]
+
+# app/api/v1/events.py
+def get_vision_storage_dir() -> str:   # FastAPI 依赖，可被测试覆盖
+
+# app/services/vision_event_service.py
+# build_event_candidates 的候选项包含 snapshot_path: str | None
+# generate 把 snapshot_path 写入 vision_events
+
+# app/services/vision_cleanup_service.py
+async def purge_task(self, task: VisionTask, *, actor: str) -> int: ...
+
+# app/api/v1/vision.py
+DELETE /api/v1/vision/tasks/{task_uid}   # admin
+```
+
+- Trace：`source="vision_task"`，根 span `vision.task.{task_uid}`，子 span `vision.upload` / `vision.inference` / `vision.events` / `vision.trigger`，`span_type="vision"`；`task.trace_id` 落库。
+- 快照路径：`jobs/{task_uid}/{frame["evidence"]}`；`snapshot_path` 只接受 `evidence/frame-XXXXXXXX.jpg`。
+- DELETE 响应：`{task_uid, deleted_files, already_purged, purged_at, audit_action}`；404/409(`task_running`)/403。
+- `VisionTaskOut.trace_id: str | None`。
+- `vision_default_conf` 默认 0.6；vision-service `default_conf` 默认 0.6。
