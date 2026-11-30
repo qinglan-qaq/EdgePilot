@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 from typing import ClassVar
 
@@ -12,7 +13,7 @@ class SimulatedDriver(BaseDriver):
     protocol: ClassVar[str] = "simulated"
     capabilities: ClassVar[frozenset[str]] = frozenset({
         "device.health", "video.frame", "video.stream",
-        "telemetry.read", "actuator.write",
+        "telemetry.read", "telemetry.subscribe", "actuator.write",
     })
 
     # 真实 2x2 JPEG（SOF0 尺寸 2x2），尾部带 EOI，可直接当图片解码；
@@ -41,3 +42,11 @@ class SimulatedDriver(BaseDriver):
 
     async def _write(self, cfg: ConnectionConfig, point: str, value: object) -> dict:
         return {"accepted": True, "point": point, "value": value}
+
+    async def _subscribe(self, cfg: ConnectionConfig,
+                         points: list[str]) -> AsyncIterator[Reading]:
+        # 每个点位产出一条采样；seq 自增，模拟设备侧单调序号。
+        now = datetime.now(timezone.utc)
+        for seq, point in enumerate(points, start=1):
+            yield Reading(point=point, value=0.0, quality="good", unit=None,
+                          observed_at=now, seq=seq)

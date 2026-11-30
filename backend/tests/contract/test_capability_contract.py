@@ -13,7 +13,7 @@ from app.adapters.base import AdapterError, BaseDriver, ConnectionConfig, Readin
 from app.adapters.ffmpeg import ProcResult
 from app.adapters.file import FileDriver
 from app.adapters.registry import build_default_registry
-from app.adapters.rtsp import RtspDriver
+from app.adapters.rtsp import RtspDriver, safe_endpoint
 from app.adapters.simulated import SimulatedDriver
 
 # 假 ffprobe/ffmpeg 输出：探测返回合法 JSON，抓帧（命令行含 mjpeg）返回带 EOI 的 JPEG。
@@ -64,6 +64,13 @@ DRIVER_CASES: list[pytest.ParameterSet] = [
 
 MakeCase = Callable[[Path], tuple[BaseDriver, ConnectionConfig]]
 
+async def _consume_subscribe(
+    driver: BaseDriver, cfg: ConnectionConfig
+) -> list[Reading]:
+    # 订阅是异步生成器，必须真实消费一次才能触发实现与门禁。
+    return [reading async for reading in driver.subscribe(cfg, ["temperature"])]
+
+
 # capability → 真实调用。每个驱动声明的能力都必须能在此找到入口，
 # 这样「声明了但没实现」会在契约测试里直接暴露（409）。
 CAPABILITY_CALLS: dict[
@@ -74,7 +81,7 @@ CAPABILITY_CALLS: dict[
     "video.frame": lambda driver, cfg: driver.capture(cfg),
     "video.stream": lambda driver, cfg: driver.stream(cfg),
     "telemetry.read": lambda driver, cfg: driver.read(cfg, ["temperature"]),
-    "telemetry.subscribe": lambda driver, cfg: driver.subscribe(cfg, ["temperature"]),
+    "telemetry.subscribe": _consume_subscribe,
     "actuator.write": lambda driver, cfg: driver.write(cfg, "fan_speed", 1),
     "alarm.notify": lambda driver, cfg: driver.notify(
         cfg, {"level": "warning", "message": "contract"}),
@@ -94,8 +101,14 @@ async def assert_driver_contract(driver: BaseDriver, cfg: ConnectionConfig) -> N
     assert not missing, f"{driver.protocol} 声明了契约未覆盖的能力: {sorted(missing)}"
     for capability in sorted(driver.capabilities):
         result = await CAPABILITY_CALLS[capability](driver, cfg)
-        if capability != "telemetry.subscribe":  # 订阅契约本身不返回结果
-            assert result is not None, f"{driver.protocol}.{capability} 返回空"
+        assert result is not None, f"{driver.protocol}.{capability} 返回空"
+        if capability == "telemetry.subscribe":
+            # 采样流至少产出一条合法读数，且时间必须是 UTC。
+            readings: list[Reading] = result  # type: ignore[assignment]
+            assert readings, f"{driver.protocol}.subscribe 没有产出任何读数"
+            first = readings[0]
+            assert first.observed_at.utcoffset() == timedelta(0)
+            assert first.quality in {"good", "uncertain", "bad"}
 
 
 def test_driver_cases_cover_default_registry(tmp_path: Path) -> None:
@@ -146,6 +159,14 @@ async def test_every_declared_capability_is_callable(
     driver, cfg = make_case(tmp_path)
     assert set(CAPABILITY_CALLS) >= set(driver.capabilities)
     await assert_driver_contract(driver, cfg)
+
+
+def test_safe_endpoint_strips_credentials() -> None:
+    # 会话信息绝不能回显凭据：userinfo 与查询串都要被丢弃。
+    safe = safe_endpoint("rtsp://camera:secret@10.0.0.2:554/main?token=x")
+    assert safe == "rtsp://10.0.0.2:554/main"
+    for leaked in ("secret", "token", "?"):
+        assert leaked not in safe
 
 
 async def test_rtsp_probe_failure_is_unreachable() -> None:

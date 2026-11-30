@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import ClassVar, Literal
@@ -148,9 +148,11 @@ class BaseDriver(ABC):
         return await self._guard(  # type: ignore[return-value]
             cfg, "read", lambda c: self._read(c, points))
 
-    async def subscribe(self, cfg: ConnectionConfig, points: list[str]) -> None:
+    async def subscribe(self, cfg: ConnectionConfig, points: list[str]) -> AsyncIterator[Reading]:
+        # 订阅是采样流而不是单次请求：保持异步生成器签名，调用方用 async for 消费。
         self._require_declared(cfg, "telemetry.subscribe")
-        await self._guard(cfg, "read", lambda c: self._subscribe(c, points))
+        async for reading in self._subscribe(cfg, points):
+            yield reading
 
     async def write(self, cfg: ConnectionConfig, point: str, value: object) -> dict:
         self._require_declared(cfg, "actuator.write")
@@ -196,7 +198,11 @@ class BaseDriver(ABC):
     async def _read(self, cfg: ConnectionConfig, points: list[str]) -> list[Reading]:
         raise AdapterError("capability_not_supported", "telemetry.read")
 
-    async def _subscribe(self, cfg: ConnectionConfig, points: list[str]) -> None:
+    async def _subscribe(self, cfg: ConnectionConfig,
+                         points: list[str]) -> AsyncIterator[Reading]:
+        # 不可达 yield 让本方法成为异步生成器；否则 async for 无法消费协程。
+        if False:  # pragma: no cover
+            yield
         raise AdapterError("capability_not_supported", "telemetry.subscribe")
 
     async def _write(self, cfg: ConnectionConfig, point: str, value: object) -> dict:
