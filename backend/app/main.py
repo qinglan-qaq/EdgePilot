@@ -80,6 +80,15 @@ def create_app() -> FastAPI:
         from app.observability.writer import BatchWriter
 
         s = get_settings()
+
+        # ffmpeg/ffprobe 自检只写日志，不阻塞启动；缺失时探测会返回 codec_unsupported。
+        try:
+            from app.adapters import tooling_status
+
+            logger.info("device_tooling %s", tooling_status())
+        except Exception:  # noqa: BLE001 - 自检不得阻断 API 启动
+            logger.exception("device_tooling 自检失败")
+
         # EventCollector 的队列与事件循环强绑定；每个应用生命周期重建一次
         # tracer，避免同一进程内多次启停（测试/热重载）复用旧循环的队列。
         reset_tracer()

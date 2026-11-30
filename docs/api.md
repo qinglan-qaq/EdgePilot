@@ -87,7 +87,9 @@ curl -s -X POST http://127.0.0.1:8000/api/v1/auth/login \
 | POST | `/devices` | admin/operator | 创建设备 |
 | PATCH | `/devices/{device_id}` | admin/operator | 修改设备 |
 | DELETE | `/devices/{device_id}` | admin/operator | 删除设备 |
-| POST | `/devices/{device_id}/probe` | admin/operator | 触发 RTSP/抓帧探测（dry-run 语义，写审计） |
+| POST | `/devices/{device_id}/probe` | admin/operator | 平台侧 ffprobe 探测，返回宽高/编码/延迟，失败返回分类错误码（写审计） |
+| POST | `/devices/{device_id}/capture` | admin/operator | 平台侧抓取单帧，返回 `image/jpeg` |
+| DELETE | `/devices/{device_id}/connections/{protocol}` | admin | 停用指定协议的连接配置（写审计） |
 | GET | `/events` | 登录 | 事件列表，支持 `start/end/node_id/device_id/event_type/severity/status` |
 | GET | `/events/{event_id}` | 登录 | 事件详情 |
 | POST | `/events/{event_id}/ack` | admin/operator | 确认事件，写审计 |
