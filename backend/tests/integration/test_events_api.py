@@ -287,3 +287,38 @@ async def test_ingest_frame_marks_degraded_snapshot(session, tmp_path):
     assert event.payload["snapshot_degraded"] is True
     assert event.snapshot_path is not None
     assert (tmp_path / event.snapshot_path).is_file()
+
+
+async def test_upload_event_snapshot_resolves_against_vision_root(
+    client, session, admin_token, tmp_path, seeded_users
+):
+    """视频事件快照相对 vision 存储根，不能拿 storage_dir 去解析。"""
+    from app.api.v1.events import get_vision_storage_dir
+
+    vision_root = tmp_path / "vision"
+    _write_jpeg(vision_root / "jobs" / "uid-1" / "evidence" / "frame-00000138.jpg")
+    inside = await _seed_event(
+        session,
+        snapshot_path="jobs/uid-1/evidence/frame-00000138.jpg",
+        payload={"source": "video_upload", "task_uid": "uid-1"},
+    )
+    escaped = await _seed_event(
+        session,
+        snapshot_path="../outside.jpg",
+        payload={"source": "video_upload", "task_uid": "uid-2"},
+    )
+    client._transport.app.dependency_overrides[get_vision_storage_dir] = (
+        lambda: str(vision_root)
+    )
+
+    ok_response = await client.get(
+        f"/api/v1/events/{inside.id}/snapshot", headers=auth_headers(admin_token)
+    )
+    assert ok_response.status_code == 200
+    assert ok_response.headers["content-type"] == "image/jpeg"
+    assert ok_response.content.startswith(b"\xff\xd8")
+
+    denied = await client.get(
+        f"/api/v1/events/{escaped.id}/snapshot", headers=auth_headers(admin_token)
+    )
+    assert denied.status_code == 404

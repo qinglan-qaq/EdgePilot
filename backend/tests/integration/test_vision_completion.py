@@ -513,3 +513,34 @@ async def test_trigger_failure_only_sets_trigger_status(
     assert result.result_sha256 == state["result_sha256"]
     assert result.trigger_status == "failed"
     assert "workflow create failed" in (result.trigger_error or "")
+
+
+async def test_ingest_persists_snapshot_path_from_frame_evidence(
+    session, vision_root, fake_trigger
+):
+    """artifact 里的证据路径必须落到事件快照字段；重放不得改写。"""
+    artifact = _person_artifact(str(uuid.uuid4()))
+    artifact["frames"][0]["evidence"] = "evidence/frame-00000000.jpg"
+    task, state, _ = await _prepare(session, vision_root, artifact)
+
+    service = VisionResultService(session)
+    await service.ingest(task, state)
+    first = await session.scalars(
+        select(VisionEvent).where(
+            VisionEvent.tenant_id == TENANT,
+            VisionEvent.payload["task_uid"].astext == task.task_uid,
+        )
+    )
+    rows = list(first.all())
+    assert [row.snapshot_path for row in rows] == [
+        f"jobs/{task.task_uid}/evidence/frame-00000000.jpg"
+    ]
+
+    await service.ingest(task, state)
+    again = await session.scalars(
+        select(VisionEvent).where(
+            VisionEvent.tenant_id == TENANT,
+            VisionEvent.payload["task_uid"].astext == task.task_uid,
+        )
+    )
+    assert [row.snapshot_path for row in again.all()] == [rows[0].snapshot_path]

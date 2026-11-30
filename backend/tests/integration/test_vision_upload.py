@@ -733,3 +733,17 @@ def test_fingerprint_canonicalizes_zone_json_and_separates_geometry():
     assert base != fingerprint(
         TENANT, "a" * 64, "yolo11n", "yolo11n-abcdef123456", 0.25, 900, 1, None
     )
+
+
+async def test_upload_defaults_conf_threshold_to_point_six(
+    client, session, admin_token, fake_vision, vision_root
+):
+    """未传 conf_threshold 时，默认值必须与 person 事件阈值一致（0.6）。"""
+    response = await _upload(client, admin_token, _valid_mp4())
+    assert response.status_code == 200, response.text
+
+    uid = response.json()["data"]["task"]["task_uid"]
+    row = await _task_row(session, uid)
+    assert row is not None
+    assert float(row.conf_threshold) == 0.6
+    assert fake_vision.job_calls[0]["conf_threshold"] == 0.6

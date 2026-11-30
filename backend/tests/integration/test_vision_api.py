@@ -1442,3 +1442,26 @@ async def test_video_missing_file_is_404(client, viewer_token, session, vision_s
     )
     assert response.status_code == 404
 
+
+
+async def test_task_list_and_detail_expose_trace_id(
+    client, viewer_token, session, vision_settings
+):
+    trace_id = "f" * 32
+    task = await _seed_task(session, trace_id=trace_id)
+    await session.commit()
+
+    listed = await client.get("/api/v1/vision/tasks", headers=auth_headers(viewer_token))
+    assert listed.status_code == 200, listed.text
+    item = next(
+        row
+        for row in listed.json()["data"]["items"]
+        if row["task_uid"] == task.task_uid
+    )
+    assert item["trace_id"] == trace_id
+
+    detail = await client.get(
+        f"/api/v1/vision/tasks/{task.task_uid}", headers=auth_headers(viewer_token)
+    )
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["data"]["trace_id"] == trace_id

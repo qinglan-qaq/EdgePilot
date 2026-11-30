@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from app.inference import InferenceError, JobCancelled, JobSpec, YoloEngine, probe_video
@@ -120,3 +122,61 @@ def test_empty_video_without_readable_frames(tmp_path, monkeypatch):
     with pytest.raises(InferenceError) as excinfo:
         _run(engine, video)
     assert excinfo.value.code == "empty_video"
+
+
+# ---------------------------------------------------------------- 证据截图
+
+
+class _FakeEvidence:
+    """记录调用并只对指定帧返回路径；stats 由引擎写进 artifact summary。"""
+
+    def __init__(self, written_ids: set[int], *, truncated: bool = False) -> None:
+        from app.evidence import EvidenceStats
+
+        self.written_ids = written_ids
+        self.calls: list[tuple[Path, int, int]] = []
+        self.stats = EvidenceStats(written=len(written_ids), truncated=truncated)
+
+    def write(self, job_dir, frame_id, frame, detections):
+        self.calls.append((Path(job_dir), int(frame_id), len(detections)))
+        if int(frame_id) in self.written_ids:
+            return f"evidence/frame-{int(frame_id):08d}.jpg"
+        return None
+
+
+def test_engine_attaches_evidence_only_for_written_frames(tmp_path, monkeypatch):
+    video = write_video(tmp_path / "clip.mp4")
+    install_fake_cv2(monkeypatch, frame_count=4, fps=25.0)
+    settings = make_settings(tmp_path, evidence_enabled=True, evidence_max=10)
+    writer = _FakeEvidence({0, 2}, truncated=True)
+    registry = FakeRegistry(
+        lambda index: [person_detection(0.9 if index in (0, 2) else 0.5)]
+    )
+
+    artifact = _run(YoloEngine(registry, settings, evidence_writer=writer), video)
+
+    assert [frame.get("evidence") for frame in artifact["frames"]] == [
+        "evidence/frame-00000000.jpg",
+        None,
+        "evidence/frame-00000002.jpg",
+        None,
+    ]
+    assert artifact["summary"]["evidence"] == {
+        "written": 2,
+        "truncated": True,
+        "conf": 0.6,
+    }
+    # 引擎把每一帧都交给 writer 判定；写不写由 writer 的阈值/上限决定。
+    assert [call[1] for call in writer.calls] == [0, 1, 2, 3]
+    assert writer.calls[0][0] == settings.jobs_dir / "task-unit"
+
+
+def test_engine_omits_evidence_when_disabled(tmp_path, monkeypatch):
+    video = write_video(tmp_path / "clip.mp4")
+    install_fake_cv2(monkeypatch, frame_count=2, fps=25.0)
+    settings = make_settings(tmp_path, evidence_enabled=False)
+
+    artifact = _run(YoloEngine(FakeRegistry(), settings), video)
+
+    assert all("evidence" not in frame for frame in artifact["frames"])
+    assert "evidence" not in artifact["summary"]

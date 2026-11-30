@@ -393,3 +393,138 @@ def test_actor_is_required():
     assert completed.returncode == 2
     output = completed.stdout + completed.stderr
     assert "--actor" in output
+
+
+# ------------------------------------------------------------ 单任务删除 API
+
+
+@pytest.fixture
+def cleanup_root(tmp_path, monkeypatch):
+    """在线删除走 settings.vision_storage_root，与脚本用例的临时根对齐。"""
+    monkeypatch.setattr(get_settings(), "vision_storage_dir", str(tmp_path))
+    return tmp_path
+
+
+@pytest.mark.asyncio
+async def test_delete_task_endpoint_purges_files_and_keeps_summary(
+    client, admin_token, session, cleanup_root
+):
+    seeded = await _expired_task(session, cleanup_root)
+
+    response = await client.delete(
+        f"/api/v1/vision/tasks/{seeded.task.task_uid}",
+        headers=auth_headers(admin_token),
+    )
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["task_uid"] == seeded.task.task_uid
+    assert data["deleted_files"] == 3
+    assert data["already_purged"] is False
+    assert data["audit_action"] == "vision.cleanup"
+    assert data["purged_at"]
+
+    assert not seeded.video_abs.exists()
+    assert not seeded.artifact_abs.exists()
+    assert not seeded.temp_abs.exists()
+    assert not seeded.job_dir.exists()
+
+    await session.refresh(seeded.task)
+    await session.refresh(seeded.result)
+    assert seeded.task.status == "completed"
+    assert seeded.result.artifact_path is None
+    assert seeded.result.purged_at is not None
+
+    audit = await _cleanup_audit(session, seeded.task.task_uid)
+    assert audit is not None
+    assert audit.detail["deleted_files"] == 3
+    assert audit.detail["dry_run"] is False
+    assert audit.detail["purge_db"] is False
+
+
+@pytest.mark.asyncio
+async def test_delete_task_requires_admin_role(
+    client, viewer_token, session, cleanup_root
+):
+    from app.core.security import hash_password
+    from app.models.user import User
+    from tests.conftest import PASSWORD
+
+    seeded = await _expired_task(session, cleanup_root)
+    url = f"/api/v1/vision/tasks/{seeded.task.task_uid}"
+
+    viewer = await client.delete(url, headers=auth_headers(viewer_token))
+    assert viewer.status_code == 403
+
+    email = f"operator-{uuid.uuid4().hex[:8]}@edgepilot.local"
+    session.add(
+        User(
+            tenant_id=TENANT,
+            email=email,
+            password_hash=hash_password(PASSWORD),
+            display_name="Operator",
+            role="operator",
+            status="active",
+        )
+    )
+    await session.flush()
+    login = await client.post(
+        "/api/v1/auth/login", json={"email": email, "password": PASSWORD}
+    )
+    operator_token = login.json()["data"]["access_token"]
+    operator = await client.delete(url, headers=auth_headers(operator_token))
+    assert operator.status_code == 403
+
+    assert seeded.video_abs.exists()
+    assert seeded.artifact_abs.exists()
+
+
+@pytest.mark.asyncio
+async def test_delete_running_task_is_conflict_without_touching_files(
+    client, admin_token, session, cleanup_root
+):
+    seeded = await _expired_task(session, cleanup_root, status="running")
+
+    response = await client.delete(
+        f"/api/v1/vision/tasks/{seeded.task.task_uid}",
+        headers=auth_headers(admin_token),
+    )
+
+    assert response.status_code == 409
+    assert response.json()["data"]["reason"] == "task_running"
+    assert seeded.video_abs.exists()
+    assert seeded.artifact_abs.exists()
+
+
+@pytest.mark.asyncio
+async def test_delete_unknown_and_cross_tenant_are_404(
+    client, admin_token, other_tenant_token, session, cleanup_root
+):
+    missing = await client.delete(
+        f"/api/v1/vision/tasks/{uuid.uuid4()}",
+        headers=auth_headers(admin_token),
+    )
+    assert missing.status_code == 404
+
+    seeded = await _expired_task(session, cleanup_root)
+    cross = await client.delete(
+        f"/api/v1/vision/tasks/{seeded.task.task_uid}",
+        headers=auth_headers(other_tenant_token),
+    )
+    assert cross.status_code == 404
+    assert seeded.video_abs.exists()
+
+
+@pytest.mark.asyncio
+async def test_repeated_delete_is_idempotent(client, admin_token, session, cleanup_root):
+    seeded = await _expired_task(session, cleanup_root)
+    url = f"/api/v1/vision/tasks/{seeded.task.task_uid}"
+
+    first = await client.delete(url, headers=auth_headers(admin_token))
+    assert first.status_code == 200
+    second = await client.delete(url, headers=auth_headers(admin_token))
+
+    assert second.status_code == 200, second.text
+    data = second.json()["data"]
+    assert data["already_purged"] is True
+    assert data["deleted_files"] == 0

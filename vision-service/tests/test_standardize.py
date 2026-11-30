@@ -94,3 +94,18 @@ def test_artifact_digest_is_canonical_and_stable():
     artifact = {"b": 1, "a": [1, 2]}
     assert artifact_digest(artifact) == artifact_digest({"a": [1, 2], "b": 1})
     assert len(artifact_digest(artifact)) == 64
+
+
+def test_make_frame_keeps_optional_evidence_field():
+    """证据路径是可选字段：有就透传，没有就不出现，旧 artifact 保持兼容。"""
+    with_evidence = make_frame(
+        frame_id=7,
+        timestamp_ms=280,
+        inference_ms=1.5,
+        detections=[],
+        evidence="evidence/frame-00000007.jpg",
+    )
+    assert with_evidence["evidence"] == "evidence/frame-00000007.jpg"
+
+    plain = make_frame(frame_id=8, timestamp_ms=320, inference_ms=1.5, detections=[])
+    assert "evidence" not in plain

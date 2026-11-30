@@ -421,3 +421,64 @@ async def test_generate_skips_rows_conflicting_with_existing_dedup(session):
 
     assert inserted == 1  # 冲突行跳过，只新增第二帧事件
     assert await _count(session, task.task_uid) == 2
+
+
+# ---------------------------------------------------------------- 证据截图映射
+
+
+def _with_evidence(frame: dict, evidence: str) -> dict:
+    frame["evidence"] = evidence
+    return frame
+
+
+def test_candidate_carries_snapshot_path_from_frame_evidence():
+    task = _task(task_uid="task-evidence")
+    artifact = _artifact(
+        [
+            _with_evidence(
+                _frame(0, 7, [_person(0.9)]), "evidence/frame-00000007.jpg"
+            )
+        ]
+    )
+
+    candidates = build_event_candidates(task, artifact)
+
+    assert [c["snapshot_path"] for c in candidates] == [
+        "jobs/task-evidence/evidence/frame-00000007.jpg"
+    ]
+
+
+def test_candidate_rejects_unsafe_or_unknown_evidence_paths():
+    task = _task(task_uid="task-unsafe")
+    unsafe = (
+        "../secret.jpg",
+        "/etc/passwd",
+        "evidence/../../escape.jpg",
+        "evidence/frame-00000001.png",
+        "jobs/task-unsafe/evidence/frame-00000001.jpg",
+        "http://127.0.0.1/x.jpg",
+    )
+
+    for evidence in unsafe:
+        artifact = _artifact(
+            [_with_evidence(_frame(0, 1, [_person(0.9)]), evidence)]
+        )
+        candidates = build_event_candidates(task, artifact)
+        assert candidates, evidence
+        assert candidates[0]["snapshot_path"] is None, evidence
+
+
+async def test_generate_persists_snapshot_path_for_created_events(session):
+    task = await _persisted_task(session, task_uid="task-snap")
+    artifact = _artifact(
+        [
+            _with_evidence(
+                _frame(0, 0, [_person(0.9)]), "evidence/frame-00000000.jpg"
+            )
+        ]
+    )
+
+    assert await generate(session, task, artifact) == 1
+
+    rows = await _rows(session, task.task_uid)
+    assert rows[0].snapshot_path == "jobs/task-snap/evidence/frame-00000000.jpg"
