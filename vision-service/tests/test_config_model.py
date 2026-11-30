@@ -4,6 +4,7 @@ from pathlib import Path
 
 from app.config import Settings
 from app.model import ModelRegistry
+from app.schemas import JobCreate
 
 
 def test_default_limits():
@@ -47,3 +48,12 @@ def test_model_version_uses_weight_sha(tmp_path: Path):
     assert info["model_version"].startswith("yolo11n-")
     assert len(info["model_version"].split("-")[1]) == 12
     assert len(info["weights_sha256"]) == 64
+
+
+def test_job_create_omits_conf_threshold_so_settings_default_applies():
+    payload = JobCreate(task_uid="task-1", video_path="/data/v.mp4")
+    assert "conf_threshold" not in payload.params.model_dump(exclude_none=True)
+    explicit = JobCreate(
+        task_uid="task-2", video_path="/data/v.mp4", params={"conf_threshold": 0.3}
+    )
+    assert explicit.params.model_dump(exclude_none=True)["conf_threshold"] == 0.3

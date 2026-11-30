@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class JobParams(BaseModel):
-    conf_threshold: float = Field(default=0.25, ge=0.0, le=1.0)
+    conf_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     frame_stride: int | None = Field(default=None, ge=1, le=300)
     target_samples: int | None = Field(default=None, ge=1, le=2000)
     imgsz: int | None = Field(default=None, ge=32, le=4096)
