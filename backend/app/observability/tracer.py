@@ -54,8 +54,8 @@ class Tracer:
         return True
 
     def start_trace(self, name, *, source="workflow_run", user_id=None, session_id=None,
-                    input=None, metadata=None, start_time=None):
-        """开启一条 trace，并立即写入 trace.start 与根 workflow span。
+                    input=None, metadata=None, start_time=None, span_type="workflow"):
+        """开启一条 trace，并立即写入 trace.start 与根 span。
 
         关键节点：
             1. 未启用/未采样/无租户时返回 NullTrace，但仍占住上下文，
@@ -71,6 +71,8 @@ class Tracer:
             input: trace 输入，按采集模式脱敏后保存。
             metadata: 附加元数据。
             start_time: 显式起始时间，None 时取当前时间（默认行为不变）。
+            span_type: 根 span 类型；默认 ``workflow`` 保持既有语义，视觉链路传
+                ``vision``。
 
         Returns:
             TraceHandle；未采集时为 NullTrace。
@@ -122,7 +124,7 @@ class Tracer:
             "span_id": trace.root_span_id,
             "parent_span_id": None,
             "name": name,
-            "span_type": "workflow",
+            "span_type": span_type,
             "status": "running",
             "attempt": 1,
             "start_time": trace.start_time,

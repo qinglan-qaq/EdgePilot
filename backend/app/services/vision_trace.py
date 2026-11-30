@@ -59,6 +59,7 @@ class VisionTaskTrace:
             f"vision.task.{self.task.task_uid}",
             source="vision_task",
             start_time=self._created,
+            span_type="vision",
             input={
                 "task_uid": self.task.task_uid,
                 "video_filename": self.task.video_filename,
@@ -73,9 +74,17 @@ class VisionTaskTrace:
             UPLOAD,
             self._created,
             _as_datetime(getattr(self.task, "dispatched_at", None)) or self._inference_start,
-            output={"video_sha256": self.task.video_sha256},
+            output={
+                "video_filename": self.task.video_filename,
+                "file_size_bytes": self.task.file_size_bytes,
+                "video_sha256": self.task.video_sha256,
+            },
         )
         model = self.remote.get("model") or {}
+        summary = self.remote.get("summary") or {}
+        inference_ms = summary.get("inference_ms")
+        if inference_ms is None:
+            inference_ms = getattr(self.task, "inference_ms", None)
         self.stage(
             INFERENCE,
             self._inference_start,
@@ -83,6 +92,7 @@ class VisionTaskTrace:
             output={
                 "processed_frames": self.remote.get("processed_frames"),
                 "detection_count": self.remote.get("detection_count"),
+                "inference_ms": inference_ms,
                 "model_version": model.get("model_version"),
                 "device": model.get("device"),
             },

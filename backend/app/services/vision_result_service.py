@@ -98,102 +98,128 @@ class VisionResultService:
             trace.start()
 
         try:
-            artifact = self._read_verified(task, remote_state, storage)
-            frames = artifact["frames"]
-        except _ARTIFACT_ERRORS as exc:
-            if trace is not None:
-                trace.close("failed")
-            await self._mark_failed(task, exc)
-            raise
+            try:
+                artifact = self._read_verified(task, remote_state, storage)
+                frames = artifact["frames"]
+            except _ARTIFACT_ERRORS as exc:
+                if trace is not None:
+                    trace.close("failed")
+                await self._mark_failed(task, exc)
+                raise
 
-        summary = artifact.get("summary") or {}
-        video = artifact.get("video") or {}
-        model = artifact.get("model") or {}
-        detection_count = _int_or_none(summary.get("detection_count")) or 0
+            summary = artifact.get("summary") or {}
+            video = artifact.get("video") or {}
+            model = artifact.get("model") or {}
+            detection_count = _int_or_none(summary.get("detection_count")) or 0
 
-        # 重放时保留既有事件计数；首次入库从 0 开始，等事件生成后再回写。
-        existing = await self.repo.get_result(task.tenant_id, task.id)
-        event_count = int(existing.event_count or 0) if existing is not None else 0
+            # 重放时保留既有事件计数；首次入库从 0 开始，等事件生成后再回写。
+            existing = await self.repo.get_result(task.tenant_id, task.id)
+            event_count = int(existing.event_count or 0) if existing is not None else 0
 
-        # 1) 结果先落库。canonical（result_sha256）与文件字节
-        #    （artifact_file_sha256）必须同时保存，二者语义不同。
-        result = await self.repo.upsert_result(
-            task.tenant_id,
-            task.id,
-            task_uid=task.task_uid,
-            artifact_path=storage.artifact_relative(task.task_uid),
-            artifact_bytes=int(remote_state["result_bytes"]),
-            artifact_file_sha256=str(remote_state["result_file_sha256"]),
-            result_sha256=artifact_digest(artifact),
-            result_schema_version=artifact.get("schema_version"),
-            frame_count=len(frames),
-            detection_count=detection_count,
-            class_counts=summary.get("class_counts") or {},
-            peak_confidence=_decimal(summary.get("peak_confidence")),
-            inference_ms=_int_or_none(summary.get("inference_ms")),
-            event_count=event_count,
-            summary=summary,
-        )
-        await self.session.commit()
-
-        # 2) 事件在 completed 之前落库；重放命中 dedup_key 时新增 0 行。
-        events_started = datetime.now(timezone.utc)
-        created_events = await vision_event_service.generate(self.session, task, artifact)
-        if created_events > 0 or event_count == 0:
-            result.event_count = created_events
-        await self.session.commit()
-        if trace is not None:
-            trace.stage(
-                EVENTS,
-                events_started,
-                datetime.now(timezone.utc),
-                output={
-                    "created_events": created_events,
-                    "event_count": int(result.event_count or 0),
-                },
+            # 1) 结果先落库。canonical（result_sha256）与文件字节
+            #    （artifact_file_sha256）必须同时保存，二者语义不同。
+            result = await self.repo.upsert_result(
+                task.tenant_id,
+                task.id,
+                task_uid=task.task_uid,
+                artifact_path=storage.artifact_relative(task.task_uid),
+                artifact_bytes=int(remote_state["result_bytes"]),
+                artifact_file_sha256=str(remote_state["result_file_sha256"]),
+                result_sha256=artifact_digest(artifact),
+                result_schema_version=artifact.get("schema_version"),
+                frame_count=len(frames),
+                detection_count=detection_count,
+                class_counts=summary.get("class_counts") or {},
+                peak_confidence=_decimal(summary.get("peak_confidence")),
+                inference_ms=_int_or_none(summary.get("inference_ms")),
+                event_count=event_count,
+                summary=summary,
             )
-
-        # 3) 最后才写 completed，保证「完成」永远晚于结果与事件。
-        #    重放（任务已完成且已有 finished_at）不得重复完成：跳过完成块，
-        #    否则 finished_at 会被推到本次轮询时间。
-        if task.status != "completed" or task.finished_at is None:
-            now = datetime.now(timezone.utc)
-            task.status = "completed"
-            task.progress = 100
-            task.processed_frames = (
-                _int_or_none(summary.get("processed_frames")) or len(frames)
-            )
-            task.detection_count = detection_count
-            task.frame_count = len(frames)
-            task.inference_ms = _int_or_none(summary.get("inference_ms"))
-            task.video_fps = _decimal(video.get("fps"))
-            task.video_duration_ms = _int_or_none(video.get("duration_ms"))
-            task.video_width = _int_or_none(video.get("width"))
-            task.video_height = _int_or_none(video.get("height"))
-            task.sampled_every_n_frames = _int_or_none(
-                video.get("sampled_every_n_frames")
-            )
-            task.model_name = model.get("model_name") or task.model_name
-            task.model_version = model.get("model_version") or task.model_version
-            task.device = model.get("device") or task.device
-            task.error_code = None
-            task.error_message = None
-            task.finished_at = now
             await self.session.commit()
 
-        # 4) 联动在 completed 之后；任何异常只落 trigger_status，不回退任务。
-        trigger_started = datetime.now(timezone.utc)
-        await self._trigger(task, result)
-        if trace is not None:
-            trace.stage(
-                TRIGGER,
-                trigger_started,
-                datetime.now(timezone.utc),
-                output={"trigger_status": result.trigger_status},
-                meta={"workflow_run_id": result.workflow_run_id},
+            # 2) 事件在 completed 之前落库；重放命中 dedup_key 时新增 0 行。
+            events_started = datetime.now(timezone.utc)
+            created_events = await vision_event_service.generate(
+                self.session, task, artifact
             )
-            trace.close("succeeded")
-        return result
+            if created_events > 0 or event_count == 0:
+                result.event_count = created_events
+            await self.session.commit()
+            if trace is not None:
+                # 事件类型取自纯函数候选集；与 generate 内的规则一致。
+                event_types = sorted(
+                    {
+                        candidate["event_type"]
+                        for candidate in vision_event_service.build_event_candidates(
+                            task, artifact
+                        )
+                    }
+                )
+                trace.stage(
+                    EVENTS,
+                    events_started,
+                    datetime.now(timezone.utc),
+                    output={
+                        "created_events": created_events,
+                        "event_count": int(result.event_count or 0),
+                        "event_types": event_types,
+                    },
+                )
+
+            # 3) 最后才写 completed，保证「完成」永远晚于结果与事件。
+            #    重放（任务已完成且已有 finished_at）不得重复完成：跳过完成块，
+            #    否则 finished_at 会被推到本次轮询时间。
+            if task.status != "completed" or task.finished_at is None:
+                now = datetime.now(timezone.utc)
+                task.status = "completed"
+                task.progress = 100
+                task.processed_frames = (
+                    _int_or_none(summary.get("processed_frames")) or len(frames)
+                )
+                task.detection_count = detection_count
+                task.frame_count = len(frames)
+                task.inference_ms = _int_or_none(summary.get("inference_ms"))
+                task.video_fps = _decimal(video.get("fps"))
+                task.video_duration_ms = _int_or_none(video.get("duration_ms"))
+                task.video_width = _int_or_none(video.get("width"))
+                task.video_height = _int_or_none(video.get("height"))
+                task.sampled_every_n_frames = _int_or_none(
+                    video.get("sampled_every_n_frames")
+                )
+                task.model_name = model.get("model_name") or task.model_name
+                task.model_version = model.get("model_version") or task.model_version
+                task.device = model.get("device") or task.device
+                task.error_code = None
+                task.error_message = None
+                task.finished_at = now
+                await self.session.commit()
+
+            # 4) 联动在 completed 之后；任何异常只落 trigger_status，不回退任务。
+            trigger_started = datetime.now(timezone.utc)
+            await self._trigger(task, result)
+            if trace is not None:
+                trace.stage(
+                    TRIGGER,
+                    trigger_started,
+                    datetime.now(timezone.utc),
+                    output={
+                        "trigger_status": result.trigger_status,
+                        "trigger_error": result.trigger_error,
+                    },
+                    meta={"workflow_run_id": result.workflow_run_id},
+                    error=result.trigger_error,
+                )
+                trace.close(
+                    "failed" if result.trigger_status == "failed" else "succeeded"
+                )
+            return result
+        except BaseException:
+            # 兜底：artifact 之后的任何异常都不能留下 running trace，否则
+            # TraceHandle.close 无法恢复上下文，后续 span 会挂到死 trace。
+            # close 幂等：正常路径 / artifact 分支已关闭时不会重复投递。
+            if trace is not None:
+                trace.close("failed")
+            raise
 
     # ---------------------------------------------------------------- helpers
     def _read_verified(
