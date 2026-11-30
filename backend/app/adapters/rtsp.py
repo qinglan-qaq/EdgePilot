@@ -4,9 +4,20 @@ import asyncio
 import time
 from dataclasses import replace
 from typing import ClassVar
+from urllib.parse import urlsplit, urlunsplit
 
 from app.adapters.base import BaseDriver, ConnectionConfig, Frame, ProbeResult
 from app.adapters.ffmpeg import Runner, capture_frame, probe_stream, run_process
+
+
+def safe_endpoint(endpoint: str) -> str:
+    """会话信息只返回 scheme/host/path：userinfo、查询串、fragment 一律丢弃，避免凭据泄漏。"""
+    parts = urlsplit(endpoint)
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):  # IPv6 字面量需要方括号
+        host = f"[{host}]"
+    netloc = f"{host}:{parts.port}" if parts.port else host
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
 
 
 class RtspDriver(BaseDriver):
@@ -27,3 +38,7 @@ class RtspDriver(BaseDriver):
 
     async def _capture(self, cfg: ConnectionConfig, at_ms: int | None) -> Frame:
         return await asyncio.to_thread(capture_frame, self._run, cfg.endpoint, at_ms)
+
+    async def _stream(self, cfg: ConnectionConfig) -> dict:
+        # RTSP 不在此建立长连接，只返回可复用的会话描述；endpoint 必须脱敏。
+        return {"protocol": self.protocol, "endpoint": safe_endpoint(cfg.endpoint)}

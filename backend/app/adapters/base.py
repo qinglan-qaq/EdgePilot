@@ -136,6 +136,32 @@ class BaseDriver(ABC):
         self._require_declared(cfg, "video.frame")
         return await self._guard(cfg, "capture", lambda c: self._capture(c, at_ms))
 
+    # 以下入口与 probe/capture 同构：先做「协议能力 ∩ 画像声明」门禁（409），
+    # 再进 _guard 统一超时与错误分类；子类只实现对应的 _xxx 钩子。
+
+    async def stream(self, cfg: ConnectionConfig) -> dict:
+        self._require_declared(cfg, "video.stream")
+        return await self._guard(cfg, "read", self._stream)  # type: ignore[return-value]
+
+    async def read(self, cfg: ConnectionConfig, points: list[str]) -> list[Reading]:
+        self._require_declared(cfg, "telemetry.read")
+        return await self._guard(  # type: ignore[return-value]
+            cfg, "read", lambda c: self._read(c, points))
+
+    async def subscribe(self, cfg: ConnectionConfig, points: list[str]) -> None:
+        self._require_declared(cfg, "telemetry.subscribe")
+        await self._guard(cfg, "read", lambda c: self._subscribe(c, points))
+
+    async def write(self, cfg: ConnectionConfig, point: str, value: object) -> dict:
+        self._require_declared(cfg, "actuator.write")
+        return await self._guard(  # type: ignore[return-value]
+            cfg, "write", lambda c: self._write(c, point, value))
+
+    async def notify(self, cfg: ConnectionConfig, payload: dict) -> dict:
+        self._require_declared(cfg, "alarm.notify")
+        return await self._guard(  # type: ignore[return-value]
+            cfg, "write", lambda c: self._notify(c, payload))
+
     async def reconnect(self, cfg: ConnectionConfig) -> None:
         return None
 
@@ -163,3 +189,18 @@ class BaseDriver(ABC):
 
     async def _capture(self, cfg: ConnectionConfig, at_ms: int | None) -> Frame:
         raise AdapterError("capability_not_supported", "video.frame")
+
+    async def _stream(self, cfg: ConnectionConfig) -> dict:
+        raise AdapterError("capability_not_supported", "video.stream")
+
+    async def _read(self, cfg: ConnectionConfig, points: list[str]) -> list[Reading]:
+        raise AdapterError("capability_not_supported", "telemetry.read")
+
+    async def _subscribe(self, cfg: ConnectionConfig, points: list[str]) -> None:
+        raise AdapterError("capability_not_supported", "telemetry.subscribe")
+
+    async def _write(self, cfg: ConnectionConfig, point: str, value: object) -> dict:
+        raise AdapterError("capability_not_supported", "actuator.write")
+
+    async def _notify(self, cfg: ConnectionConfig, payload: dict) -> dict:
+        raise AdapterError("capability_not_supported", "alarm.notify")

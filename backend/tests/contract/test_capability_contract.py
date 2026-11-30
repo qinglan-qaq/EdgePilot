@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -12,20 +12,21 @@ import pytest
 from app.adapters.base import AdapterError, BaseDriver, ConnectionConfig, Reading
 from app.adapters.ffmpeg import ProcResult
 from app.adapters.file import FileDriver
+from app.adapters.registry import build_default_registry
 from app.adapters.rtsp import RtspDriver
 from app.adapters.simulated import SimulatedDriver
 
-# 假 ffprobe/ffmpeg 输出：探测返回合法 JSON，抓帧（命令行含 mjpeg）返回 JPEG 头。
+# 假 ffprobe/ffmpeg 输出：探测返回合法 JSON，抓帧（命令行含 mjpeg）返回带 EOI 的 JPEG。
 FFPROBE_OK = b'{"streams":[{"codec_type":"video","width":64,"height":48,"codec_name":"h264"}]}'
-JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 16
+JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 128 + b"\xff\xd9"
 
 
 def _fake(cmd: list[str]) -> ProcResult:
     return ProcResult(0, JPEG if "mjpeg" in cmd else FFPROBE_OK, b"")
 
 
-def _cfg(protocol: str, endpoint: str) -> ConnectionConfig:
-    # 契约配置必须同时声明 device.health 与 video.frame，否则会被画像门禁拦下。
+def _cfg(protocol: str, endpoint: str, capabilities: frozenset[str]) -> ConnectionConfig:
+    # 契约配置必须声明驱动声明的全部能力，否则能力矩阵调用会被画像门禁拦下。
     return ConnectionConfig(
         device_id=1,
         protocol=protocol,
@@ -33,22 +34,25 @@ def _cfg(protocol: str, endpoint: str) -> ConnectionConfig:
         secret=None,
         params={},
         points=(),
-        capabilities=frozenset({"device.health", "video.frame"}),
+        capabilities=capabilities,
     )
 
 
 def _simulated_case(tmp_path: Path) -> tuple[BaseDriver, ConnectionConfig]:
-    return SimulatedDriver(), _cfg("simulated", "simulated://cam-1")
+    driver = SimulatedDriver()
+    return driver, _cfg("simulated", "simulated://cam-1", driver.capabilities)
 
 
 def _rtsp_case(tmp_path: Path) -> tuple[BaseDriver, ConnectionConfig]:
-    return RtspDriver(runner=_fake), _cfg("rtsp", "rtsp://camera/main")
+    driver = RtspDriver(runner=_fake)
+    return driver, _cfg("rtsp", "rtsp://camera/main", driver.capabilities)
 
 
 def _file_case(tmp_path: Path) -> tuple[BaseDriver, ConnectionConfig]:
     video = tmp_path / "sample.avi"
     video.write_bytes(b"x")
-    return FileDriver(storage_dir=str(tmp_path), runner=_fake), _cfg("file", str(video))
+    driver = FileDriver(storage_dir=str(tmp_path), runner=_fake)
+    return driver, _cfg("file", str(video), driver.capabilities)
 
 
 # 新增驱动时在此追加一个构造器；每条契约用例会对所有驱动分别执行。
@@ -60,25 +64,44 @@ DRIVER_CASES: list[pytest.ParameterSet] = [
 
 MakeCase = Callable[[Path], tuple[BaseDriver, ConnectionConfig]]
 
+# capability → 真实调用。每个驱动声明的能力都必须能在此找到入口，
+# 这样「声明了但没实现」会在契约测试里直接暴露（409）。
+CAPABILITY_CALLS: dict[
+    str, Callable[[BaseDriver, ConnectionConfig], Awaitable[object]]
+] = {
+    "device.describe": lambda driver, cfg: driver.describe(),
+    "device.health": lambda driver, cfg: driver.probe(cfg),
+    "video.frame": lambda driver, cfg: driver.capture(cfg),
+    "video.stream": lambda driver, cfg: driver.stream(cfg),
+    "telemetry.read": lambda driver, cfg: driver.read(cfg, ["temperature"]),
+    "telemetry.subscribe": lambda driver, cfg: driver.subscribe(cfg, ["temperature"]),
+    "actuator.write": lambda driver, cfg: driver.write(cfg, "fan_speed", 1),
+    "alarm.notify": lambda driver, cfg: driver.notify(
+        cfg, {"level": "warning", "message": "contract"}),
+}
+# video.ptz 仅词表保留（PR1 无实现）：若某驱动声明它，下面的 ⊇ 断言会失败。
+
+
+def _assert_jpeg(data: bytes) -> None:
+    assert data.startswith(b"\xff\xd8"), "缺少 JPEG SOI"
+    assert data.endswith(b"\xff\xd9"), "缺少 JPEG EOI"
+    assert len(data) > 100, "JPEG 过短，可能是占位或截断数据"
+
 
 async def assert_driver_contract(driver: BaseDriver, cfg: ConnectionConfig) -> None:
-    """统一契约：能描述能力、能探测、能抓帧，且未声明的能力一律 409。"""
-    info = await driver.describe()
-    assert info["protocol"] == driver.protocol
-    assert info["capabilities"], f"{driver.protocol} 未声明任何能力"
+    """对所有已声明能力各真实调用一次；未实现的能力会以 409 失败。"""
+    missing = set(driver.capabilities) - set(CAPABILITY_CALLS)
+    assert not missing, f"{driver.protocol} 声明了契约未覆盖的能力: {sorted(missing)}"
+    for capability in sorted(driver.capabilities):
+        result = await CAPABILITY_CALLS[capability](driver, cfg)
+        if capability != "telemetry.subscribe":  # 订阅契约本身不返回结果
+            assert result is not None, f"{driver.protocol}.{capability} 返回空"
 
-    probe = await driver.probe(cfg)
-    assert probe.ok and probe.condition == "ok"
 
-    frame = await driver.capture(cfg)
-    assert frame.data.startswith(b"\xff\xd8")
-    assert frame.captured_at.tzinfo is not None
-
-    # 设备画像只声明 device.health 时，抓帧必须被能力门禁拒绝（spec §5.2）。
-    narrow = replace(cfg, capabilities=frozenset({"device.health"}))
-    with pytest.raises(AdapterError) as exc:
-        await driver.capture(narrow)
-    assert exc.value.code == "capability_not_supported"
+def test_driver_cases_cover_default_registry(tmp_path: Path) -> None:
+    # 清单与内置注册表必须同步：新增内置驱动却忘了加进契约会在这里失败。
+    ids = {case.id for case in DRIVER_CASES}
+    assert ids == set(build_default_registry(str(tmp_path)).protocols())
 
 
 @pytest.mark.parametrize("make_case", DRIVER_CASES)
@@ -88,7 +111,7 @@ async def test_every_driver_describes_its_capabilities(
     driver, _ = make_case(tmp_path)
     info = await driver.describe()
     assert info["protocol"] == driver.protocol
-    assert info["capabilities"]
+    assert {"device.health", "video.frame"} <= set(info["capabilities"])
 
 
 @pytest.mark.parametrize("make_case", DRIVER_CASES)
@@ -99,7 +122,10 @@ async def test_every_driver_probes_and_captures(
     probe = await driver.probe(cfg)
     assert probe.ok and probe.condition == "ok"
     frame = await driver.capture(cfg)
-    assert frame.data.startswith(b"\xff\xd8")
+    _assert_jpeg(frame.data)
+    # 探测与抓帧的尺寸不能互相矛盾；任一侧未知时不做比较。
+    if None not in (probe.width, probe.height, frame.width, frame.height):
+        assert (frame.width, frame.height) == (probe.width, probe.height)
 
 
 @pytest.mark.parametrize("make_case", DRIVER_CASES)
@@ -114,19 +140,35 @@ async def test_undeclared_capability_always_409(
 
 
 @pytest.mark.parametrize("make_case", DRIVER_CASES)
-async def test_every_driver_meets_full_contract(
+async def test_every_declared_capability_is_callable(
     make_case: MakeCase, tmp_path: Path
 ) -> None:
     driver, cfg = make_case(tmp_path)
+    assert set(CAPABILITY_CALLS) >= set(driver.capabilities)
     await assert_driver_contract(driver, cfg)
 
 
-def test_readings_are_rfc3339_utc() -> None:
-    reading = Reading(
-        point="t",
-        value=1,
-        quality="good",
-        unit=None,
-        observed_at=datetime.now(timezone.utc),
-    )
-    assert reading.observed_at.tzinfo is not None
+async def test_rtsp_probe_failure_is_unreachable() -> None:
+    driver = RtspDriver(runner=lambda cmd: ProcResult(1, b"", b"Connection refused"))
+    cfg = _cfg("rtsp", "rtsp://camera/main", frozenset({"device.health", "video.frame"}))
+    with pytest.raises(AdapterError) as exc:
+        await driver.probe(cfg)
+    assert exc.value.code == "probe_unreachable"
+
+
+async def test_rtsp_capture_failure_is_capture_failed() -> None:
+    driver = RtspDriver(runner=lambda cmd: ProcResult(0, b"nope", b""))
+    cfg = _cfg("rtsp", "rtsp://camera/main", frozenset({"device.health", "video.frame"}))
+    with pytest.raises(AdapterError) as exc:
+        await driver.capture(cfg)
+    assert exc.value.code == "capture_failed"
+
+
+async def test_simulated_readings_are_rfc3339_utc(tmp_path: Path) -> None:
+    driver, cfg = _simulated_case(tmp_path)
+    readings = await driver.read(cfg, ["t"])
+    assert readings, "telemetry.read 必须返回读数"
+    reading: Reading = readings[0]
+    assert reading.point == "t"
+    assert reading.observed_at.utcoffset() == timedelta(0)
+    assert reading.quality in {"good", "uncertain", "bad"}
