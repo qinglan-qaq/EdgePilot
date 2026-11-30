@@ -11,6 +11,7 @@ failed 状态的 Trace——推理与事件生成必须能在既有 Trace 体系
 from __future__ import annotations
 
 import uuid
+from types import SimpleNamespace
 
 import pytest
 
@@ -20,6 +21,7 @@ from app.observability import get_tracer, reset_tracer
 from app.services import vision_result_service as result_service_module
 from app.services.vision_result_service import VisionResultService
 from app.services.vision_storage import ArtifactMissing
+from app.services.vision_task_service import VisionTaskService
 from app.services.vision_trigger_service import TriggerOutcome
 from tests.conftest import TENANT
 from tests.integration.test_vision_completion import _person_artifact, _prepare
@@ -42,10 +44,10 @@ def vision_storage_root(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def fake_trigger(monkeypatch):
-    """本文件只验证 Trace 形状；联动结果用稳定的 skipped 占位。"""
+    """本文件只验证 Trace 形状；联动结果用稳定的 triggered 占位。"""
 
     async def _trigger(self, task, result):
-        return TriggerOutcome(status="skipped", workflow_run_id=None, error=None)
+        return TriggerOutcome(status="triggered", workflow_run_id=123, error=None)
 
     monkeypatch.setattr(result_service_module.VisionTriggerService, "trigger", _trigger)
 
@@ -79,6 +81,8 @@ async def test_ingest_records_one_trace_with_four_stage_spans(
     assert starts[0]["source"] == "vision_task"
     trace_id = starts[0]["trace_id"]
     assert len(trace_id) == 32
+    # 读库值而非会话内属性：trace_id 必须随 _mark_failed/完成提交真正落库。
+    await session.refresh(task)
     assert task.trace_id == trace_id
 
     root_span = f"vision.task.{task.task_uid}"
@@ -100,7 +104,8 @@ async def test_ingest_records_one_trace_with_four_stage_spans(
         for record in records
         if record["kind"] == "span.close" and record["name"] == "vision.trigger"
     )
-    assert "workflow_run_id" in trigger["metadata"]
+    assert trigger["metadata"]["workflow_run_id"] == 123
+    assert trigger["output"]["workflow_run_id"] == 123
 
     closes = [record for record in records if record["kind"] == "trace.close"]
     assert len(closes) == 1
@@ -142,3 +147,50 @@ async def test_artifact_failure_closes_trace_as_failed(
     assert closes[0]["status"] == "failed"
     assert task.trace_id is not None
     assert len(task.trace_id) == 32
+
+
+async def test_retry_after_artifact_failure_records_a_new_trace(
+    session, vision_storage_root, trace_collector, monkeypatch
+):
+    """artifact 失败留 failed Trace；重试必须清掉指针，成功入库再建新 Trace。"""
+    artifact = _person_artifact(str(uuid.uuid4()))
+    task, state, artifact_path = await _prepare(session, vision_storage_root, artifact)
+    payload = artifact_path.read_bytes()
+    artifact_path.unlink()
+
+    with pytest.raises(ArtifactMissing):
+        await VisionResultService(session).ingest(task, state)
+
+    failed_records = trace_collector.pending()
+    failed_closes = [record for record in failed_records if record["kind"] == "trace.close"]
+    assert len(failed_closes) == 1
+    assert failed_closes[0]["status"] == "failed"
+    await session.refresh(task)
+    failed_trace_id = task.trace_id
+    assert failed_trace_id is not None
+
+    # 走真实 retry 复位逻辑，只屏蔽派发，避免测试触达真实推理服务。
+    async def _no_dispatch(self, task, storage, client):
+        return None
+
+    monkeypatch.setattr(VisionTaskService, "_dispatch", _no_dispatch)
+    operator = SimpleNamespace(tenant_id=TENANT, email="ops@edgepilot.local")
+    await VisionTaskService(session).retry(task.task_uid, operator)
+
+    await session.refresh(task)
+    assert task.status == "pending"
+    assert task.trace_id is None, "重试必须清掉上一轮失败的 trace 指针"
+
+    artifact_path.write_bytes(payload)
+    await VisionResultService(session).ingest(task, state)
+
+    records = trace_collector.pending()
+    starts = [record for record in records if record["kind"] == "trace.start"]
+    assert len(starts) == 1
+    assert starts[0]["source"] == "vision_task"
+    assert starts[0]["trace_id"] != failed_trace_id
+    await session.refresh(task)
+    assert task.trace_id == starts[0]["trace_id"]
+    closes = [record for record in records if record["kind"] == "trace.close"]
+    assert len(closes) == 1
+    assert closes[0]["status"] == "succeeded"

@@ -205,6 +205,7 @@ class VisionResultService:
                     output={
                         "trigger_status": result.trigger_status,
                         "trigger_error": result.trigger_error,
+                        "workflow_run_id": result.workflow_run_id,
                     },
                     meta={"workflow_run_id": result.workflow_run_id},
                     error=result.trigger_error,

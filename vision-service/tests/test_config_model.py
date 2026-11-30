@@ -14,6 +14,8 @@ def test_default_limits():
     assert settings.target_samples == 900
     assert settings.max_samples == 2000
     assert settings.job_timeout_s == 1800
+    assert settings.default_conf == 0.6
+    assert settings.evidence_enabled is True
 
 
 def test_env_overrides(monkeypatch):

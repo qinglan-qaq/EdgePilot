@@ -32,7 +32,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.core.config import get_settings
 from app.core.tenancy import reset_tenant_id, set_tenant_id
@@ -178,6 +178,21 @@ async def _cleanup_audit(session, task_uid: str) -> AuditLog | None:
             AuditLog.action == "vision.cleanup",
             AuditLog.detail["task_uid"].astext == task_uid,
         )
+    )
+
+
+async def _cleanup_audit_count(session, task_uid: str) -> int:
+    return int(
+        await session.scalar(
+            select(func.count())
+            .select_from(AuditLog)
+            .where(
+                AuditLog.tenant_id == TENANT,
+                AuditLog.action == "vision.cleanup",
+                AuditLog.detail["task_uid"].astext == task_uid,
+            )
+        )
+        or 0
     )
 
 
@@ -528,3 +543,53 @@ async def test_repeated_delete_is_idempotent(client, admin_token, session, clean
     data = second.json()["data"]
     assert data["already_purged"] is True
     assert data["deleted_files"] == 0
+
+
+@pytest.mark.asyncio
+async def test_delete_resultless_task_uses_audit_for_idempotency(
+    client, admin_token, session, cleanup_root
+):
+    """无结果行、无文件的失败任务：首次真删，重复 DELETE 由审计标记幂等。"""
+    uid = str(uuid.uuid4())
+    task = VisionTask(
+        tenant_id=TENANT,
+        task_uid=uid,
+        dedup_key=f"vision:{uid}",
+        status="failed",
+        source_type="upload",
+        video_filename="gate.mp4",
+        video_path=f"videos/{TENANT}/{uid}.mp4",
+        video_sha256="e" * 64,
+        file_size_bytes=1024,
+        conf_threshold=0.25,
+        frame_stride=1,
+        target_samples=900,
+        error_code="dispatch_failed",
+    )
+    session.add(task)
+    await session.flush()
+
+    # 前置条件：没有结果行、没有视频文件、也没有作业目录。
+    assert await session.scalar(
+        select(VisionResult).where(VisionResult.task_id == task.id)
+    ) is None
+    assert not (cleanup_root / "jobs" / uid).exists()
+    assert not (cleanup_root / "videos" / str(TENANT) / f"{uid}.mp4").exists()
+
+    url = f"/api/v1/vision/tasks/{uid}"
+    first = await client.delete(url, headers=auth_headers(admin_token))
+    assert first.status_code == 200, first.text
+    first_data = first.json()["data"]
+    assert first_data["already_purged"] is False
+    assert first_data["deleted_files"] == 0
+    assert first_data["purged_at"] is None
+
+    second = await client.delete(url, headers=auth_headers(admin_token))
+    assert second.status_code == 200, second.text
+    second_data = second.json()["data"]
+    assert second_data["already_purged"] is True
+    assert second_data["deleted_files"] == 0
+    assert second_data["purged_at"]
+
+    # 审计是“已删除”的持久标记：两次 DELETE 只能有一条真实清理记录。
+    assert await _cleanup_audit_count(session, uid) == 1

@@ -307,6 +307,9 @@ class VisionTaskService:
         task.started_at = None
         task.poll_failures = 0
         task.poll_misses = 0
+        # 清掉旧 trace 指针：ingest 仅在 trace_id 为空时新建 Trace，否则新结果会
+        # 复用上一轮失败的 trace，导致成功的执行没有独立的 trace 记录。
+        task.trace_id = None
         # 失败/取消任务通常没有结果行；若存在旧行（例如人工改状态），一并清掉，
         # 避免新 artifact 复用旧的 workflow/agent 指针。
         await self.session.execute(

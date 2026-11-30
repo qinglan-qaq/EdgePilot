@@ -511,6 +511,7 @@ CREATE TABLE vision_models (
 | GET | `/vision/tasks/{task_uid}/results` | 登录 | 帧级结果（过滤/分页） |
 | POST | `/vision/tasks/{task_uid}/cancel` | admin/operator | 取消 |
 | POST | `/vision/tasks/{task_uid}/retry` | admin/operator | 失败/取消后重试 |
+| POST | `/vision/tasks/{task_uid}/trigger` | admin/operator | 受控重触发；复用幂等运行，`pending` 时 409 `trigger_pending` |
 | DELETE | `/vision/tasks/{task_uid}` | admin | 删除视频/artifact/截图，保留任务摘要；幂等，运行中 409 `task_running` |
 | GET | `/vision/tasks/{task_uid}/events` | 登录 | 该任务事件 |
 | GET | `/vision/tasks/{task_uid}/video?token=…` | 签名 | Range 视频流 |

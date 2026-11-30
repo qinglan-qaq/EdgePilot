@@ -186,3 +186,62 @@ def test_engine_omits_evidence_when_disabled(tmp_path, monkeypatch):
 
     assert all("evidence" not in frame for frame in artifact["frames"])
     assert "evidence" not in artifact["summary"]
+
+
+def test_run_self_builds_evidence_writer_when_enabled(tmp_path, monkeypatch):
+    """不注入 writer 时，引擎按 settings 自行构造 EvidenceWriter 并逐帧调用。"""
+    from app import inference as inference_module
+    from app.evidence import EvidenceStats
+
+    constructed: list[object] = []
+    writes: list[int] = []
+
+    class SpyEvidenceWriter:
+        def __init__(self, settings):
+            constructed.append(settings)
+            self._settings = settings
+
+        def write(self, job_dir, frame_id, frame, detections):
+            writes.append(frame_id)
+            return None
+
+        @property
+        def stats(self):
+            return EvidenceStats(written=0, truncated=False)
+
+    monkeypatch.setattr(inference_module, "EvidenceWriter", SpyEvidenceWriter)
+
+    video = write_video(tmp_path / "clip.mp4")
+    install_fake_cv2(monkeypatch, frame_count=4, fps=25.0)
+    settings = make_settings(tmp_path, evidence_enabled=True)
+    engine = YoloEngine(FakeRegistry(), settings)
+
+    artifact = _run(engine, video)
+
+    assert constructed == [settings]
+    assert writes == [0, 1, 2, 3]
+    assert artifact["summary"]["evidence"] == {
+        "written": 0,
+        "truncated": False,
+        "conf": settings.evidence_conf,
+    }
+
+
+def test_empty_params_fall_back_to_settings_default_conf(tmp_path, monkeypatch):
+    """params 为空时 artifact 记录 settings.default_conf（0.6），而非上传默认 0.25。"""
+    video = write_video(tmp_path / "clip.mp4")
+    install_fake_cv2(monkeypatch, frame_count=2, fps=25.0)
+    engine = YoloEngine(FakeRegistry(), make_settings(tmp_path))
+
+    artifact = engine.run(
+        JobSpec(
+            task_uid="task-default-conf",
+            video_path=str(video),
+            filename="clip.mp4",
+            params={},
+        ),
+        lambda _p, _m: None,
+        lambda: False,
+    )
+
+    assert artifact["params"]["conf_threshold"] == 0.6
