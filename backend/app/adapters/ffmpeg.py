@@ -31,33 +31,37 @@ def run_process(cmd: list[str]) -> ProcResult:
         proc = subprocess.run(cmd, capture_output=True, timeout=PROCESS_TIMEOUT_S)
     except subprocess.TimeoutExpired:
         return ProcResult(returncode=124, stdout=b"", stderr=b"timeout")
-    except OSError:
-        # 含 FileNotFoundError：ffmpeg/ffprobe 未安装或不可执行。按 spec §9 归入 codec_unsupported。
+    except FileNotFoundError:
+        # 可执行文件不存在（ffmpeg/ffprobe 未安装）。其他 OSError（PermissionError/ENOEXEC 等）
+        # 继续抛出，由 BaseDriver._guard 归为 protocol_error，避免谎报「未安装」。
         return ProcResult(returncode=127, stdout=b"", stderr=b"ffmpeg not found")
     return ProcResult(proc.returncode, proc.stdout, proc.stderr)
 
 
-# 认证失败只认明确短语，避免 Channels/401、端口 4010 之类裸数字误判。
-_AUTH_RE = re.compile(r"401\s+unauthorized|unauthorized|authentication")
+# 认证失败只认明确短语或裸 401：负向环视排除 Channels/401、端口 4010、401ms 等。
+_AUTH_RE = re.compile(r"(?<![/\w])401(?!\w)|unauthorized|authentication")
 # timeout 作为独立单词出现，但排除 timeout=30 这类 URL 查询参数。
 _TIMEOUT_RE = re.compile(r"\btimeout\b(?!\s*=)")
 _UNREACHABLE_TOKENS = (
     "connection refused", "no route", "timed out", "network is unreachable",
     "could not connect", "name or service not known",
-    "temporary failure in name resolution", "connection reset",
+    "temporary failure in name resolution", "connection reset", "host not found",
 )
 
 
 def classify_failure(stderr: bytes, returncode: int | None = None) -> AdapterError:
     text = stderr.decode("utf-8", "replace").lower()
-    if returncode == 127 or "not found" in text:
+    if returncode == 127:
         return AdapterError("codec_unsupported", "ffmpeg/ffprobe 未安装")
     if returncode == 124:
         return AdapterError("probe_unreachable", text[-200:])
     if _AUTH_RE.search(text):
         return AdapterError("probe_auth_failed", text[-200:])
+    # 网络类失败先于 not-found 判断，避免 "host not found" 被误归为 ffmpeg 缺失。
     if _TIMEOUT_RE.search(text) or any(token in text for token in _UNREACHABLE_TOKENS):
         return AdapterError("probe_unreachable", text[-200:])
+    if "not found" in text:
+        return AdapterError("codec_unsupported", "ffmpeg/ffprobe 未安装")
     return AdapterError("codec_unsupported", text[-200:])
 
 

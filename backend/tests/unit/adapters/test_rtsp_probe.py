@@ -35,6 +35,7 @@ async def test_probe_parses_stream_metadata():
 
 @pytest.mark.parametrize("stderr, code", [
     (b"method DESCRIBE failed: 401 Unauthorized", "probe_auth_failed"),
+    (b"401", "probe_auth_failed"),
     (b"Connection refused", "probe_unreachable"),
     (b"No route to host", "probe_unreachable"),
     (b"Name or service not known", "probe_unreachable"),
@@ -92,6 +93,26 @@ def test_run_process_maps_missing_binary_to_code_127(monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     assert run_process(["ffprobe"]) == ProcResult(127, b"", b"ffmpeg not found")
+
+
+def test_run_process_reraises_other_os_errors(monkeypatch):
+    def fake_run(cmd, capture_output=True, timeout=None):
+        raise PermissionError(13, "Permission denied", cmd[0])
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with pytest.raises(PermissionError):
+        run_process(["ffprobe"])
+
+
+@pytest.mark.parametrize("stderr, code", [
+    (b"host not found", "probe_unreachable"),
+    (b"ffmpeg: not found", "codec_unsupported"),
+])
+async def test_probe_distinguishes_host_not_found_from_binary_not_found(stderr, code):
+    driver = RtspDriver(runner=_runner(ProcResult(1, b"", stderr)))
+    with pytest.raises(AdapterError) as exc:
+        await driver.probe(_cfg())
+    assert exc.value.code == code
 
 
 async def test_probe_non_numeric_bitrate_and_missing_frame_rate():
