@@ -4,6 +4,7 @@ from sqlalchemy import (
     BigInteger,
     DateTime,
     Identity,
+    SmallInteger,
     String,
     UniqueConstraint,
     text,
@@ -47,3 +48,8 @@ class Device(TenantMixin, TimestampMixin, Base):
     config: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
     status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="offline")
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # 设备接入适配层：category 为设备大类；fail_streak 记录连续失败次数；
+    # external_key 是租户内可选的接入侧唯一标识（非空时才建唯一索引）。
+    category: Mapped[str] = mapped_column(String(16), nullable=False, server_default="other")
+    fail_streak: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="0")
+    external_key: Mapped[str | None] = mapped_column(String(64))
