@@ -4,6 +4,7 @@ from sqlalchemy import (
     BigInteger,
     DateTime,
     Identity,
+    Index,
     SmallInteger,
     String,
     UniqueConstraint,
@@ -40,6 +41,13 @@ class Device(TenantMixin, TimestampMixin, Base):
     """挂在边缘节点下的摄像头/传感器等设备。"""
 
     __tablename__ = "devices"
+    # external_key 可空，仅在非空时参与租户内唯一；与迁移 0007 的部分唯一索引一致。
+    __table_args__ = (
+        Index(
+            "uq_devices_tenant_external_key", "tenant_id", "external_key",
+            unique=True, postgresql_where=text("external_key IS NOT NULL"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
     node_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
