@@ -16,6 +16,7 @@ EXPECTED_COLUMNS = {
     "agents": {"prompt_template_id", "prompt_version"},
     "tools": {"version", "dry_run_supported"},
     "model_configs": {"input_price_per_1k", "output_price_per_1k", "cached_price_per_1k"},
+    "vision_tasks": {"trace_id"},
 }
 REMOVED_COLUMNS = {
     "agents": {"prompt_system"},

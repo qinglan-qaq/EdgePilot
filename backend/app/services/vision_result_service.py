@@ -32,6 +32,7 @@ from app.services.vision_storage import (
     VisionStorage,
     artifact_digest,
 )
+from app.services.vision_trace import EVENTS, TRIGGER, VisionTaskTrace
 from app.services.vision_trigger_service import (
     VisionTriggerService,
     apply_trigger_outcome,
@@ -89,10 +90,19 @@ class VisionResultService:
             settings.vision_storage_root, max_upload_mb=settings.vision_max_upload_mb
         )
 
+        # Trace 必须在读 artifact 之前建立：校验失败也要留下 failed
+        # 状态的链路记录，且 trace_id 随 _mark_failed 的提交一并落库。
+        trace = None
+        if task.trace_id is None:
+            trace = VisionTaskTrace(task, remote_state)
+            trace.start()
+
         try:
             artifact = self._read_verified(task, remote_state, storage)
             frames = artifact["frames"]
         except _ARTIFACT_ERRORS as exc:
+            if trace is not None:
+                trace.close("failed")
             await self._mark_failed(task, exc)
             raise
 
@@ -127,10 +137,21 @@ class VisionResultService:
         await self.session.commit()
 
         # 2) 事件在 completed 之前落库；重放命中 dedup_key 时新增 0 行。
+        events_started = datetime.now(timezone.utc)
         created_events = await vision_event_service.generate(self.session, task, artifact)
         if created_events > 0 or event_count == 0:
             result.event_count = created_events
         await self.session.commit()
+        if trace is not None:
+            trace.stage(
+                EVENTS,
+                events_started,
+                datetime.now(timezone.utc),
+                output={
+                    "created_events": created_events,
+                    "event_count": int(result.event_count or 0),
+                },
+            )
 
         # 3) 最后才写 completed，保证「完成」永远晚于结果与事件。
         #    重放（任务已完成且已有 finished_at）不得重复完成：跳过完成块，
@@ -161,7 +182,17 @@ class VisionResultService:
             await self.session.commit()
 
         # 4) 联动在 completed 之后；任何异常只落 trigger_status，不回退任务。
+        trigger_started = datetime.now(timezone.utc)
         await self._trigger(task, result)
+        if trace is not None:
+            trace.stage(
+                TRIGGER,
+                trigger_started,
+                datetime.now(timezone.utc),
+                output={"trigger_status": result.trigger_status},
+                meta={"workflow_run_id": result.workflow_run_id},
+            )
+            trace.close("succeeded")
         return result
 
     # ---------------------------------------------------------------- helpers

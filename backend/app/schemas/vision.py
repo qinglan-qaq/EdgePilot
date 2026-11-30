@@ -65,6 +65,8 @@ class VisionTaskOut(BaseModel):
     error_message: str | None = None
     created_at: datetime | None = None
     finished_at: datetime | None = None
+    # 视觉链路 Trace；未采样/未开启观测时为空。
+    trace_id: str | None = None
 
 
 class VisionTaskListOut(BaseModel):

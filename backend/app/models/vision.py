@@ -69,6 +69,8 @@ class VisionTask(TenantMixin, TimestampMixin, Base):
     last_polled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # 视觉链路 Trace 的关联 id；OBS 关闭时为空，前端据此隐藏跳转入口。
+    trace_id: Mapped[str | None] = mapped_column(String(32))
     created_by: Mapped[int | None] = mapped_column(BigInteger)
 
 
