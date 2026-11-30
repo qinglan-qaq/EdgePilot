@@ -121,6 +121,7 @@ class BaseDriver(ABC):
     def _require_declared(self, cfg: ConnectionConfig, capability: str) -> None:
         # 设备实际能力 = 协议支持能力 ∩ 画像声明能力（spec §5.2）：
         # 驱动支持但设备画像未声明的能力同样拒绝，不做猜测与降级。
+        # 这是调用前的路由校验（返回 409），不代表设备故障，不应计入 fail_streak。
         if not self.supports(capability) or capability not in cfg.capabilities:
             raise AdapterError("capability_not_supported", capability)
 

@@ -7,15 +7,16 @@ from app.adapters.base import (
     AdapterError,
     BaseDriver,
     ConnectionConfig,
+    Frame,
     ProbeResult,
     Reading,
 )
 
 
-def _cfg(**params) -> ConnectionConfig:
+def _cfg(capabilities: frozenset[str] = frozenset({"device.health"}), **params) -> ConnectionConfig:
     return ConnectionConfig(
         device_id=1, protocol="simulated", endpoint="x", secret=None,
-        params={"probe_timeout_ms": 20, **params}, points=(), capabilities=frozenset({"device.health"}),
+        params={"probe_timeout_ms": 20, **params}, points=(), capabilities=capabilities,
     )
 
 
@@ -35,6 +36,19 @@ class _InternalTimeoutDriver(BaseDriver):
 
     async def _probe(self, cfg):
         raise TimeoutError("socket timeout")
+
+
+class _FrameDriver(BaseDriver):
+    """驱动本身支持探测与抓帧，用于验证画像声明门禁。"""
+
+    protocol = "simulated"
+    capabilities = frozenset({"device.health", "video.frame"})
+
+    async def _probe(self, cfg):
+        return ProbeResult(ok=True, condition="ok")
+
+    async def _capture(self, cfg, at_ms):
+        return Frame(data=b"\xff\xd8", captured_at=datetime.now(timezone.utc))
 
 
 def test_error_maps_http_status():
@@ -89,3 +103,17 @@ async def test_internal_timeout_is_protocol_error():
     with pytest.raises(AdapterError) as exc:
         await _InternalTimeoutDriver().probe(_cfg())
     assert exc.value.code == "protocol_error"
+
+
+async def test_capture_rejected_when_profile_does_not_declare_frame():
+    # 驱动支持 video.frame，但设备画像只声明 device.health → 调用前路由校验 409
+    with pytest.raises(AdapterError) as exc:
+        await _FrameDriver().capture(_cfg(capabilities=frozenset({"device.health"})))
+    assert exc.value.code == "capability_not_supported"
+
+
+async def test_probe_rejected_when_profile_does_not_declare_health():
+    # 画像未声明 device.health 时，探测同样在调用前被拒绝
+    with pytest.raises(AdapterError) as exc:
+        await _FrameDriver().probe(_cfg(capabilities=frozenset({"video.frame"})))
+    assert exc.value.code == "capability_not_supported"
