@@ -1,17 +1,41 @@
+<div align="center">
+
 # EdgePilot
 
-面向工业视觉、IoT 与边缘计算场景的统一 AI Agent 管理、工作流编排与可观测平台。
-本仓库交付 P0–P7，并在其之上交付 Vision Center（YOLO11n 真实视频推理）：
-事件接入、六类 Agent 协作、工作流 DSL/审批、Prompt 版本管理、
-Trace/Span 全链路追踪、LLM/工具/RAG 观测、离线部署与数据保留。
+**面向工业视觉与边缘计算的 AI Agent 编排与可观测平台**
 
-> 演示账号、模拟事件与 Mock LLM 输出均显式标记为模拟；不访问外网、不控制真实设备。
-> 视觉识别使用**真实 YOLO11n 推理**，只做预训练模型推理，不使用 Mock 检测结果兜底。
+[中文](./README.md) · [English](./README.en.md) · [GitHub About 文案](.github/ABOUT.md)
+
+</div>
+
+---
+
+## 项目简介
+
+EdgePilot 是一个可离线部署的边缘智能运维平台，把「边缘设备接入 → 视觉识别 → 事件产生 → 多 Agent 协作研判 → 人工审批 → 报告产出」做成一条能跑通、能追溯的完整链路。
+
+它不是又一个 Agent 演示玩具。平台里跑的是**真实推理**：上传视频后由 YOLO11n 做检测，目标框与置信度来自模型输出；每一步执行都产出 Trace/Span，可以在页面上逐层展开看到耗时、token、工具调用与检索记录。推理服务不可达时接口明确报错，**不用 Mock 检测结果兜底**。
+
+典型用途是让运维团队在一个控制台里回答三个问题：设备还在不在线、这次告警到底是不是真的、Agent 的处理过程有没有偏离预期。
+
+**它适合谁**：需要把 AI 能力落到工业现场、又要求数据不出内网、每一步可审计的团队。
+
+> 关键词：边缘计算 · 工业视觉 · AI Agent 编排 · 多智能体协作 · 可观测性 · Trace/Span · LLMOps · YOLO11n · 离线部署
+
+## 核心能力
+
+- **真实视觉推理** — 预训练 YOLO11n 检测，任务进度可查，播放器叠加目标框，事件自动生成
+- **六类 Agent 协作** — 调度 / 设备 / 视觉 / 诊断 / 运维 / 报告，按角色配置与版本发布
+- **工作流编排** — DSL 校验、草稿与不可变发布版本、条件 / 审批 / 结束节点、审批恢复
+- **全链路可观测** — Trace/Span 树、10 个 Inspector Tab、LLM 与工具与 RAG 的 token、耗时、成本
+- **边缘接入** — 节点心跳与离线扫描、MQTT 下行命令、断网 SQLite outbox 补发
+- **知识库检索** — 文档分块入库、字面与向量混合检索（向量腿可选接入）
+- **多租户与审计** — admin/operator/viewer 三角色、JWT 刷新、跨租户隔离、审计日志
+- **离线优先** — 镜像、离线包与数据保留策略齐备，不依赖外网
 
 ## 5 分钟跑通
 
-前置：Docker Desktop（Linux 容器）、Python 3.11（安装
-`backend/requirements.txt`）、Node.js 22 + npm。
+前置：Docker Desktop（Linux 容器）、Python 3.11、Node.js 22 + npm。
 
 ```bash
 # 1) 启动基础服务并迁移
@@ -32,20 +56,21 @@ python backend/scripts/seed_workflow_demo.py --run
 cd web && npm ci && npm run dev
 ```
 
-打开 http://127.0.0.1:5173 ，使用 `admin@edgepilot.local` /
-`edgepilot-demo` 登录。API 文档在 http://127.0.0.1:8000/docs 。
+打开 <http://127.0.0.1:5173>，使用 `admin@edgepilot.local` / `edgepilot-demo` 登录。
+API 文档在 <http://127.0.0.1:8000/docs>。
 
 首次 `npm ci` 与镜像构建会超过 5 分钟；已缓存依赖时按上述步骤可直接跑通。
 Windows Git Bash 下若 `make` 不可用，使用上面的 compose 命令即可。
 
 ### 快速验证
 
-- 「工作流」→「园区周界巡检（演示）」：查看 DSL、校验、版本；
-- 「运行追踪」：打开 seed 产生的运行，审批/查看报告与节点耗时；
-- 「AI Observability → Trace 查询」：打开 trace，查看 span 树与 10 个 Inspector
-  Tab（LLM/工具/检索/事件/错误/原始 JSON 等）；
-- 「AI Observability → 概览」：指标卡与趋势；成本缺失时显示覆盖比例；
-- 「提示词 → Playground」：变量渲染、版本对比、执行记录。
+| 想看的 | 去哪看 |
+|---|---|
+| 平台整体数据 | **概览** — Agent、工作流、运行、事件、节点、设备的实时汇总 |
+| Agent 协作链路 | **运行追踪** — 节点时间线、审批与报告输出 |
+| 单次执行细节 | **AI Observability → Trace 查询** — span 树与 10 个 Inspector Tab |
+| 真实视觉推理 | **视频识别** — 上传视频看检测框与事件生成 |
+| 事件与检索 | **事件中心** / **知识库** — 事件筛选与分块检索 |
 
 ## 功能范围
 
@@ -66,20 +91,13 @@ Windows Git Bash 下若 `make` 不可用，使用上面的 compose 命令即可�
 
 ## 视觉识别（Vision Center）
 
-**模块定位**：把「上传视频 → 真实 YOLO11n 推理 → 播放器叠加目标框 → 事件/任务
-查询 → 工作流或 Agent 研判」做成一条可在本地或单机离线环境运行的闭环。后端
-只保存任务汇总、结果指针与事件；帧级结果在 artifact JSON 中，视频文件在共享
-存储卷中，均不入库。
+**模块定位**：把「上传视频 → 真实 YOLO11n 推理 → 播放器叠加目标框 → 事件/任务查询 → 工作流或 Agent 研判」做成一条可在本地或单机离线环境运行的闭环。后端只保存任务汇总、结果指针与事件；帧级结果在 artifact JSON 中，视频文件在共享存储卷中，均不入库。
 
 **真实推理边界**：
 
-- 只使用 Ultralytics 预训练 `yolo11n` 权重做检测；**不做训练、微调、优化、导出**，
-  默认 CPU 推理，GPU 不是运行前提。
-- 框与置信度来自真实推理；推理服务不可达、权重缺失或结果文件损坏时，请求明确
-  失败（如 `vision_service_unavailable`、`artifact_corrupted`）或模型报
-  `degraded`/`model_unavailable`，**不使用 Mock 检测结果兜底**。
-- Mock 输出（例如 Mock LLM 研判文本）不计入视觉识别验收；视觉验收以真实视频的
-  真实检测结果为准。
+- 只使用 Ultralytics 预训练 `yolo11n` 权重做检测；**不做训练、微调、优化、导出**，默认 CPU 推理，GPU 不是运行前提。
+- 框与置信度来自真实推理；推理服务不可达、权重缺失或结果文件损坏时，请求明确失败（如 `vision_service_unavailable`、`artifact_corrupted`）或模型报 `degraded`/`model_unavailable`，**不使用 Mock 检测结果兜底**。
+- Mock 输出（例如 Mock LLM 研判文本）不计入视觉识别验收；视觉验收以真实视频的真实检测结果为准。
 
 **本地启动（两个进程）**：
 
@@ -110,16 +128,11 @@ curl -X POST -H "X-Vision-Token: $VISION_SERVICE_TOKEN" \
   http://127.0.0.1:8001/v1/models/reload
 ```
 
-推理服务仅监听 `127.0.0.1:8001`；`api` 不依赖 `vision`，未启动时 `/vision/*`
-返回明确的不可用/降级结果，其它模块不受影响。
+推理服务仅监听 `127.0.0.1:8001`；`api` 不依赖 `vision`，未启动时 `/vision/*` 返回明确的不可用/降级结果，其它模块不受影响。
 
-**许可与商业使用**：模型为 **AGPL-3.0**。两条授权路径：(1) 遵守 AGPL-3.0
-义务；(2) 购买 Ultralytics Enterprise License。**不默认授予商业使用权限**：
-闭源商用、对外提供网络服务或分发前，请自行评估并取得授权。模型页
-`/vision/models` 与 `vision_models.commercial_use_notice` 固定展示同一提示。
+**许可与商业使用**：模型为 **AGPL-3.0**。两条授权路径：(1) 遵守 AGPL-3.0 义务；(2) 购买 Ultralytics Enterprise License。**不默认授予商业使用权限**：闭源商用、对外提供网络服务或分发前，请自行评估并取得授权。模型页 `/vision/models` 与 `vision_models.commercial_use_notice` 固定展示同一提示。
 
-规格、接口与验收细节见 [Vision spec](./docs/specs/2026-11-26-edgepilot-vision-spec.md)；
-交付说明：`docs/specs/2026-11-26-edgepilot-vision-delivery.md`（Task 28 产出）。
+规格与验收细节见 [Vision spec](./docs/specs/2026-11-26-edgepilot-vision-spec.md)；交付说明见 [Vision delivery](./docs/specs/2026-11-26-edgepilot-vision-delivery.md)。
 
 ## 架构
 
@@ -137,21 +150,21 @@ flowchart LR
 ```
 
 - 分层：`api → services → repositories → models`；路由不直接写 SQL。
-- 观测链路：`Tracer.emit → 脱敏 → EventCollector 批量 → BatchWriter`；
-  写库失败只告警，不影响业务返回。
-- `trace_id` 为 W3C 32 位十六进制，`span_id` 为 16 位；ID 只做关联，
-  页面展示的是实际执行时间与内容。
+- 观测链路：`Tracer.emit → 脱敏 → EventCollector 批量 → BatchWriter`；写库失败只告警，不影响业务返回。
+- `trace_id` 为 W3C 32 位十六进制，`span_id` 为 16 位；ID 只做关联，页面展示的是实际执行时间与内容。
 
 详见 [架构说明](./docs/architecture.md) 与 [数据模型](./docs/er.md)。
 
 ## 测试
 
 ```bash
-cd backend && python -m pytest -q          # 481 passed
+cd backend && python -m pytest -q          # 710 passed, 1 skipped
 cd edge-agent && python -m pytest -q       # 8 passed
-cd web && npm test                          # 84 passed
+cd web && npm test                          # 131 passed
 cd web && npm run build                    # 类型检查 + 产物
 ```
+
+> 前端 `npm test` 在并行执行时，个别依赖计时器的用例可能抖动；串行执行（`--no-file-parallelism`）稳定通过。
 
 交付指标（实测，Mock 与真实 LLM 分开标注）：
 
@@ -169,31 +182,27 @@ cd web && npm run build                    # 类型检查 + 产物
 | 文档 | 内容 |
 |---|---|
 | [architecture.md](./docs/architecture.md) | 组件、分层、数据流、跨进程追踪、部署形态 |
-| [er.md](./docs/er.md) | 当前 28 张表（其中 Vision 新增 3 张；评测表属 P8）、约束/索引、迁移链、保留策略 |
+| [er.md](./docs/er.md) | 数据表、约束/索引、迁移链、保留策略 |
 | [api.md](./docs/api.md) | 全部 `/api/v1` 路由、权限、信封、错误码 |
 | [runbook.md](./docs/runbook.md) | 启停、迁移、seed、日志、备份、故障排查 |
-| [offline-install.md](./docs/offline-install.md) | 离线包生成、校验、导入、升级/回滚 |
-| [eval.md](./docs/eval.md) | 三项指标实测、质量门禁、未测边界 |
 | [demo-script.md](./docs/demo-script.md) | 10–15 分钟演示流程与讲解边界 |
-| [docs/plans](./docs/plans) / [docs/specs](./docs/specs) | 原始需求、设计与实施计划 |
+| [offline-install.md](./docs/offline-install.md) | 离线包生成、校验、导入、升级/回滚 |
+| [eval.md](./docs/eval.md) | 指标实测、质量门禁、未测边界 |
+| [docs/plans](./docs/plans) / [docs/specs](./docs/specs) | 需求、设计与实施计划 |
 
 ## 配置与安全
 
-- 生产必须覆盖 `JWT_SECRET`、`POSTGRES_PASSWORD`、`SECRET_ENCRYPTION_KEY`、
-  `GRAFANA_ADMIN_PASSWORD`；示例值仅用于本地。
+- 生产必须覆盖 `JWT_SECRET`、`POSTGRES_PASSWORD`、`SECRET_ENCRYPTION_KEY`、`GRAFANA_ADMIN_PASSWORD`；示例值仅用于本地。
 - 模型密钥只存 `api_key_enc`（Fernet），API 响应与日志不回显明文。
-- 生产默认 `OBS_CAPTURE_MODE=REDACTED`；查看完整 prompt/工具参数需管理员权限
-  且写审计。
-- provider 未返回 token/成本时标记“不可用”，绝不估算。
+- 生产默认 `OBS_CAPTURE_MODE=REDACTED`；查看完整 prompt/工具参数需管理员权限且写审计。
+- provider 未返回 token/成本时标记「不可用」，绝不估算。
 - 客户端不直连数据库；所有访问经 `/api/v1`。
 - MQTT 默认匿名仅适合本地；生产需启用认证/TLS。
 
-## 已知边界 / 后续（P8）
+## 已知边界
 
 - 不做 Replay 与评测闭环（实验管理、LLM judge、标注）。
-- 视觉只做预训练 YOLO11n 推理；不做模型训练/微调/优化/导出、GPU torch、K8s
-  多节点调度。
-- 前端「概览/事件中心/节点/设备/知识库/系统设置」仍是占位页；对应后端 API
-  已就绪（Dashboard、Events、Nodes、Devices、Knowledge、Audit、Users）。
-- 大数据量下的 Trace 首屏/导出优化、运行级实时事件、证据 Markdown 自动定位
-  留待后续迭代。
+- 视觉只做预训练 YOLO11n 推理；不做模型训练/微调/优化/导出、GPU torch、K8s 多节点调度。
+- 前端仅「系统设置」仍为占位页；概览、Agent 管理、节点、设备、事件中心、知识库均已接入真实接口。
+- 知识库当前未接入 embedding，向量腿不参与融合；中文全文检索在 `simple` 配置下不生效，实际命中来自 trigram 相似度。
+- 大数据量下的 Trace 首屏/导出优化、运行级实时事件、证据 Markdown 自动定位留待后续迭代。
