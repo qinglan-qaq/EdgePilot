@@ -30,8 +30,9 @@ class AuditService:
     ) -> AuditLog | None:
         """写入一条审计。
 
+        ``commit=True``（默认）保持既有调用方行为：写完即提交。
         ``commit=False`` 供需要把审计与业务改动放在同一事务里的路由使用：
-        此时只 flush（内部用 SAVEPOINT 隔离审计失败），由调用方统一 commit。
+        此时只 flush（内部用 SAVEPOINT 隔离审计失败），提交由调用方负责。
         """
         tenant_id = getattr(user, "tenant_id", None) if user is not None else None
         if tenant_id is None:
@@ -75,9 +76,6 @@ class AuditService:
             except Exception:  # noqa: BLE001 - 回滚失败也无需影响调用方
                 pass
             return None
-
-        audit_write_total.labels(action=action, result="success").inc()
-        return row
 
         audit_write_total.labels(action=action, result="success").inc()
         return row

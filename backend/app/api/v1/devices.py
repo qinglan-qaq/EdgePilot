@@ -304,15 +304,48 @@ async def capture_device(
 @router.post("/{device_id}/reconnect")
 async def reconnect_device(
     device_id: int,
+    request: Request,
     session: AsyncSession = Depends(get_db),
-    _: User = Depends(require_role("operator", "admin")),
+    user: User = Depends(require_role("operator", "admin")),
 ) -> dict:
-    # reconnect 内部会走 probe；失败分支同样要提交已 flush 的探测记录。
+    repo = DeviceLinkRepo(session)
+    await repo.devices.get_or_404(device_id)
+    protocol = await _active_protocol(repo, device_id)
+    # reconnect 内部会走 probe，并落一条探测记录；失败分支同样要提交，
+    # 审计与 probe 端点保持同一 action，额外标记 reconnect=True。
     try:
         result = await _service(session).reconnect(device_id)
-    except AppError:
+    except AppError as exc:
+        await _audit_device(
+            session,
+            request,
+            user,
+            action="device.probe",
+            resource_id=device_id,
+            detail={
+                "protocol": protocol,
+                "ok": False,
+                "error_code": (exc.detail or {}).get("error_code"),
+                "latency_ms": None,
+                "reconnect": True,
+            },
+        )
         await session.commit()
         raise
+    await _audit_device(
+        session,
+        request,
+        user,
+        action="device.probe",
+        resource_id=device_id,
+        detail={
+            "protocol": protocol,
+            "ok": True,
+            "error_code": None,
+            "latency_ms": result.latency_ms,
+            "reconnect": True,
+        },
+    )
     await session.commit()
     return ok(ProbeResultOut(**result.__dict__))
 

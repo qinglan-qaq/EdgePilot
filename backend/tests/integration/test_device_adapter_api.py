@@ -90,6 +90,13 @@ async def test_upsert_probe_capture_and_probes(client, admin_token, device, sess
     assert put.json()["data"]["protocol"] == "simulated"
     assert put.json()["data"]["is_active"] is True
 
+    conn_audit = await session.scalar(
+        select(AuditLog).where(AuditLog.action == "device.connection.update")
+    )
+    assert conn_audit is not None
+    assert conn_audit.detail["protocol"] == "simulated"
+    assert conn_audit.detail["version"] == 1
+
     probe = await client.post(
         f"/api/v1/devices/{device['id']}/probe", headers=auth_headers(admin_token)
     )
@@ -119,6 +126,34 @@ async def test_upsert_probe_capture_and_probes(client, admin_token, device, sess
         f"/api/v1/devices/{device['id']}/probes", headers=auth_headers(admin_token)
     )
     assert probes.status_code == 200
+    assert probes.json()["data"]["items"][0]["ok"] is True
+
+
+@pytest.mark.asyncio
+async def test_reconnect_writes_probe_audit(client, admin_token, device, session):
+    assert (await _put_profile(client, admin_token, device["id"])).status_code == 200
+
+    r = await client.post(
+        f"/api/v1/devices/{device['id']}/reconnect", headers=auth_headers(admin_token)
+    )
+    assert r.status_code == 200
+    assert r.json()["data"]["width"] == 2
+
+    audits = (
+        await session.scalars(
+            select(AuditLog).where(AuditLog.action == "device.probe")
+        )
+    ).all()
+    assert len(audits) == 1
+    audit = audits[0]
+    assert audit.detail["reconnect"] is True
+    assert audit.detail["ok"] is True
+    assert audit.detail["protocol"] == "simulated"
+    assert "latency_ms" in audit.detail
+
+    probes = await client.get(
+        f"/api/v1/devices/{device['id']}/probes", headers=auth_headers(admin_token)
+    )
     assert probes.json()["data"]["items"][0]["ok"] is True
 
 
