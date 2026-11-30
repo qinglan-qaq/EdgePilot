@@ -17,6 +17,9 @@ from app.models.device_link import DeviceConnection, DevicePoint
 from app.repositories.base import BaseRepository
 from app.repositories.device_repo import DeviceRepo
 
+# 省略 secret 与显式传 None 语义不同：前者保留旧凭据，后者要求清空。
+_UNSET = object()
+
 
 class DeviceLinkRepo(BaseRepository[DeviceConnection]):
     """连接与点位的读写入口；``devices`` 供服务层复用设备租户内查找。"""
@@ -28,13 +31,19 @@ class DeviceLinkRepo(BaseRepository[DeviceConnection]):
         self.devices = DeviceRepo(session)
 
     async def upsert_connection(
-        self, device_id: int, profile: ValidatedProfile, *, secret: str | None
+        self, device_id: int, profile: ValidatedProfile, *, secret: str | None | object = _UNSET
     ) -> DeviceConnection:
         """按 ``(device_id, protocol)`` 新建或更新连接，并整体替换点位。
 
-        更新时先删除旧点位再按画像重建，``version`` 自增；整个过程只 flush，
-        提交时机由调用方决定。
+        PUT 语义：调用本方法即视为「配置并启用」，因此 ``is_active`` 一律置
+        ``True``；更新时 ``version`` 自增。``secret`` 省略时保留已有
+        ``auth_enc``（新建则保持 None），显式传 ``None`` / 空串表示清空凭据，
+        传字符串则加密后写入。
+
+        upsert 前先用 ``self.devices.get_or_404`` 校验设备存在且属于当前租户，
+        避免产生孤儿或跨租户连接。整个过程只 flush，提交时机由调用方决定。
         """
+        await self.devices.get_or_404(device_id)
         row = await self.session.scalar(
             self.select(
                 DeviceConnection.device_id == device_id,
@@ -43,11 +52,13 @@ class DeviceLinkRepo(BaseRepository[DeviceConnection]):
         )
         payload = {
             "endpoint": profile.endpoint,
-            "auth_enc": encrypt_key(secret) if secret else None,
             "params": profile.params,
             "capabilities": sorted(profile.capabilities),
             "is_active": True,
         }
+        # 只有显式提供 secret 时才改写 auth_enc，否则保留原值（新建行即为 None）。
+        if secret is not _UNSET:
+            payload["auth_enc"] = encrypt_key(secret) if secret else None
         if row is None:
             row = DeviceConnection(
                 tenant_id=get_tenant_id(),
