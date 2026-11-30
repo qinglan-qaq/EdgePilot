@@ -110,7 +110,7 @@ Windows Git Bash 下若 `make` 不可用，使用上面的 compose 命令即可�
 
 ## 视觉识别（Vision Center）
 
-**模块定位**：把「上传视频 → 真实 YOLO11n 推理 → 播放器叠加目标框 → 事件/任务查询 → 工作流或 Agent 研判」做成一条可在本地或单机离线环境运行的闭环。后端只保存任务汇总、结果指针与事件；帧级结果在 artifact JSON 中，视频文件在共享存储卷中，均不入库。
+**模块定位**：把「上传视频 → 真实 YOLO11n 推理 → 播放器叠加目标框 → 事件/任务查询 → 工作流或 Agent 研判」做成一条可在本地或单机离线环境运行的闭环。后端只保存任务汇总、结果指针与事件；帧级结果在 artifact JSON 中，视频文件在共享存储卷中，均不入库。命中 person 的帧另写 `evidence/frame-XXXXXXXX.jpg` 作为事件快照（单任务上限 200 张），事件行只保存相对路径。
 
 **真实推理边界**：
 
@@ -177,7 +177,7 @@ flowchart LR
 ## 测试
 
 ```bash
-cd backend && python -m pytest -q          # 833 passed, 1 skipped
+cd backend && python -m pytest -q          # 882 passed, 1 skipped
 cd edge-agent && python -m pytest -q       # 8 passed
 cd web && npm test                          # 145 passed
 cd web && npm run build                    # 类型检查 + 产物
@@ -222,6 +222,11 @@ cd web && npm run build                    # 类型检查 + 产物
 
 - 不做 Replay 与评测闭环（实验管理、LLM judge、标注）。
 - 视觉只做预训练 YOLO11n 推理；不做模型训练/微调/优化/导出、GPU torch、K8s 多节点调度。
+- 视觉事件快照来自 vision-service 的 evidence JPEG（person ≥ 0.6、单任务上限 200 张）；`GET /events/{id}/snapshot` 对视频上传事件按 `VISION_STORAGE_DIR` 解析，作业目录清理后返回 404，不伪造占位图。
+- 视觉任务在结果入库时补记一条 `source=vision_task` Trace（upload/inference/events/trigger 四段），`vision_tasks.trace_id` 落库；工作流与 Agent 仍是独立 Trace，用链接串联。
+- `DELETE /vision/tasks/{uid}`（admin）删除视频、artifact 与截图，保留任务摘要并写审计 `vision.cleanup`；运行中的任务需先取消，批量清理仍走 `scripts/vision_cleanup.py`。
+- API 状态值 `running` 等价于需求文档中的 `processing`（不改库值）；后端与推理服务默认置信度均为 0.6，可显式下调查看低分框。
+- 前端事件页与任务详情尚未展示快照缩略图，也没有视觉 Trace 入口与任务删除按钮；本轮只补齐后端接口与数据。
 - 前端仅「系统设置」仍为占位页；概览、Agent 管理、节点、设备、事件中心、知识库均已接入真实接口。
 - 知识库当前未接入 embedding，向量腿不参与融合；中文全文检索在 `simple` 配置下不生效，实际命中来自 trigram 相似度。
 - 大数据量下的 Trace 首屏/导出优化、运行级实时事件、证据 Markdown 自动定位留待后续迭代。

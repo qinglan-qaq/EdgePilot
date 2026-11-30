@@ -98,7 +98,7 @@ curl -s -X POST http://127.0.0.1:8000/api/v1/auth/login \
 | GET | `/events` | 登录 | 事件列表，支持 `start/end/node_id/device_id/event_type/severity/status` |
 | GET | `/events/{event_id}` | 登录 | 事件详情 |
 | POST | `/events/{event_id}/ack` | admin/operator | 确认事件，写审计 |
-| GET | `/events/{event_id}/snapshot` | 登录 | 读取截图；路径必须落在 `storage_dir` 内 |
+| GET | `/events/{event_id}/snapshot` | 登录 | 读取截图；edge-agent/MQTT 事件以 `storage_dir` 为根，`payload.source="video_upload"` 的视觉事件以 `VISION_STORAGE_DIR` 为根；越界或文件缺失返回 404 |
 
 最小连接画像（RTSP，无认证）：
 
@@ -232,8 +232,9 @@ curl -s -X POST http://127.0.0.1:8000/api/v1/agents/1/test \
 
 ## 10. 视觉识别（Vision Center）
 
-前缀 `/vision`，共 14 个后端路由。读接口任意登录角色可用；写接口限
-admin/operator；视频路由只认签名 token，不需要 `Authorization` 头。
+前缀 `/vision`，共 15 个后端路由。读接口任意登录角色可用；写接口限
+admin/operator；删除任务限 admin；视频路由只认签名 token，不需要
+`Authorization` 头。
 `VISION_ENABLED=false` 时全部 `/vision/*`（含无 Bearer 的视频路由）返回
 `503 vision_disabled`，其它模块不受影响。
 
@@ -242,13 +243,14 @@ admin/operator；视频路由只认签名 token，不需要 `Authorization` 头�
 | GET | `/vision/health` | 登录 | 聚合推理服务与模型状态；服务不可达仍 200，`reachable=false` |
 | GET | `/vision/overview` | 登录 | 任务/完成/运行/失败数、处理帧数、检测数、事件数、最近 5 个任务 |
 | GET | `/vision/models` | 登录 | DB 模型登记 + 推理服务实时状态；不可达时 `live.status="unreachable"`，仍返回 DB 许可事实 |
-| GET | `/vision/tasks` | 登录 | 分页列表；支持 `status/q/start/end` |
-| GET | `/vision/tasks/{task_uid}` | 登录 | 详情、结果汇总与 1 小时有效的签名 `video_url` |
+| GET | `/vision/tasks` | 登录 | 分页列表；支持 `status/q/start/end`；每项含 `trace_id`（OBS 关闭时为空） |
+| GET | `/vision/tasks/{task_uid}` | 登录 | 详情、结果汇总、`trace_id` 与 1 小时有效的签名 `video_url` |
 | GET | `/vision/tasks/{task_uid}/results` | 登录 | 帧级结果；支持 `start_ms/end_ms/class_name/min_confidence/limit/offset` |
 | GET | `/vision/tasks/{task_uid}/events` | 登录 | 该任务产生的视觉事件（分页） |
-| POST | `/vision/tasks` | admin/operator | multipart 上传；`file` + 可选 `conf_threshold/frame_stride/target_samples/zones`；同视频同参数幂等返回 `deduplicated=true` |
+| POST | `/vision/tasks` | admin/operator | multipart 上传；`file` + 可选 `conf_threshold/frame_stride/target_samples/zones`；不传 `conf_threshold` 时用服务端默认 0.6（`VISION_DEFAULT_CONF`）；同视频同参数幂等返回 `deduplicated=true` |
 | POST | `/vision/tasks/{task_uid}/cancel` | admin/operator | 尽力通知推理服务；不可达时仍在平台侧置 `cancelled`，终态幂等 |
 | POST | `/vision/tasks/{task_uid}/retry` | admin/operator | 失败/取消后重新派发同一任务与视频，不新建任务 |
+| DELETE | `/vision/tasks/{task_uid}` | admin | 删除视频、artifact 与证据截图，保留任务摘要；重复删除幂等 |
 | POST | `/vision/tasks/{task_uid}/trigger` | admin/operator | 受控重触发工作流联动；复用任务级幂等运行 |
 | POST | `/vision/tasks/{task_uid}/analyze` | admin/operator | 用任务最新事件做 Agent 研判；成功后同任务复用运行 |
 | POST | `/vision/events/{event_id}/analyze` | admin/operator | 研判指定事件（归属其任务），规则与任务级一致 |
@@ -260,9 +262,11 @@ admin/operator；视频路由只认签名 token，不需要 `Authorization` 头�
 |---|---|---|
 | 400 | `invalid_file_type` / `invalid_zones` | 后缀/魔数不合法、区域结构或坐标非法 |
 | 403 | `invalid_media_token` | 视频签名缺失、过期、租户/任务/文件指纹不符 |
+| 403 | 角色不足（无 `data.reason`） | 非 admin 调用删除任务等 admin 接口 |
 | 404 | `task_not_found` / `event_not_found` / `artifact_missing` / `video_missing` | 不存在、跨租户，或结果/视频文件已被清理 |
 | 404 | `result_not_found` | 研判时结果尚未生成 |
 | 409 | `task_not_retryable` / `retry_limit_exceeded` | 状态不允许重试、达到 `VISION_MAX_RETRIES` |
+| 409 | `task_running` | 任务处于 `pending`/`running` 时删除，需先取消 |
 | 409 | `result_not_found` / `trigger_pending` | 重触发时结果未生成或联动仍在 pending |
 | 409 | `no_vision_events` / `vision_agent_missing` / `vision_agent_running` | 无事件可研判、无可用 Vision Agent、研判进行中 |
 | 409 | `vision_agent_disabled` | `VISION_AGENT_ENABLED=false` 时调用研判接口 |
@@ -302,6 +306,36 @@ admin/operator；视频路由只认签名 token，不需要 `Authorization` 头�
 | GET | `/v1/jobs/{task_uid}` | 作业状态与进度；不存在返回 404 `job_not_found` |
 | POST | `/v1/jobs/{task_uid}/cancel` | 取消作业；不存在返回 404 |
 | GET | `/v1/jobs/{task_uid}/results` | 读取 artifact；未完成 409 `result_not_ready`，文件丢失 410 `result_missing` |
+
+### 10.3 单任务删除
+
+`DELETE /api/v1/vision/tasks/{task_uid}`（admin）删除视频、`jobs/<task_uid>/`
+目录（artifact 与证据截图），保留任务行与结果汇总，置 `vision_results.purged_at`
+并写审计 `vision.cleanup`。重复删除返回 200 且 `already_purged=true`；不做批量
+删除接口，批量清理仍走 `scripts/vision_cleanup.py`。
+
+请求：无 body。响应 `data`：
+
+```json
+{
+  "task_uid": "0f6c2a…",
+  "deleted_files": 12,
+  "already_purged": false,
+  "purged_at": "2026-12-01T08:12:33+00:00",
+  "audit_action": "vision.cleanup"
+}
+```
+
+错误：`404 task_not_found`（不存在或跨租户）、`409 task_running`（先取消再删除）、
+`403`（非 admin）。
+
+### 10.4 事件快照根目录
+
+- `vision_events.snapshot_path` 统一保存相对路径。edge-agent/MQTT 事件以
+  `storage_dir` 为根；`payload.source="video_upload"` 的事件以
+  `VISION_STORAGE_DIR` 为根，指向 `jobs/<task_uid>/evidence/frame-XXXXXXXX.jpg`。
+- 读取端再次校验路径不含绝对路径、`..` 或越界；文件被清理后返回 404，
+  不伪造占位图。
 
 ## 11. 错误处理建议
 

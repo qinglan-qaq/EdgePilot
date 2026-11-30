@@ -109,7 +109,7 @@ The first `npm ci` and image build take longer than five minutes; with warm cach
 
 ## Vision Center
 
-**What it is**: an end-to-end loop — upload a video, run real YOLO11n inference, overlay boxes in the player, query tasks and events, then hand off to a workflow or an agent for triage — runnable locally or on a single offline machine. The backend stores only task summaries, result pointers and events; per-frame results live in artifact JSON and videos in a shared volume, neither in the database.
+**What it is**: an end-to-end loop — upload a video, run real YOLO11n inference, overlay boxes in the player, query tasks and events, then hand off to a workflow or an agent for triage — runnable locally or on a single offline machine. The backend stores only task summaries, result pointers and events; per-frame results live in artifact JSON and videos in a shared volume, neither in the database. Frames that hit a person are also written as `evidence/frame-XXXXXXXX.jpg` for event snapshots (at most 200 per task); event rows store only the relative path.
 
 **Inference boundaries**:
 
@@ -176,7 +176,7 @@ See [architecture](./docs/architecture.md) and [data model](./docs/er.md).
 ## Tests
 
 ```bash
-cd backend && python -m pytest -q          # 833 passed, 1 skipped
+cd backend && python -m pytest -q          # 882 passed, 1 skipped
 cd edge-agent && python -m pytest -q       # 8 passed
 cd web && npm test                          # 145 passed
 cd web && npm run build                    # type check + build
@@ -221,6 +221,11 @@ Reproduction commands and limits: [evaluation report](./docs/eval.md).
 
 - No replay or evaluation loop (experiment management, LLM judge, labelling).
 - Vision is pretrained YOLO11n inference only: no training, fine-tuning, optimisation or export, no GPU torch, no multi-node Kubernetes scheduling.
+- Vision event snapshots come from vision-service evidence JPEGs (person ≥ 0.6, at most 200 per task); `GET /events/{id}/snapshot` resolves video-upload events against `VISION_STORAGE_DIR` and returns 404 after the job directory is purged — no placeholder image is fabricated.
+- Ingest records one `source=vision_task` trace per task (upload/inference/events/trigger spans) and stores `vision_tasks.trace_id`; workflow and agent runs keep their own traces and are linked, not merged into one tree.
+- `DELETE /vision/tasks/{uid}` (admin) deletes the video, artifact and snapshots but keeps the task summary and writes a `vision.cleanup` audit entry; running tasks must be cancelled first, and bulk cleanup stays in `scripts/vision_cleanup.py`.
+- The API status value `running` is equivalent to `processing` in the requirements (database values are unchanged); the backend and vision-service both default to confidence 0.6, and lower values can still be requested explicitly.
+- The frontend events page and task detail do not yet show snapshot thumbnails, a vision trace entry or a task delete button; this round only adds backend APIs and data.
 - In the frontend only **Settings** is still a placeholder; overview, agents, nodes, devices, events and knowledge base are wired to real APIs.
 - The knowledge base has no embedding provider configured, so the vector leg is excluded from fusion; Chinese full-text search does not match under the `simple` configuration, and hits come from trigram similarity.
 - Trace first-paint and export optimisation at scale, run-level realtime events and automatic evidence anchoring remain future work.

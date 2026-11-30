@@ -64,7 +64,7 @@ EdgePilot 现有六类 Agent、工作流、事件中心与可观测性，但视�
 | 视觉事件 | `vision_events`：`event_type String(32)`、`bbox JSONB`、`model_version String(32)`、`dedup_key` 唯一 `(tenant_id,dedup_key)` | 新事件直接写该表，不改结构 |
 | 工作流 | `RunService.create()` 是唯一建 Run 入口；要求已发布；`trigger_payload` 可存来源 | 事件触发复用 |
 | Agent | `run_agent()` 单入口；`POST /agents/{id}/test` 可试跑 | 直接研判复用 |
-| 观测 | `Tracer` / `span` / trace 树 | Agent 研判与工作流 Run 有 trace；推理任务本身不建 trace |
+| 观测 | `Tracer` / `span` / trace 树 | Agent 研判与工作流 Run 有 trace；视觉任务在结果入库时补记一条 `source=vision_task` Trace（upload/inference/events/trigger 四段，`span_type=vision`） |
 | 前端 | 路由 `meta.nav` 生成导航；`api` 已解包信封；`AsyncState` 三态 | 新页面沿用 |
 | 部署 | compose project `edgepilot`，profile `app`；`api/worker` 未挂 `var/` | 新增共享卷，保持原启动方式 |
 | 模型抽象 | `Detector` 协议 + `MockDetector` + `YoloDetector` 占位 | 真实推理放独立服务；不改旧抽象冒充实现 |
@@ -387,7 +387,7 @@ CREATE TABLE vision_models (
 
 - `VISION_RESULT_RETENTION_DAYS`（默认 90）。
 - `scripts/vision_cleanup.py --days 90 [--dry-run]`：删除过期任务的视频文件与 `jobs/<uid>` 目录；默认保留 `vision_tasks` 汇总行，将 `vision_results.artifact_path` 置空并写入 `purged_at`。若确认“彻底删除”，加 `--purge-db` 删除 `vision_results` 行并把任务标为 `failed(purged)`（不新增状态值，避免状态机扩容）。
-- 不在 HTTP 请求内做清理；由运维手动或后续定时任务执行。
+- 单任务删除由 admin 通过 `DELETE /vision/tasks/{uid}` 触发（删文件、留摘要、写审计）；批量/到期清理仍由运维脚本执行，不在 HTTP 请求内做批量清理。
 
 ## 8. 接口规格
 
@@ -523,7 +523,7 @@ CREATE TABLE vision_models (
 | 字段 | 类型 | 必填 | 约束 |
 | --- | --- | --- | --- |
 | `file` | file | 是 | 类型/大小见 6.1 |
-| `conf_threshold` | float | 否 | 0.01–0.99，默认 0.25 |
+| `conf_threshold` | float | 否 | 0.01–0.99，默认 0.6（`VISION_DEFAULT_CONF`） |
 | `frame_stride` | int | 否 | 1–300；不传则按目标帧数计算 |
 | `zones` | string(JSON) | 否 | 数组，最多 10 个区域、每区域 3–32 个点、坐标 0..1 |
 
@@ -923,7 +923,7 @@ CREATE TABLE vision_models (
 | `VISION_MAX_VIDEO_SECONDS` | `900` | 超过直接拒绝（`422 video_too_long`） |
 | `VISION_TARGET_FRAMES` | `900` | 自动步长目标 |
 | `VISION_MAX_SAMPLES` | `2000` | `target_samples` 硬上限（超过 `422 invalid_parameter`） |
-| `VISION_DEFAULT_CONF` | `0.25` | 默认阈值 |
+| `VISION_DEFAULT_CONF` | `0.6` | 默认阈值（与事件规则 `VISION_EVENT_CONF` 对齐） |
 | `VISION_MAX_FRAME_STRIDE` | `300` | `frame_stride` 上限（超过 `422 invalid_parameter`） |
 | `VISION_EVENT_CONF` | `0.6` | 生成事件的最低置信度 |
 | `VISION_EVENT_COOLDOWN_S` | `5` | 事件冷却 |
@@ -942,13 +942,17 @@ CREATE TABLE vision_models (
 | `VISION_MODEL_PATH` | `weights/yolo11n.pt` | 权重 |
 | `VISION_DEVICE` | `cpu` | `cpu` / `cuda` / `auto` |
 | `VISION_IMGSZ` / `VISION_IOU` / `VISION_MAX_DET` | `640` / `0.45` / `100` | 推理参数 |
-| `VISION_DEFAULT_CONF` | `0.25` | 默认阈值 |
+| `VISION_DEFAULT_CONF` | `0.6` | 默认阈值（与事件规则 `VISION_EVENT_CONF` 对齐） |
 | `VISION_JOBS_DIR` | `var/jobs` | 状态 + artifact |
 | `VISION_MEDIA_ROOTS` | 空 | 允许读取的视频根目录（分隔符 `;`/`:`）；空不限制 |
 | `VISION_SERVICE_TOKEN` | 空 | 内部令牌 |
 | `VISION_PRELOAD` | `true` | 启动预加载 |
 | `VISION_MAX_WORKERS` / `VISION_MAX_PENDING` | `1` / `32` | 并发/排队 |
 | `VISION_JOB_TIMEOUT_S` | `1800` | 单任务超时 |
+| `VISION_EVIDENCE_ENABLED` | `true` | 写证据截图；关闭后 artifact 不含 `evidence` |
+| `VISION_EVIDENCE_CONF` | `0.6` | 写截图所需的最低 person 置信度 |
+| `VISION_EVIDENCE_MAX` | `200` | 单任务截图上限，超出置 `summary.evidence.truncated=true` |
+| `VISION_EVIDENCE_QUALITY` | `80` | JPEG 质量 |
 
 ## 13. 安全与权限
 

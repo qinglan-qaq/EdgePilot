@@ -3,6 +3,7 @@
 - 交付日期：2026-11-26
 - 交付范围：`e40d705` 起的 17 个提交（含终审修复批次）中的 Vision Center 全部功能、测试、文档与 Docker 集成；本文档与 `docs/evidence/vision/` 为随后的交付提交。
 - 设计依据：[spec](./2026-11-26-edgepilot-vision-spec.md)、[design](./2026-11-26-edgepilot-vision-design.md)、[plan](./2026-11-26-edgepilot-vision-plan.md)。
+- 2026-12-01 增量：补齐证据截图、视觉任务 Trace、单任务 DELETE 与默认置信度 0.6，边界见 §10。
 - 结论：P1–P6 全部落地，真实视频 `vtest.avi` 经真实 YOLO11n CPU 推理跑通「上传 → 推理 → 结果落盘 → 播放器叠框 → 事件 → 工作流 / Agent 研判」闭环；全量测试 **870 通过 / 0 失败**。
 
 ## 0. 交付结论速览
@@ -227,8 +228,8 @@ WHERE trigger_type = 'event'
 ### 5.3 保留与清理
 
 - 默认保留天数 `VISION_RESULT_RETENTION_DAYS=90`。
-- 清理入口只有 `backend/scripts/vision_cleanup.py`（服务层 + CLI）：默认删除视频与 artifact，保留 PG 汇总并写审计 `vision.cleanup`；`--purge-db` 才删结果行，任务仍可查询，结果标记 `purged`。
-- HTTP 未暴露清理路由（14 个 `/vision/*` 路由不含 cleanup），避免把批量删除能力挂到在线接口；如后续需要，必须另加 admin 权限、二次确认与审计。
+- 单任务删除：`DELETE /vision/tasks/{task_uid}`（admin）复用同一清理实现，删视频/artifact/证据截图、保留任务摘要并写审计；`pending/running` 返回 409 `task_running`，重复删除幂等。
+- 批量清理仍只有 `backend/scripts/vision_cleanup.py`（服务层 + CLI）：默认删除视频与 artifact，保留 PG 汇总并写审计 `vision.cleanup`；`--purge-db` 才删结果行，任务仍可查询，结果标记 `purged`。HTTP 不提供批量删除接口。
 - 越界路径只告警不删文件；删除前支持 dry-run 核对行数。
 
 ### 5.4 开发库实际状态
@@ -379,8 +380,11 @@ cd backend && python scripts/seed_vision_demo.py
 - 2 秒轮询、指数退避上限 30 秒、30 次失败、3 次 404、1800 秒超时、终态停止、重启恢复。
 - 事件生成（`vision.detection` 等规则）、确定性 `dedup_key`、5 秒冷却、数据库唯一约束、重放不重触发。
 - 工作流任务级一次触发（部分唯一索引），失败不改推理状态；Agent 任务级研判与运行复用，记录 `task_id/event_id/workflow_run_id/agent_run_id/trace_id`。
+- 证据截图：命中 person ≥ 0.6 的帧写 `evidence/frame-XXXXXXXX.jpg`（JPEG 80、单任务上限 200），artifact 帧带 `evidence`、汇总带 `summary.evidence`；事件行写相对 `snapshot_path`。
+- 视觉任务 Trace：结果入库时补记一条 `source=vision_task` Trace（根 `vision.task.<uid>` + upload/inference/events/trigger 四段，`span_type=vision`），`vision_tasks.trace_id` 落库；重放不重建，OBS 关闭时为空。
+- 单任务删除：`DELETE /vision/tasks/{uid}`（admin）删视频/artifact/截图、保留摘要、写审计 `vision.cleanup`；`404 task_not_found`、`409 task_running`、重复删除幂等。
 - 签名视频 URL（1h、租户/任务/文件绑定、Range 206/416、常量时间比较、URL 不写日志）。
-- 14 个后端路由、8 个推理服务路由、租户隔离与角色校验。
+- 15 个后端路由、8 个推理服务路由、租户隔离与角色校验。
 - 5 个前端页面 + 播放器叠框 + 当前帧目标面板 + 结果全量拉取与任务隔离。
 - 保留/清理（默认删文件留摘要，审计 `vision.cleanup`）、Docker `vision` profile、演示种子与素材下载脚本、9 份文档。
 
@@ -396,7 +400,10 @@ cd backend && python scripts/seed_vision_demo.py
 | 模型训练、微调、优化、TensorRT/ONNX 导出 | 明确不做，只做预训练权重推理 |
 | GPU 强依赖 | 不需要；CPU 为默认与验收环境 |
 | 多 API 副本 | 当前按单实例设计；多副本需要 PostgreSQL advisory lock |
-| 事件中心前端页面 | 仍为既有占位；本模块只在 Vision 页面展示事件 |
+| 视觉快照的前端展示 | 事件中心可列出视觉事件并显示 `snapshot_path` 文本，但缩略图、抽屉大图与「查看视觉任务」深链未接入 |
+| 视觉 Trace 的前端入口 | `trace_id` 随任务列表/详情返回，TaskDetail 仍只链接 `agent_trace_id`，视觉 Trace 入口未接入 |
+| 任务删除的前端入口 | 后端 `DELETE /vision/tasks/{uid}` 已提供，Records/详情页暂无删除按钮 |
+| 帧级 JSON 查看器 | 未做；帧数据仍由结果接口返回 |
 | Grafana / Prometheus / 外部监控 | 按需求不引入 |
 | 区域绘制 UI | 只接受归一化多边形 JSON（`zones`），不做画布编辑 |
 | 实时逐帧推送 | 不传高频帧；前端按播放时间匹配已落盘结果 |
@@ -422,6 +429,10 @@ cd backend && python scripts/seed_vision_demo.py
 | 清理先删文件后提交 DB | 提交失败时文件已删、行指向缺失；结果 404 `artifact_missing`，重跑收敛 | 极窄窗口内需重跑清理 |
 | 事件 `occurred_at` 以任务创建时间为基准加帧 `timestamp_ms` | 保留视频内相对时序；绝对时间以任务创建为锚点 | 与墙钟存在偏差，帧内偏移看 `payload.timestamp_ms` |
 | 研判复用同一 AgentRun | 同任务重复点击不产生新运行 | 结果以最新一次为准 |
+| 状态值保留 `running` | 需求文档写 `processing`，库值与 API 不改 | 文档声明两者等价，调用方按 `running` 处理 |
+| 默认置信度 0.6 | 后端与推理服务默认对齐事件阈值 `VISION_EVENT_CONF=0.6`；前端上传页滑杆默认仍为 0.25 | 不传参时低分框默认不返回，需显式下调阈值 |
+| 视觉 Trace 在入库时补记 | span 时间取远端/本地真实时间戳，写入时间晚于发生时间 | 时间线可核对，非实时打点 |
+| 快照按事件来源选根 | `payload.source="video_upload"` 用 `VISION_STORAGE_DIR`，其它来源用 `storage_dir` | 清理作业目录后事件快照 404，不伪造占位图 |
 
 ---
 

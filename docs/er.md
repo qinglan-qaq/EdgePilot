@@ -2,10 +2,10 @@
 
 ## 1. 建模约定
 
-- 当前库 28 张业务/观测表：业务域 19 张（其中 Vision 新增 3 张）、可观测域 9 张；
-  Alembic 版本表 `alembic_version` 不计入。
+- 当前库 31 张业务/观测表：业务域 22 张（其中 Vision 新增 3 张、设备接入新增 3 张）、
+  可观测域 9 张；Alembic 版本表 `alembic_version` 不计入。
 - 规划中的评测表 `evaluation_records` 属于 P8，本期不做评测闭环，因此库内
-  不存在该表。28 张的统计口径不含 P8 表。
+  不存在该表。31 张的统计口径不含 P8 表。
 - **不建跨表外键**：关联列（`agent_id`、`workflow_run_id`、`trace_id`、
   `span_id` 等）由应用层维护，删除/归档由 service 负责。这样便于离线迁移、
   分库与演示数据重建，也避免级联删除误伤审计与观测数据。
@@ -40,13 +40,16 @@ erDiagram
     edge_nodes ||--o{ devices : "node_id"
     edge_nodes ||--o{ vision_events : "node_id"
     devices ||--o{ vision_events : "device_id"
+    devices ||--o{ device_connections : "device_id"
+    device_connections ||--o{ device_points : "connection_id"
+    devices ||--o{ device_probe_results : "device_id"
     vision_tasks ||--o| vision_results : "task_id"
     vision_tasks ||--o{ vision_events : "payload.task_uid"
 ```
 
 > 图中的连线是逻辑关联，数据库中没有对应外键约束。
 
-## 3. 业务域（19 张，其中 Vision 新增 3 张）
+## 3. 业务域（22 张，其中 Vision 新增 3 张、设备接入新增 3 张）
 
 | 表 | 用途 | 关键约束/索引 |
 |---|---|---|
@@ -63,8 +66,11 @@ erDiagram
 | `agent_runs` | Agent 单次运行 | `(tenant_id, agent_id, created_at)` |
 | `devices` | 设备/相机 | `(tenant_id)` |
 | `edge_nodes` | 边缘节点、心跳与指标 | `uq_edge_nodes_tenant_node_key` |
+| `device_connections` | 设备连接配置（协议/端点/能力） | `uq_device_connections_protocol`、租户+启用索引 |
+| `device_points` | 连接下的点位定义 | `uq_device_points_key` |
+| `device_probe_results` | 探测/能力检查结果，只追加 | `(device_id, checked_at DESC)` |
 | `vision_events` | 视觉事件与去重 | `uq_vision_events_tenant_dedup`、时间倒序索引 |
-| `vision_tasks` | 视频识别任务汇总；帧级结果不入库 | `uq_vision_tasks_tenant_uid`、`uq_vision_tasks_tenant_dedup`、租户+时间/状态/模型索引 |
+| `vision_tasks` | 视频识别任务汇总；帧级结果不入库；`trace_id` 指向入库补记的视觉 Trace | `uq_vision_tasks_tenant_uid`、`uq_vision_tasks_tenant_dedup`、租户+时间/状态/模型索引 |
 | `vision_results` | 任务结果汇总与 artifact 指针 | `uq_vision_results_tenant_task`、租户+时间索引 |
 | `vision_models` | 模型元数据与许可提示；不存权重 | `uq_vision_models_tenant_key` |
 | `knowledge_chunks` | 知识分块、pgvector 与全文索引 | `uq_knowledge_chunks_doc_chunk`、HNSW/GIN |
@@ -84,6 +90,10 @@ erDiagram
 - `vision_tasks` 只保存任务汇总（状态、进度、视频哈希/尺寸/时长、模型与错误码）；
   `dedup_key` 由租户 + 视频 SHA-256 + 模型/参数/区域规范化后计算，
   `uq_vision_tasks_tenant_dedup` 保证同文件同参数只建一个任务。
+  `trace_id VARCHAR(32) NULL`：结果入库时补记 `source=vision_task` Trace 后写入，
+  OBS 关闭或旧任务为空，不回填。
+- `vision_events.snapshot_path` 保存相对路径（视觉事件为
+  `jobs/<task_uid>/evidence/frame-XXXXXXXX.jpg`），读取时按事件来源选择存储根。
 - `vision_results` 与任务一一对应（`uq_vision_results_tenant_task`）；帧级结果存
   `jobs/<task_uid>/result.json`。`artifact_file_sha256`（文件字节）与
   `result_sha256`（canonical JSON）语义不同，均用于防篡改。
@@ -117,8 +127,8 @@ erDiagram
 - `traces` 汇总 token/cost、span 数、错误数；`cost_unavailable_count` 明确
   记录“有多少调用没有可用价格”，避免把缺失当 0。
 - `spans` 的 `span_type` 包含 `workflow`、`agent`、`node`、`llm`、`tool`、
-  `retrieval` 等；`parent_span_id` 构成树，根 span 的 `trace_id` 与
-  `root_span_id` 对齐。
+  `retrieval`、`vision` 等；`parent_span_id` 构成树，根 span 的 `trace_id` 与
+  `root_span_id` 对齐。视觉任务 Trace 的根与四段子 span 均为 `vision`。
 - `llm_calls` 同时保存请求消息与结构化响应；`REDACTED` 模式下敏感字段在
   入库前脱敏，`FULL` 模式需要权限且查看行为写审计。
 - `tool_calls.permission_result` 记录权限判定，`execution_status` 区分成功、
@@ -136,6 +146,8 @@ erDiagram
 | `0004_obs_retrieval` | retrieval_records 与 RAG 索引 |
 | `0005_obs_analytics_indexes` | Analytics 聚合所需索引 |
 | `0006_vision` | `vision_tasks` / `vision_results` / `vision_models` 三表与索引，外加 `uq_workflow_runs_vision_task` 部分唯一索引 |
+| `0007_device_adapter` | `device_connections` / `device_points` / `device_probe_results` 三表与索引，`devices` 增加 `category/fail_streak/external_key` 与部分唯一索引 |
+| `0008_vision_trace` | `vision_tasks` 增加 `trace_id VARCHAR(32) NULL`（无索引、不回填） |
 
 ```bash
 cd backend

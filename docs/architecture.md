@@ -157,7 +157,10 @@ flowchart LR
 3. API 进程内的轮询器默认每 2s 对账；远端 `completed` 后按「结果 → 事件 →
    `completed`」顺序提交，存在事件且联动开关开启时按配置的工作流名触发运行。
 4. 帧级框存 JSON artifact，DB 只存汇总与指针；视频通过签名 URL + Range 播放。
-5. 推理任务本身不建 Trace；Agent 研判与工作流运行沿用现有 Tracer。
+   命中 person 的帧另写 `evidence/` JPEG，事件行保存相对 `snapshot_path`。
+5. 结果入库时补记一条 `source=vision_task` Trace（upload/inference/events/trigger
+   四段，`span_type=vision`），`vision_tasks.trace_id` 落库；Agent 研判与工作流
+   运行仍是独立 Trace，用链接串联。
 
 ### 3.5 LLM、工具与 RAG 埋点
 
