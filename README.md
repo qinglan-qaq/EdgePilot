@@ -177,9 +177,9 @@ flowchart LR
 ## 测试
 
 ```bash
-cd backend && python -m pytest -q          # 710 passed, 1 skipped
+cd backend && python -m pytest -q          # 833 passed, 1 skipped
 cd edge-agent && python -m pytest -q       # 8 passed
-cd web && npm test                          # 131 passed
+cd web && npm test                          # 145 passed
 cd web && npm run build                    # 类型检查 + 产物
 ```
 
