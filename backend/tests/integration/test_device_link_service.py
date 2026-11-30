@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta, timezone
+
 import pytest
 from sqlalchemy import text
 
@@ -5,10 +7,20 @@ from app.adapters.base import AdapterError, ProbeResult
 from app.adapters.profile import validate_profile
 from app.adapters.registry import AdapterRegistry
 from app.adapters.simulated import SimulatedDriver
-from app.core.exceptions import Conflict, GatewayTimeout
+from app.core.exceptions import (
+    BadGateway,
+    Conflict,
+    GatewayTimeout,
+    ServiceUnavailable,
+    Unprocessable,
+)
 from app.models.device import Device
 from app.repositories.device_link_repo import DeviceLinkRepo
-from app.services.device_link_service import DeviceLinkService, apply_probe_outcome
+from app.services.device_link_service import (
+    DeviceLinkService,
+    apply_probe_outcome,
+    to_app_error,
+)
 from tests.conftest import TENANT
 
 PROFILE = {
@@ -83,6 +95,20 @@ def test_probe_outcome_rules():
     apply_probe_outcome(row, ok=False)
     assert (row.status, row.fail_streak) == ("offline", 3)
 
+    row.status, row.fail_streak = "disabled", 5
+    apply_probe_outcome(row, ok=True)
+    assert (row.status, row.fail_streak) == ("disabled", 5)
+
+
+def test_error_status_mapping():
+    assert isinstance(to_app_error(AdapterError("capability_not_supported")), Conflict)
+    assert isinstance(to_app_error(AdapterError("profile_invalid")), Unprocessable)
+    assert isinstance(to_app_error(AdapterError("probe_auth_failed")), BadGateway)
+    assert isinstance(to_app_error(AdapterError("circuit_open")), ServiceUnavailable)
+    timeout = to_app_error(AdapterError("probe_timeout"))
+    assert isinstance(timeout, GatewayTimeout)
+    assert timeout.detail == {"error_code": "probe_timeout"}
+
 
 @pytest.mark.asyncio
 async def test_probe_records_result_and_updates_status(session, device):
@@ -92,6 +118,7 @@ async def test_probe_records_result_and_updates_status(session, device):
 
     await session.refresh(device)
     assert device.status == "online" and device.last_seen_at is not None
+    assert device.last_seen_at.utcoffset() == timedelta(0)
     assert device.fail_streak == 0
 
     connection, _ = await DeviceLinkRepo(session).active_connection(device.id)
@@ -110,20 +137,20 @@ async def test_capture_and_reconnect_delegate_to_driver(session, device):
 
 
 @pytest.mark.asyncio
-async def test_missing_connection_raises(session):
+async def test_missing_connection_maps_to_conflict(session):
     row = Device(tenant_id=TENANT, node_id=1, name="bare", kind="camera")
     session.add(row)
     await session.flush()
 
-    with pytest.raises(AdapterError) as exc:
+    with pytest.raises(Conflict) as exc:
         await _service(session).probe(row.id)
-    assert exc.value.code == "connection_not_configured"
+    assert exc.value.detail == {"error_code": "connection_not_configured"}
 
 
 @pytest.mark.asyncio
-async def test_capability_not_supported_does_not_touch_state(session, device):
-    """能力门禁是配置错误：留审计记录，但不累计 fail_streak、不改状态。"""
-    connection = await _configure(session, device, ["video.frame"])
+async def test_capability_not_supported_writes_nothing(session, device):
+    """能力门禁是配置错误：不写探测记录、不改状态、不累计 fail_streak。"""
+    await _configure(session, device, ["video.frame"])
     device.status, device.fail_streak = "online", 1
     await session.flush()
 
@@ -133,16 +160,15 @@ async def test_capability_not_supported_does_not_touch_state(session, device):
 
     await session.refresh(device)
     assert (device.status, device.fail_streak) == ("online", 1)
-    assert await _probe_rows(session, device.id) == [
-        (False, "failure", None, connection.id, "capability_not_supported")
-    ]
+    assert await _probe_rows(session, device.id) == []
 
 
 @pytest.mark.asyncio
 async def test_repeated_failures_mark_offline(session, device):
     service = _service(session, UnreachableDriver())
     connection, _ = await DeviceLinkRepo(session).active_connection(device.id)
-    device.status, device.fail_streak = "online", 0
+    seen_at = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    device.status, device.fail_streak, device.last_seen_at = "online", 0, seen_at
     await session.flush()
 
     for _ in range(2):
@@ -156,7 +182,7 @@ async def test_repeated_failures_mark_offline(session, device):
         await service.probe(device.id)
     await session.refresh(device)
     assert (device.status, device.fail_streak) == ("offline", 3)
-    assert device.last_seen_at is None
+    assert device.last_seen_at == seen_at
 
     assert await _probe_rows(session, device.id) == [
         (False, "failure", None, connection.id, "probe_unreachable")

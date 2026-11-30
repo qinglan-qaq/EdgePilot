@@ -1,7 +1,8 @@
 """设备接入探测编排：驱动调用、状态回写与探测记录。
 
-服务层只负责编排与落库，事务提交交给路由层；所有对外错误统一经
-``to_app_error`` 映射为 ``AppError``（``NotFound`` 由仓储自行抛出）。
+服务层只负责编排与落库，事务提交交给路由层。所有对外的 ``AdapterError``
+（含连接未配置、连接停用、协议未注册等配置类错误）统一经 ``to_app_error``
+映射为 ``AppError``；``NotFound`` 由仓储以 ``AppError`` 子类自行抛出。
 """
 
 from __future__ import annotations
@@ -12,19 +13,34 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.base import AdapterError, Frame, ProbeResult
 from app.adapters.registry import AdapterRegistry
-from app.core.exceptions import BadGateway, Conflict, GatewayTimeout, Unprocessable
+from app.core.exceptions import (
+    BadGateway,
+    Conflict,
+    GatewayTimeout,
+    ServiceUnavailable,
+    Unprocessable,
+)
 from app.models.device import Device
 from app.models.device_link import DeviceProbeResult
 from app.repositories.device_link_repo import DeviceLinkRepo
 
-_ERROR_CLASSES = {409: Conflict, 422: Unprocessable, 502: BadGateway, 504: GatewayTimeout}
+_ERROR_CLASSES = {
+    409: Conflict,
+    422: Unprocessable,
+    502: BadGateway,
+    503: ServiceUnavailable,
+    504: GatewayTimeout,
+}
 
-# 能力门禁在发请求前拒绝，属于配置错误而非设备故障，不计入 fail_streak。
+# 能力门禁在发请求前拒绝，属于配置错误而非设备故障：不写探测记录、不计失败。
 _CAPABILITY_NOT_SUPPORTED = "capability_not_supported"
 
 
 def apply_probe_outcome(device: Device, *, ok: bool) -> None:
     """探测结果 → 设备状态（spec §5.11）。不 commit，由调用方统一提交。"""
+    # 人工停用的设备不参与自动状态机，避免被探测结果拉回 online。
+    if device.status == "disabled":
+        return
     if ok:
         device.status = "online"
         device.last_seen_at = datetime.now(timezone.utc)
@@ -55,40 +71,49 @@ class DeviceLinkService:
         return device, connection, cfg, self.registry.get(connection.protocol)
 
     async def probe(self, device_id: int) -> ProbeResult:
-        device, connection, cfg, driver = await self._device_and_driver(device_id)
+        try:
+            device, connection, cfg, driver = await self._device_and_driver(device_id)
+        except AdapterError as exc:
+            raise to_app_error(exc) from exc
         try:
             result = await driver.probe(cfg)
         except AdapterError as exc:
-            # 只有真正的设备故障才推进状态机；能力缺失仅留审计记录。
-            await self._record(
-                device, connection.id, ok=False, error=exc,
-                update_state=exc.code != _CAPABILITY_NOT_SUPPORTED,
-            )
+            # 能力缺失是配置错误：不落探测记录、不推进状态机（AC5）。
+            if exc.code == _CAPABILITY_NOT_SUPPORTED:
+                raise to_app_error(exc) from exc
+            await self._record(device, connection.id, ok=False, error=exc)
             raise to_app_error(exc) from exc
         await self._record(device, connection.id, ok=True, result=result)
         return result
 
     async def capture(self, device_id: int, at_ms: int | None = None) -> Frame:
-        _, _, cfg, driver = await self._device_and_driver(device_id)
         try:
+            _, _, cfg, driver = await self._device_and_driver(device_id)
             return await driver.capture(cfg, at_ms)
         except AdapterError as exc:
             raise to_app_error(exc) from exc
 
     async def reconnect(self, device_id: int) -> ProbeResult:
-        _, _, cfg, driver = await self._device_and_driver(device_id)
-        await driver.reconnect(cfg)
+        try:
+            _, _, cfg, driver = await self._device_and_driver(device_id)
+            await driver.reconnect(cfg)
+        except AdapterError as exc:
+            # 重连失败不进入探测状态机，避免把链路抖动记成设备故障。
+            raise to_app_error(exc) from exc
         return await self.probe(device_id)
 
     async def capabilities(self, device_id: int) -> list[dict]:
-        connection, _ = await self.repo.active_connection(device_id)
-        driver = self.registry.get(connection.protocol)
+        try:
+            connection, _ = await self.repo.active_connection(device_id)
+            driver = self.registry.get(connection.protocol)
+        except AdapterError as exc:
+            raise to_app_error(exc) from exc
         return [{"name": name, "available": driver.supports(name)}
                 for name in (connection.capabilities or ())]
 
     async def _record(self, device: Device, connection_id: int, *, ok: bool,
-                      result: ProbeResult | None = None, error: AdapterError | None = None,
-                      update_state: bool = True) -> None:
+                      result: ProbeResult | None = None,
+                      error: AdapterError | None = None) -> None:
         self.session.add(DeviceProbeResult(
             tenant_id=device.tenant_id, device_id=device.id,
             connection_id=connection_id, capability="device.health",
@@ -101,6 +126,5 @@ class DeviceLinkService:
             latency_ms=result.latency_ms if result else None,
             checked_at=datetime.now(timezone.utc),
         ))
-        if update_state:
-            apply_probe_outcome(device, ok=ok)
+        apply_probe_outcome(device, ok=ok)
         await self.session.flush()
