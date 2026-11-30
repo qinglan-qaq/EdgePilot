@@ -118,15 +118,21 @@ class BaseDriver(ABC):
         if not self.supports(capability):
             raise AdapterError("capability_not_supported", capability)
 
+    def _require_declared(self, cfg: ConnectionConfig, capability: str) -> None:
+        # 设备实际能力 = 协议支持能力 ∩ 画像声明能力（spec §5.2）：
+        # 驱动支持但设备画像未声明的能力同样拒绝，不做猜测与降级。
+        if not self.supports(capability) or capability not in cfg.capabilities:
+            raise AdapterError("capability_not_supported", capability)
+
     async def describe(self) -> dict:
         return {"protocol": self.protocol, "capabilities": sorted(self.capabilities)}
 
     async def probe(self, cfg: ConnectionConfig) -> ProbeResult:
-        self.require("device.health")
+        self._require_declared(cfg, "device.health")
         return await self._guard(cfg, "probe", self._probe)
 
     async def capture(self, cfg: ConnectionConfig, at_ms: int | None = None) -> Frame:
-        self.require("video.frame")
+        self._require_declared(cfg, "video.frame")
         return await self._guard(cfg, "capture", lambda c: self._capture(c, at_ms))
 
     async def reconnect(self, cfg: ConnectionConfig) -> None:
