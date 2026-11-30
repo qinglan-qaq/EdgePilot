@@ -1300,7 +1300,7 @@ class SimulatedDriver(BaseDriver):
     )
 
     async def _probe(self, cfg: ConnectionConfig) -> ProbeResult:
-        return ProbeResult(ok=True, condition="ok", width=1280, height=720,
+        return ProbeResult(ok=True, condition="ok", width=2, height=2,
                            codec="h264", fps=25.0, bitrate=2_000_000, latency_ms=1)
 
     async def _capture(self, cfg: ConnectionConfig, at_ms: int | None) -> Frame:
@@ -1392,14 +1392,14 @@ def test_probe_outcome_rules():
 async def test_probe_records_result_and_updates_status(session, device):
     service = DeviceLinkService(session, AdapterRegistry([SimulatedDriver()]), storage_dir="/tmp")
     result = await service.probe(device.id)
-    assert result.ok and result.width == 1280
+    assert result.ok and result.width == 2
     await session.refresh(device)
     assert device.status == "online" and device.last_seen_at is not None
 
     rows = await session.execute(__import__("sqlalchemy").text(
         "SELECT ok, condition, width FROM device_probe_results WHERE device_id=:d"),
         {"d": device.id})
-    assert rows.all() == [(True, "ok", 1280)]
+    assert rows.all() == [(True, "ok", 2)]
 
 
 @pytest.mark.asyncio
@@ -1577,7 +1577,7 @@ async def test_upsert_probe_capture_and_probes(client, admin_token, device):
     probe = await client.post(f"/api/v1/devices/{device['id']}/probe",
                               headers=auth_headers(admin_token))
     assert probe.status_code == 200
-    assert probe.json()["data"]["width"] == 1280
+    assert probe.json()["data"]["width"] == 2
 
     capture = await client.post(f"/api/v1/devices/{device['id']}/capture",
                                 headers=auth_headers(admin_token))
