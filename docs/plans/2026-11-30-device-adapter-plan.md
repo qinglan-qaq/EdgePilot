@@ -1186,7 +1186,7 @@ git commit -m "feat(adapters): RTSP 抓帧与文件驱动"
 
 **Files:**
 - Create: `backend/app/adapters/simulated.py`, `backend/tests/contract/__init__.py`, `backend/tests/contract/test_capability_contract.py`
-- Modify: `backend/tests/unit/adapters/test_registry.py`（补一条默认注册表断言）
+- Modify: `backend/tests/unit/adapters/test_registry.py`（不需要改：默认注册表在 Task 5–7 齐备后由契约测试覆盖）
 
 **Interfaces:**
 - Produces: `SimulatedDriver(runner=None)`，protocol `simulated`，能力含 `device.health/video.frame/telemetry.read/actuator.write`；契约用例函数 `assert_driver_contract(driver, cfg)`
@@ -1594,7 +1594,7 @@ async def test_probe_without_connection_returns_409(client, admin_token, device)
     r = await client.post(f"/api/v1/devices/{device['id']}/probe",
                           headers=auth_headers(admin_token))
     assert r.status_code == 409
-    assert r.json()["detail"]["error_code"] == "connection_not_configured"
+    assert r.json()["data"]["error_code"] == "connection_not_configured"
 
 
 @pytest.mark.asyncio
@@ -1862,13 +1862,14 @@ export interface DeviceProbeResult {
 }
 
 export const platformApiDeviceLink = {
-  listConnections: (id: number) => api.get(`/devices/${id}/connections`).then((r) => r.data.data),
-  probe: (id: number) => api.post(`/devices/${id}/probe`).then((r) => r.data.data as DeviceProbeResult),
+  listConnections: (id: number) => api.get(`/devices/${id}/connections`),
+  probe: (id: number) => api.post<DeviceProbeResult>(`/devices/${id}/probe`),
   capture: (id: number) =>
-    api.post(`/devices/${id}/capture`, null, { responseType: 'blob', timeout: 10_000 })
-      .then((r) => URL.createObjectURL(r.data as Blob)),
+    api
+      .post<Blob>(`/devices/${id}/capture`, null, { responseType: 'blob', timeout: 10_000 })
+      .then((blob) => URL.createObjectURL(blob)),
   probes: (id: number, size = 10) =>
-    api.get(`/devices/${id}/probes`, { params: { size } }).then((r) => r.data.data),
+    api.get(`/devices/${id}/probes`, { params: { size } }),
 }
 ```
 
