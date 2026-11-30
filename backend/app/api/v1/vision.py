@@ -597,6 +597,7 @@ async def delete_vision_task(
         raise Conflict("任务运行中，请先取消", detail={"reason": "task_running"})
 
     storage = _storage()
+    service = VisionCleanupService(session, str(settings.vision_storage_root))
     result = await repo.get_result(user.tenant_id, task.id, for_update=True)
     job_dir = storage.jobs_root / task.task_uid
     if result is not None and result.purged_at is not None and not job_dir.exists():
@@ -610,9 +611,22 @@ async def delete_vision_task(
             }
         )
 
-    deleted = await VisionCleanupService(
-        session, str(settings.vision_storage_root)
-    ).purge_task(task, actor=user.email)
+    # 无结果行的任务（探测/派发失败、结果行已被清理）用最近一次真实清理的审计
+    # 作为“已删除”的持久标记，保证重复 DELETE 不重复写审计。
+    if result is None and not job_dir.exists() and _video_file(storage, task) is None:
+        audit = await service.purge_audit(task)
+        if audit is not None:
+            return ok(
+                {
+                    "task_uid": task.task_uid,
+                    "deleted_files": 0,
+                    "already_purged": True,
+                    "purged_at": audit.created_at.isoformat(),
+                    "audit_action": CLEANUP_ACTION,
+                }
+            )
+
+    deleted = await service.purge_task(task, actor=user.email)
     result = await repo.get_result(user.tenant_id, task.id)
     return ok(
         {

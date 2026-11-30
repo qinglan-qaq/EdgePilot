@@ -21,6 +21,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.audit import AuditLog
@@ -66,6 +67,21 @@ class VisionCleanupService:
         return await self._cleanup_task(
             task, now=now, dry_run=False, purge_db=False, actor=actor
         )
+
+    async def purge_audit(self, task: VisionTask) -> AuditLog | None:
+        """返回该任务最近一次真实清理的审计行；dry-run 不算。"""
+        stmt = (
+            select(AuditLog)
+            .where(
+                AuditLog.tenant_id == task.tenant_id,
+                AuditLog.action == CLEANUP_ACTION,
+                AuditLog.detail["task_uid"].astext == task.task_uid,
+                AuditLog.detail["dry_run"].astext == "false",
+            )
+            .order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
+            .limit(1)
+        )
+        return await self.session.scalar(stmt)
 
     async def run(
         self,
