@@ -177,14 +177,14 @@ flowchart LR
 ## 测试
 
 ```bash
-cd backend && REDIS_URL=redis://localhost:16379/0 python -m pytest -q   # 882 passed, 1 skipped
+cd backend && REDIS_URL=redis://localhost:6379/0 python -m pytest -q   # 882 passed, 1 skipped
 cd edge-agent && python -m pytest -q       # 8 passed
 cd web && npm test                          # 145 passed
 cd web && npm run build                    # 类型检查 + 产物
 ```
 
-> 后端用例需要可达的 Redis；compose 把 Redis 映射到 16379，本机 6379 无监听时
-> `test_stack_health` 与限流用例会失败。
+> 后端用例需要可达的 Redis，未设置 `REDIS_URL` 时默认连 6379；若本机把 Redis 发布到其他端口
+> （例如端口冲突时），按实际映射设置 `REDIS_URL`。
 > 前端 `npm test` 在并行执行时，个别依赖计时器的用例可能抖动；串行执行（`--no-file-parallelism`）稳定通过。
 
 交付指标（实测，Mock 与真实 LLM 分开标注）：
