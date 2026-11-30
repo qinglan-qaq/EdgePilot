@@ -11,7 +11,8 @@ from app.adapters.simulated import SimulatedDriver
 from app.api.v1 import devices as devices_api
 from app.models.audit import AuditLog
 from app.models.device import Device, EdgeNode
-from tests.conftest import TENANT, auth_headers
+from app.models.user import User
+from tests.conftest import ADMIN_EMAIL, TENANT, auth_headers
 
 PROFILE = {
     "schema_version": 1,
@@ -155,6 +156,64 @@ async def test_reconnect_writes_probe_audit(client, admin_token, device, session
         f"/api/v1/devices/{device['id']}/probes", headers=auth_headers(admin_token)
     )
     assert probes.json()["data"]["items"][0]["ok"] is True
+
+
+@pytest.mark.asyncio
+async def test_reconnect_failure_still_writes_probe_audit(
+    client, admin_token, device, session, monkeypatch
+):
+    monkeypatch.setattr(
+        devices_api, "_registry", lambda: AdapterRegistry([UnreachableDriver()])
+    )
+    assert (await _put_profile(client, admin_token, device["id"])).status_code == 200
+
+    r = await client.post(
+        f"/api/v1/devices/{device['id']}/reconnect", headers=auth_headers(admin_token)
+    )
+    assert r.status_code == 504
+    assert r.json()["data"]["error_code"] == "probe_unreachable"
+
+    audits = (
+        await session.scalars(
+            select(AuditLog).where(AuditLog.action == "device.probe")
+        )
+    ).all()
+    assert len(audits) == 1
+    audit = audits[0]
+    assert audit.detail["reconnect"] is True
+    assert audit.detail["ok"] is False
+    assert audit.detail["error_code"] == "probe_unreachable"
+
+    probes = await client.get(
+        f"/api/v1/devices/{device['id']}/probes", headers=auth_headers(admin_token)
+    )
+    items = probes.json()["data"]["items"]
+    assert len(items) == 1
+    assert items[0]["ok"] is False
+    assert items[0]["error_code"] == "probe_unreachable"
+
+
+@pytest.mark.asyncio
+async def test_probe_audit_records_operator_metadata(
+    client, admin_token, device, session
+):
+    assert (await _put_profile(client, admin_token, device["id"])).status_code == 200
+    user_agent = "edgepilot-test-agent/1.0"
+    r = await client.post(
+        f"/api/v1/devices/{device['id']}/probe",
+        headers={**auth_headers(admin_token), "User-Agent": user_agent},
+    )
+    assert r.status_code == 200
+
+    audit = await session.scalar(
+        select(AuditLog).where(AuditLog.action == "device.probe")
+    )
+    admin = await session.scalar(select(User).where(User.email == ADMIN_EMAIL))
+    assert audit is not None
+    assert admin is not None
+    assert audit.user_id == admin.id
+    assert audit.ip
+    assert audit.user_agent == user_agent
 
 
 @pytest.mark.asyncio
