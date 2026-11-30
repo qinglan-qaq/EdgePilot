@@ -15,7 +15,6 @@ def test_valid_profile_is_normalised():
     p = validate_profile(OK)
     assert p.protocol == "rtsp"
     assert p.capabilities == frozenset({"device.health", "video.frame"})
-    assert p.timeout_ms("probe") == 5000
 
 
 def test_missing_schema_version_is_rejected():
@@ -25,10 +24,29 @@ def test_missing_schema_version_is_rejected():
     assert "schema_version" in exc.value.message
 
 
-def test_credentials_in_endpoint_are_rejected():
+@pytest.mark.parametrize("endpoint", [
+    "rtsp://user:pass@10.0.0.2/main",
+    "user:pass@10.0.0.2",
+    "rtsp://h/main?password=x",
+])
+def test_credentials_in_endpoint_are_rejected(endpoint):
     with pytest.raises(AdapterError) as exc:
-        validate_profile({**OK, "endpoint": "rtsp://user:pass@10.0.0.2/main"})
+        validate_profile({**OK, "endpoint": endpoint})
+    assert exc.value.code == "profile_invalid"
     assert "auth_enc" in exc.value.message
+
+
+@pytest.mark.parametrize("endpoint", ["192.168.1.1:502", "edge/gw-01/telemetry"])
+def test_plain_endpoint_is_accepted(endpoint):
+    p = validate_profile({**OK, "endpoint": endpoint})
+    assert p.endpoint == endpoint
+
+
+def test_malformed_url_is_rejected():
+    with pytest.raises(AdapterError) as exc:
+        validate_profile({**OK, "endpoint": "rtsp://[::1"})
+    assert exc.value.code == "profile_invalid"
+    assert "URL 格式非法" in exc.value.message
 
 
 @pytest.mark.parametrize("mutate, needle", [
@@ -36,6 +54,9 @@ def test_credentials_in_endpoint_are_rejected():
     ({"endpoint": ""}, "endpoint"),
     ({"capabilities": ["video.unknown"]}, "video.unknown"),
     ({"points": [{"key": "a", "direction": "read"}, {"key": "a", "direction": "read"}]}, "重复"),
+    ({"points": [{"key": "a", "scale": "abc"}]}, "points[0].scale"),
+    ({"points": [{"key": "a", "enabled": "false"}]}, "points[0].enabled"),
+    ({"points": [{"key": "a", "enabled": 0}]}, "points[0].enabled"),
 ])
 def test_invalid_fields_are_located(mutate, needle):
     with pytest.raises(AdapterError) as exc:

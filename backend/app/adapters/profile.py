@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -12,6 +13,11 @@ CAPABILITIES = frozenset({
 })
 DIRECTIONS = frozenset({"read", "write"})
 
+# 无 scheme 的 endpoint（如 mqtt/modbus）会被 urlsplit 误判，需要正则兜底识别 userinfo。
+CREDENTIAL_USERINFO = re.compile(r"[^/@\s:]+:[^/@\s]+@")
+# 查询串里的明文凭据同样不允许。
+CREDENTIAL_QUERY = re.compile(r"(?i)(password|passwd|pwd|token|secret)\s*=")
+
 
 @dataclass(frozen=True)
 class ValidatedProfile:
@@ -20,10 +26,6 @@ class ValidatedProfile:
     capabilities: frozenset[str]
     points: tuple[PointConfig, ...]
     params: dict
-
-    def timeout_ms(self, kind: str) -> int | None:
-        raw = self.params.get(f"{kind}_timeout_ms")
-        return int(raw) if raw is not None else None
 
 
 def _fail(field: str, reason: str) -> AdapterError:
@@ -44,9 +46,14 @@ def validate_profile(profile: dict) -> ValidatedProfile:
     endpoint = profile.get("endpoint")
     if not isinstance(endpoint, str) or not endpoint.strip():
         raise _fail("endpoint", "不能为空")
-    parts = urlsplit(endpoint)
+    try:
+        parts = urlsplit(endpoint)
+    except ValueError:
+        raise _fail("endpoint", "URL 格式非法") from None
     # 凭据只能放在 auth_enc 中，不允许出现在 endpoint 里。
-    if parts.username or parts.password:
+    if (parts.username or parts.password
+            or CREDENTIAL_USERINFO.search(endpoint)
+            or CREDENTIAL_QUERY.search(endpoint)):
         raise _fail("endpoint", "禁止内嵌凭据，请使用 auth_enc")
 
     declared = profile.get("capabilities", [])
@@ -78,11 +85,19 @@ def validate_profile(profile: dict) -> ValidatedProfile:
         address = item.get("address", {})
         if not isinstance(address, dict):
             raise _fail(f"points[{index}].address", "必须是对象")
+        scale = item.get("scale", 1.0)
+        if isinstance(scale, bool) or not isinstance(scale, (int, float)):
+            raise _fail(f"points[{index}].scale", "必须是数字")
+        deadband = item.get("deadband", 0.0)
+        if isinstance(deadband, bool) or not isinstance(deadband, (int, float)):
+            raise _fail(f"points[{index}].deadband", "必须是数字")
+        enabled = item.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise _fail(f"points[{index}].enabled", "必须是布尔值")
         points.append(PointConfig(
             key=key, direction=direction, address=address,
             data_type=item.get("data_type"), unit=item.get("unit"),
-            scale=float(item.get("scale", 1.0)), deadband=float(item.get("deadband", 0.0)),
-            enabled=bool(item.get("enabled", True)),
+            scale=float(scale), deadband=float(deadband), enabled=enabled,
         ))
 
     return ValidatedProfile(protocol=protocol, endpoint=endpoint.strip(),
