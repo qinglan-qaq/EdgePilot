@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -18,6 +19,17 @@ from app.models.vision import VisionTask
 
 DETECTION_EVENT = "vision.detection"
 ZONE_EVENT = "security.zone_intrusion"
+
+# 只接受 artifact 产出的相对证据路径；绝对路径、上跳、子目录与改扩展名一律拒绝。
+_EVIDENCE_PATTERN = re.compile(r"^evidence/frame-\d{1,12}\.jpg$")
+
+
+def snapshot_for(task: VisionTask, frame: dict[str, Any]) -> str | None:
+    """把 artifact 里的证据路径映射为相对 vision 存储根的路径。"""
+    evidence = frame.get("evidence")
+    if not isinstance(evidence, str) or not _EVIDENCE_PATTERN.fullmatch(evidence):
+        return None
+    return f"jobs/{task.task_uid}/{evidence}"
 
 
 def dedup_for(
@@ -111,6 +123,7 @@ def _candidate(
             (y1 + y2) / 2.0 / height,
         ),
         "payload": _event_payload(task, frame, detection, zone),
+        "snapshot_path": snapshot_for(task, frame),
         "dedup_key": dedup_for(
             task.task_uid,
             event_type,
@@ -208,6 +221,7 @@ async def generate(
             "bbox": candidate["bbox"],
             "model_version": (task.model_version or "")[:32] or None,
             "payload": candidate["payload"],
+            "snapshot_path": candidate["snapshot_path"],
             "dedup_key": candidate["dedup_key"],
             "status": "new",
         }
