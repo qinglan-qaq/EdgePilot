@@ -77,6 +77,10 @@ class Settings:
     max_video_seconds: int = 900
     max_samples: int = 2000
     target_samples: int = 900
+    evidence_enabled: bool = True
+    evidence_conf: float = 0.6
+    evidence_max: int = 200
+    evidence_quality: int = 80
     allowed_roots: tuple[Path, ...] = ()
 
     @classmethod
@@ -104,6 +108,10 @@ class Settings:
             max_video_seconds=_env_int("VISION_MAX_VIDEO_SECONDS", defaults.max_video_seconds),
             max_samples=_env_int("VISION_MAX_SAMPLES", defaults.max_samples),
             target_samples=_env_int("VISION_TARGET_SAMPLES", defaults.target_samples),
+            evidence_enabled=_env_bool("VISION_EVIDENCE_ENABLED", defaults.evidence_enabled),
+            evidence_conf=_env_float("VISION_EVIDENCE_CONF", defaults.evidence_conf),
+            evidence_max=_env_int("VISION_EVIDENCE_MAX", defaults.evidence_max),
+            evidence_quality=_env_int("VISION_EVIDENCE_QUALITY", defaults.evidence_quality),
             allowed_roots=roots,
         )
 
