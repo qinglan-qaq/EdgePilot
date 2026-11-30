@@ -7,6 +7,10 @@ import AppLayout from '@/layouts/AppLayout.vue'
 import Forbidden from '@/views/Forbidden.vue'
 import Login from '@/views/Login.vue'
 import ModulePending from '@/views/ModulePending.vue'
+import PlatformAgents from '@/views/Agents.vue'
+import Dashboard from '@/views/Dashboard.vue'
+import Devices from '@/views/Devices.vue'
+import Nodes from '@/views/Nodes.vue'
 import NotFound from '@/views/NotFound.vue'
 import ObservabilityLayout from '@/views/observability/ObservabilityLayout.vue'
 import Agents from '@/views/observability/Agents.vue'
@@ -70,7 +74,7 @@ const routes: RouteRecordRaw[] = [
       {
         path: '',
         name: 'dashboard',
-        component: ModulePending,
+        component: Dashboard,
         meta: {
           title: '概览',
           nav: true,
@@ -82,7 +86,7 @@ const routes: RouteRecordRaw[] = [
       {
         path: 'agents',
         name: 'agents',
-        component: ModulePending,
+        component: PlatformAgents,
         meta: {
           title: 'Agent 管理',
           nav: true,
@@ -136,7 +140,7 @@ const routes: RouteRecordRaw[] = [
       {
         path: 'nodes',
         name: 'nodes',
-        component: ModulePending,
+        component: Nodes,
         meta: {
           title: '节点',
           nav: true,
@@ -148,7 +152,7 @@ const routes: RouteRecordRaw[] = [
       {
         path: 'devices',
         name: 'devices',
-        component: ModulePending,
+        component: Devices,
         meta: {
           title: '设备',
           nav: true,
