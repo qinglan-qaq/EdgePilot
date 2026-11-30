@@ -38,8 +38,12 @@ def run_process(cmd: list[str]) -> ProcResult:
     return ProcResult(proc.returncode, proc.stdout, proc.stderr)
 
 
-# 认证失败只认明确短语或裸 401：负向环视排除 Channels/401、端口 4010、401ms 等。
-_AUTH_RE = re.compile(r"(?<![/\w])401(?!\w)|unauthorized|authentication")
+# 认证失败只认明确的 401/403 或短语：负向环视排除 Channels/401、端口 4010、401ms 等。
+_AUTH_RE = re.compile(r"(?<![/\w])40[13](?!\w)|unauthorized|forbidden|authentication")
+# 404 / not found 是端点或路径问题，不能谎报成「ffmpeg 未安装」。
+_NOT_FOUND_RE = re.compile(r"(?<![/\w])404(?!\w)|not found")
+# 二进制缺失只认 shell 的 command not found；裸 not found 交给上面的 404 分支。
+_BINARY_MISSING = "command not found"
 # timeout 作为独立单词出现，但排除 timeout=30 这类 URL 查询参数。
 _TIMEOUT_RE = re.compile(r"\btimeout\b(?!\s*=)")
 _UNREACHABLE_TOKENS = (
@@ -53,18 +57,21 @@ _UNREACHABLE_TOKENS = (
 
 
 def classify_failure(stderr: bytes, returncode: int | None = None) -> AdapterError:
-    text = stderr.decode("utf-8", "replace").lower()
-    if returncode == 127:
+    raw = stderr.decode("utf-8", "replace")
+    text = raw.lower()
+    # 二进制缺失优先：只有 127 或 shell 的 command not found 才算「未安装」。
+    if returncode == 127 or _BINARY_MISSING in text:
         return AdapterError("codec_unsupported", "ffmpeg/ffprobe 未安装")
     if returncode == 124:
         return AdapterError("probe_unreachable", text[-200:])
     if _AUTH_RE.search(text):
         return AdapterError("probe_auth_failed", text[-200:])
-    # 网络类失败先于 not-found 判断，避免 "host not found" 被误归为 ffmpeg 缺失。
+    # 网络类失败先于 not-found 判断，避免 "host not found" 被误归为端点不存在。
     if _TIMEOUT_RE.search(text) or any(token in text for token in _UNREACHABLE_TOKENS):
         return AdapterError("probe_unreachable", text[-200:])
-    if "not found" in text:
-        return AdapterError("codec_unsupported", "ffmpeg/ffprobe 未安装")
+    if _NOT_FOUND_RE.search(text):
+        # 原始 stderr 更利于排障；不能替换成「ffmpeg 未安装」。
+        return AdapterError("protocol_error", raw[-200:])
     return AdapterError("codec_unsupported", text[-200:])
 
 

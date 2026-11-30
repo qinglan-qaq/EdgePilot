@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from cryptography.fernet import InvalidToken
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -168,7 +169,13 @@ class DeviceLinkRepo(BaseRepository[DeviceConnection]):
         self, connection: DeviceConnection, points: list[DevicePoint]
     ) -> ConnectionConfig:
         """把库内连接与点位装配成驱动可用的 ``ConnectionConfig``。"""
-        secret = decrypt_key(connection.auth_enc) if connection.auth_enc else None
+        secret = None
+        if connection.auth_enc:
+            try:
+                secret = decrypt_key(connection.auth_enc)
+            except InvalidToken as exc:
+                # 密钥轮换/密文损坏属于配置错误，不能静默降级为匿名访问。
+                raise AdapterError("connection_not_configured", "连接凭据解密失败") from exc
         return ConnectionConfig(
             device_id=connection.device_id,
             protocol=connection.protocol,

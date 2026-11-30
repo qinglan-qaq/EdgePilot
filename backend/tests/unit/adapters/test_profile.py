@@ -36,10 +36,50 @@ def test_credentials_in_endpoint_are_rejected(endpoint):
     assert "auth_enc" in exc.value.message
 
 
-@pytest.mark.parametrize("endpoint", ["192.168.1.1:502", "edge/gw-01/telemetry"])
-def test_plain_endpoint_is_accepted(endpoint):
-    p = validate_profile({**OK, "endpoint": endpoint})
+@pytest.mark.parametrize("protocol, endpoint", [
+    ("mqtt", "192.168.1.1:502"),
+    ("http_json", "edge/gw-01/telemetry"),
+])
+def test_plain_endpoint_is_accepted(protocol, endpoint):
+    p = validate_profile({**OK, "protocol": protocol, "endpoint": endpoint})
     assert p.endpoint == endpoint
+
+
+def test_rtsp_requires_rtsp_scheme_and_hostname():
+    with pytest.raises(AdapterError) as exc:
+        validate_profile({**OK, "endpoint": "/var/lib/edgepilot/a.mp4"})
+    assert exc.value.code == "profile_invalid"
+    assert "rtsp://" in exc.value.message
+
+
+def test_file_rejects_url_scheme():
+    with pytest.raises(AdapterError) as exc:
+        validate_profile({**OK, "protocol": "file", "endpoint": "rtsp://cam/main"})
+    assert exc.value.code == "profile_invalid"
+    assert "://" in exc.value.message
+
+
+def test_file_accepts_absolute_path(tmp_path):
+    path = str(tmp_path / "clip.mp4")
+    p = validate_profile({**OK, "protocol": "file", "endpoint": path})
+    assert p.endpoint == path
+
+
+@pytest.mark.parametrize("value", ["abc", 0])
+def test_timeout_params_must_be_positive_numbers(value):
+    with pytest.raises(AdapterError) as exc:
+        validate_profile({**OK, "params": {"probe_timeout_ms": value}})
+    assert exc.value.code == "profile_invalid"
+    assert "probe_timeout_ms" in exc.value.message
+    assert "必须是正数" in exc.value.message
+
+
+@pytest.mark.parametrize("key", ["password", "passwd", "pwd", "token", "secret"])
+def test_credentials_in_params_are_rejected(key):
+    with pytest.raises(AdapterError) as exc:
+        validate_profile({**OK, "params": {key: "x"}})
+    assert exc.value.code == "profile_invalid"
+    assert exc.value.message == "params: 禁止内嵌凭据"
 
 
 def test_malformed_url_is_rejected():

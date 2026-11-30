@@ -214,7 +214,7 @@ class Reading:
 - **不复用** `vision/snapshot.py` 的 Pillow 占位图分支；只复用其子进程调用方式（带超时）。
 - **协议白名单**：`rtsp|rtsps|file`。`file` 仅允许落在 `storage_dir` 内（复用现有路径校验）。
 - **reconnect**：清空该设备在驱动内的会话缓存并重探；不重启设备。
-- **凭据**：`auth.secret_ref` 指向 Fernet 加密的密文列，驱动内存中拼装，日志与响应一律脱敏为 `rtsp://user:***@host/...`。
+- **凭据**：`auth.secret_ref` 指向 Fernet 加密的密文列，驱动内存中拼装，日志与响应一律脱敏为 `rtsp://user:***@host/...`。PR1 只存储密文、不注入驱动；非空 secret 在配置时被拒绝，注入在 PR2 实现。
 
 ### 5.7 工业硬件驱动（Modbus TCP）
 

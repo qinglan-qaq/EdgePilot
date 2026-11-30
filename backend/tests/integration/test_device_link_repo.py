@@ -1,4 +1,5 @@
 import pytest
+from cryptography.fernet import InvalidToken
 
 from app.adapters.base import AdapterError
 from app.adapters.profile import validate_profile
@@ -108,3 +109,24 @@ async def test_upsert_cross_tenant_device_raises_not_found(session, device):
             await repo.upsert_connection(device.id, validate_profile(PROFILE))
     finally:
         reset_tenant_id(token)
+
+
+@pytest.mark.asyncio
+async def test_undecryptable_credential_maps_to_connection_not_configured(
+    session, device, monkeypatch
+):
+    """密钥轮换或密文损坏时不能 500，也不能静默降级为匿名访问。"""
+    import app.repositories.device_link_repo as repo_module
+
+    repo = DeviceLinkRepo(session)
+    await repo.upsert_connection(device.id, validate_profile(PROFILE), secret="s3cret")
+    conn, points = await repo.active_connection(device.id)
+
+    def broken(_value):
+        raise InvalidToken()
+
+    monkeypatch.setattr(repo_module, "decrypt_key", broken)
+    with pytest.raises(AdapterError) as exc:
+        repo.to_config(conn, points)
+    assert exc.value.code == "connection_not_configured"
+    assert "解密失败" in exc.value.message

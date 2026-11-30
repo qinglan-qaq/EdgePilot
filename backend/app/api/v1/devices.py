@@ -170,6 +170,12 @@ async def upsert_connection(
         raise to_app_error(exc) from exc
     if profile.protocol != protocol:
         raise Unprocessable("路径协议与画像不一致", detail={"error_code": "profile_invalid"})
+    if body.secret:
+        # PR1 只存储密文、不注入驱动（spec §5.6）；静默接受会让认证相机「配置成功但探测失败」。
+        raise Unprocessable(
+            "凭据注入尚未支持（PR2），请使用无认证端点",
+            detail={"error_code": "profile_invalid"},
+        )
     repo = DeviceLinkRepo(session)
     conn = await repo.upsert_connection(device_id, profile, secret=body.secret)
     points = await repo.points(conn.id)

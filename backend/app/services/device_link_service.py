@@ -12,7 +12,9 @@ from datetime import datetime, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.base import AdapterError, Frame, ProbeResult
+from app.adapters.policy import ensure_target_allowed
 from app.adapters.registry import AdapterRegistry
+from app.core.config import get_settings
 from app.core.exceptions import (
     BadGateway,
     Conflict,
@@ -68,6 +70,13 @@ class DeviceLinkService:
         device = await self.repo.devices.get_or_404(device_id)
         connection, points = await self.repo.active_connection(device_id)
         cfg = self.repo.to_config(connection, points)
+        settings = get_settings()
+        # 出站边界统一在拿到连接后、调驱动前校验，避免绕过 API 直接探测任意网段。
+        ensure_target_allowed(
+            cfg.endpoint,
+            allowed_cidrs=settings.device_allowed_cidrs,
+            allow_private=settings.device_adapter_allow_private,
+        )
         return device, connection, cfg, self.registry.get(connection.protocol)
 
     async def probe(self, device_id: int) -> ProbeResult:

@@ -227,3 +227,4 @@ cd web && npm run build                    # 类型检查 + 产物
 - 大数据量下的 Trace 首屏/导出优化、运行级实时事件、证据 Markdown 自动定位留待后续迭代。
 - 平台侧适配层要求平台能直连设备网络：当前仅 RTSP（视频），HTTP/Modbus 计划在 PR3；不能穿透时需把适配层下沉到边缘（不在本 PR）。
 - 探测与抓帧依赖运行环境内的 ffmpeg/ffprobe：缺失时 `POST /devices/{id}/probe` 返回 `data.error_code = codec_unsupported`，`POST /devices/{id}/capture` 返回 `capture_failed`。
+- PR1 没有连接配置 UI，连接通过 `PUT /devices/{id}/connections/{protocol}` 配置。

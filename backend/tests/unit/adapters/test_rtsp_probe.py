@@ -4,7 +4,7 @@ import subprocess
 import pytest
 
 from app.adapters.base import AdapterError, ConnectionConfig
-from app.adapters.ffmpeg import ProcResult, run_process
+from app.adapters.ffmpeg import ProcResult, classify_failure, run_process
 from app.adapters.rtsp import RtspDriver
 
 FFPROBE_OK = json.dumps({"streams": [{"codec_type": "video", "width": 1920, "height": 1080,
@@ -108,13 +108,35 @@ def test_run_process_reraises_other_os_errors(monkeypatch):
 
 @pytest.mark.parametrize("stderr, code", [
     (b"host not found", "probe_unreachable"),
-    (b"ffmpeg: not found", "codec_unsupported"),
+    (b"ffmpeg: command not found", "codec_unsupported"),
 ])
 async def test_probe_distinguishes_host_not_found_from_binary_not_found(stderr, code):
     driver = RtspDriver(runner=_runner(ProcResult(1, b"", stderr)))
     with pytest.raises(AdapterError) as exc:
         await driver.probe(_cfg())
     assert exc.value.code == code
+
+
+@pytest.mark.parametrize("stderr, returncode, code", [
+    (b"method DESCRIBE failed: 404 Not Found", 1, "protocol_error"),
+    (b"method DESCRIBE failed: 403 Forbidden", 1, "probe_auth_failed"),
+    (b"ffmpeg: command not found", 1, "codec_unsupported"),
+    (b"anything at all", 127, "codec_unsupported"),
+])
+def test_classify_failure_handles_protocol_auth_and_missing_binary(stderr, returncode, code):
+    err = classify_failure(stderr, returncode)
+    assert err.code == code
+
+
+def test_classify_failure_404_keeps_raw_stderr_and_not_install_hint():
+    err = classify_failure(b"method DESCRIBE failed: 404 Not Found", 1)
+    assert "404 Not Found" in err.message
+    assert "未安装" not in err.message
+
+
+def test_classify_failure_missing_binary_message():
+    err = classify_failure(b"whatever", 127)
+    assert err.message == "ffmpeg/ffprobe 未安装"
 
 
 async def test_probe_non_numeric_bitrate_and_missing_frame_rate():

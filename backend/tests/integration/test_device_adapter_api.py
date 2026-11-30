@@ -379,3 +379,15 @@ async def test_three_failed_probes_commit_records_and_mark_offline(
     assert len(items) == 3
     assert all(item["ok"] is False for item in items)
     assert {item["error_code"] for item in items} == {"probe_unreachable"}
+
+
+@pytest.mark.asyncio
+async def test_non_empty_secret_is_rejected_until_pr2(client, admin_token, device):
+    # PR1 明确不支持凭据注入：配置时直接 422，而不是存下密文却让驱动匿名访问。
+    r = await client.put(
+        f"/api/v1/devices/{device['id']}/connections/simulated",
+        headers=auth_headers(admin_token),
+        json={"profile": PROFILE, "secret": "s3cret"},
+    )
+    assert r.status_code == 422
+    assert r.json()["data"]["error_code"] == "profile_invalid"
