@@ -32,8 +32,15 @@ vi.mock('@/api/vision', () => ({
   },
 }))
 
+// 保留工具模块真实实现，只替换时长读取，避免 jsdom 里的 <video> 元数据事件。
+vi.mock('@/utils/vision', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/utils/vision')>()
+  return { ...actual, readVideoDuration: vi.fn().mockResolvedValue(20) }
+})
+
 import { ApiError } from '../src/api/http'
 import { visionApi } from '../src/api/vision'
+import { readVideoDuration } from '@/utils/vision'
 import AsyncState from '../src/components/common/AsyncState.vue'
 import { canAccessRoles } from '../src/router/access'
 import router from '../src/router'
@@ -757,5 +764,76 @@ describe('识别页上传（Task 22）', () => {
 
     expect(visionApi.createTask).not.toHaveBeenCalled()
     expect(document.body.textContent ?? '').toMatch(/mp4|视频/)
+  })
+
+  it('默认置信度为 0.6', async () => {
+    const wrapper = await mountPage(Detect, '/vision/detect')
+    const file = new File([new Uint8Array(32)], 'gate.mp4', { type: 'video/mp4' })
+    const input = wrapper.find('input[type="file"]')
+    Object.defineProperty(input.element, 'files', { value: [file], configurable: true })
+    await input.trigger('change')
+    await wrapper.find('[data-test="upload"]').trigger('click')
+    await flushPromises()
+
+    const payload = vi.mocked(visionApi.createTask).mock.calls[0]?.[0] as FormData
+    expect(payload.get('conf_threshold')).toBe('0.6')
+  })
+
+  it('超过 900 秒时前端拦截且不提交', async () => {
+    vi.mocked(readVideoDuration).mockResolvedValueOnce(901)
+    const wrapper = await mountPage(Detect, '/vision/detect')
+    const file = new File([new Uint8Array(32)], 'long.mp4', { type: 'video/mp4' })
+    const input = wrapper.find('input[type="file"]')
+    Object.defineProperty(input.element, 'files', { value: [file], configurable: true })
+    await input.trigger('change')
+    await flushPromises()
+
+    await wrapper.find('[data-test="upload"]').trigger('click')
+    await flushPromises()
+
+    expect(visionApi.createTask).not.toHaveBeenCalled()
+    expect(document.body.textContent ?? '').toContain('900')
+  })
+
+  it('元数据读取失败仍允许提交', async () => {
+    vi.mocked(readVideoDuration).mockResolvedValueOnce(null)
+    const wrapper = await mountPage(Detect, '/vision/detect')
+    const file = new File([new Uint8Array(32)], 'gate.mp4', { type: 'video/mp4' })
+    const input = wrapper.find('input[type="file"]')
+    Object.defineProperty(input.element, 'files', { value: [file], configurable: true })
+    await input.trigger('change')
+    await wrapper.find('[data-test="upload"]').trigger('click')
+    await flushPromises()
+    expect(visionApi.createTask).toHaveBeenCalledTimes(1)
+  })
+
+  it('恰好 900 秒放行', async () => {
+    vi.mocked(readVideoDuration).mockResolvedValueOnce(900)
+    const wrapper = await mountPage(Detect, '/vision/detect')
+    const file = new File([new Uint8Array(32)], 'edge.mp4', { type: 'video/mp4' })
+    const input = wrapper.find('input[type="file"]')
+    Object.defineProperty(input.element, 'files', { value: [file], configurable: true })
+    await input.trigger('change')
+    await wrapper.find('[data-test="upload"]').trigger('click')
+    await flushPromises()
+    expect(visionApi.createTask).toHaveBeenCalledTimes(1)
+  })
+
+  it('换文件后清空上一份的时长错误', async () => {
+    vi.mocked(readVideoDuration).mockResolvedValueOnce(901).mockResolvedValueOnce(20)
+    const wrapper = await mountPage(Detect, '/vision/detect')
+    const input = wrapper.find('input[type="file"]')
+    const longFile = new File([new Uint8Array(32)], 'long.mp4', { type: 'video/mp4' })
+    Object.defineProperty(input.element, 'files', { value: [longFile], configurable: true })
+    await input.trigger('change')
+    await wrapper.find('[data-test="upload"]').trigger('click')
+    await flushPromises()
+    expect(document.body.textContent ?? '').toContain('900')
+
+    const shortFile = new File([new Uint8Array(32)], 'short.mp4', { type: 'video/mp4' })
+    Object.defineProperty(input.element, 'files', { value: [shortFile], configurable: true })
+    await input.trigger('change')
+    await flushPromises()
+    expect(document.body.textContent ?? '').not.toContain('超过 900 秒')
   })
 })

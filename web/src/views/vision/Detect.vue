@@ -6,6 +6,7 @@ import { visionApi } from '@/api/vision'
 import AsyncState from '@/components/common/AsyncState.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useVisionStore } from '@/stores/vision'
+import { readVideoDuration } from '@/utils/vision'
 
 /** 支持的后缀；MIME 为空时（部分系统）仍按后缀放行。 */
 const VIDEO_EXTENSIONS = ['.mp4', '.avi', '.mov', '.mkv', '.webm', '.m4v', '.flv', '.wmv']
@@ -33,12 +34,17 @@ const auth = useAuthStore()
 const store = useVisionStore()
 
 const selectedFile = ref<File | null>(null)
-const confThreshold = ref(0.25)
+const confThreshold = ref(0.6)
 const stride = ref('auto')
 const zonesText = ref('')
 const submitting = ref(false)
 const fileError = ref<string | null>(null)
 const submitError = ref<string | null>(null)
+/** 时长探测结果（秒）；null 表示失败/超时，交给后端兜底。 */
+const durationSeconds = ref<number | null>(null)
+const probingDuration = ref(false)
+/** 在途的时长探测，用于提交时等待，避免 >900 秒视频抢跑。 */
+let durationProbe: Promise<number | null> | null = null
 
 /** 上传入口仅 admin/operator 可见；viewer 只能查看记录。 */
 const canUpload = computed(() => auth.role === 'admin' || auth.role === 'operator')
@@ -53,11 +59,33 @@ function isVideoFile(file: File): boolean {
   )
 }
 
-function handleFileChange(event: Event): void {
+async function handleFileChange(event: Event): Promise<void> {
   const input = event.target as HTMLInputElement | null
   selectedFile.value = input?.files?.[0] ?? null
   fileError.value = null
   submitError.value = null
+  durationSeconds.value = null
+  durationProbe = null
+
+  if (!selectedFile.value) {
+    probingDuration.value = false
+    return
+  }
+  probingDuration.value = true
+  const probe = readVideoDuration(selectedFile.value)
+  durationProbe = probe
+  try {
+    const seconds = await probe
+    // 期间若已切换文件，旧探测结果不能覆盖新文件的时长。
+    if (durationProbe === probe) {
+      durationSeconds.value = seconds
+    }
+  } finally {
+    if (durationProbe === probe) {
+      durationProbe = null
+      probingDuration.value = false
+    }
+  }
 }
 
 /** 客户端先做后缀/大小校验，非法文件不发任何请求。 */
@@ -70,6 +98,9 @@ function validate(file: File | null): string | null {
   }
   if (file.size > MAX_FILE_BYTES) {
     return '视频文件不能超过 200MB'
+  }
+  if (durationSeconds.value !== null && durationSeconds.value > 900) {
+    return `视频时长 ${Math.round(durationSeconds.value)} 秒，超过 900 秒上限`
   }
   return null
 }
@@ -93,6 +124,17 @@ function buildFormData(file: File): FormData {
 async function handleUpload(): Promise<void> {
   if (submitting.value || !canUpload.value) {
     return
+  }
+  // 元数据探测尚未结束时先等它，避免 >900 秒的视频抢跑提交。
+  // 等待期间可能切换文件（探测被替换），循环直到当前文件的结果落定。
+  while (durationProbe !== null) {
+    const pending = durationProbe
+    const seconds = await pending
+    if (durationProbe === pending) {
+      durationSeconds.value = seconds
+      durationProbe = null
+      probingDuration.value = false
+    }
   }
   const invalid = validate(selectedFile.value)
   if (invalid) {
@@ -152,6 +194,15 @@ onBeforeUnmount(() => {
           <span v-if="selectedName" class="vision-detect__filename">
             {{ selectedName }}
           </span>
+          <p v-if="probingDuration" class="vision-detect__hint vision-detect__hint--block">
+            正在读取视频元数据…
+          </p>
+          <p
+            v-else-if="durationSeconds !== null"
+            class="vision-detect__hint vision-detect__hint--block"
+          >
+            视频时长约 {{ Math.round(durationSeconds) }} 秒
+          </p>
         </el-form-item>
 
         <el-form-item label="置信度">
@@ -163,6 +214,9 @@ onBeforeUnmount(() => {
             class="vision-detect__slider"
           />
           <span class="vision-detect__value">{{ confThreshold.toFixed(2) }}</span>
+          <p class="vision-detect__hint vision-detect__hint--block">
+            事件规则要求 person ≥ 0.6；低于阈值的框仍可显示，但不会产生事件。
+          </p>
         </el-form-item>
 
         <el-form-item label="抽帧策略">
@@ -300,6 +354,12 @@ onBeforeUnmount(() => {
   margin: 0;
   color: #94a3b8;
   font-size: 13px;
+}
+
+/* 表单行内提示独占一行，避免与输入控件挤在同一行。 */
+.vision-detect__hint--block {
+  flex-basis: 100%;
+  margin-top: 4px;
 }
 
 .vision-detect__alert {
