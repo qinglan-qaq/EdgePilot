@@ -325,11 +325,16 @@ function payloadText(event: EventItem): string {
                   ? '快照已清理'
                   : snapshots.state(selected.id) === 'forbidden'
                     ? '无权限查看快照'
-                    : '快照加载中…' }}
+                    : snapshots.state(selected.id) === 'error'
+                      ? '快照加载失败'
+                      : '快照加载中…' }}
               </span>
             </template>
             <span v-else class="events-page__muted">无快照</span>
-            <code v-if="selected.snapshot_path" class="events-page__code">
+            <code
+              v-if="selected.has_snapshot && selected.snapshot_path"
+              class="events-page__code"
+            >
               {{ selected.snapshot_path }}
             </code>
           </dd>

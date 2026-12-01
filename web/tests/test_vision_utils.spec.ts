@@ -207,6 +207,29 @@ describe('事件深链与 payload 解析', () => {
       .toEqual({ task_uid: 't1', frame: 7, t: 280 })
   })
 
+  it('空字符串时间戳不当作 0，按 frame 回退', () => {
+    const frames = [
+      { frame_id: 0, timestamp_ms: 0, detections: [{ detection_id: '0-0' }] },
+      { frame_id: 7, timestamp_ms: 280, detections: [{ detection_id: '7-0' }] },
+    ]
+    expect(resolveEventJump({ t: '' }, frames)).toBeNull()
+    expect(resolveEventJump({ t: '  ' }, frames)).toBeNull()
+    expect(resolveEventJump({ t: '', frame: '7' }, frames)).toEqual({
+      timestampMs: 280,
+      detectionId: '7-0',
+    })
+    expect(
+      eventTaskQuery({
+        payload: {
+          source: 'video_upload',
+          task_uid: 't1',
+          frame_id: '',
+          timestamp_ms: '',
+        },
+      }),
+    ).toEqual({ task_uid: 't1', frame: null, t: null })
+  })
+
   it('优先按 t 定位，缺失时按 frame 反查', () => {
     const frames = [
       { frame_id: 0, timestamp_ms: 0, detections: [{ detection_id: '0-0' }] },

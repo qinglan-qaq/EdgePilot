@@ -163,6 +163,10 @@ export interface EventTaskTarget {
 }
 
 function finiteNumber(value: unknown): number | null {
+  // 空串经 Number('') 会变成 0，必须提前排除，避免 ?t= 被当成首帧定位。
+  if (typeof value === 'string' && value.trim() === '') {
+    return null
+  }
   const parsed = typeof value === 'string' ? Number(value) : value
   return typeof parsed === 'number' && Number.isFinite(parsed) ? parsed : null
 }

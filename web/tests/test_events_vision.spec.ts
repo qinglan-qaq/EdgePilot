@@ -102,6 +102,27 @@ describe('事件中心视觉接入', () => {
     expect(wrapper.text()).toContain('快照已清理')
   })
 
+  it('快照请求失败显示加载失败而不是加载中', async () => {
+    vi.mocked(getEventSnapshot).mockRejectedValueOnce(new Error('boom'))
+    const { wrapper } = await mountEvents()
+    await wrapper.find('[data-test="events-table"] tbody tr').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('快照加载失败')
+    expect(wrapper.text()).not.toContain('快照加载中')
+  })
+
+  it('无快照时不显示快照路径文本', async () => {
+    vi.mocked(platformApiExtra.events).mockResolvedValue({
+      items: [{ ...EVENT, has_snapshot: false }],
+      total: 1,
+    } as never)
+    const { wrapper } = await mountEvents()
+    await wrapper.find('[data-test="events-table"] tbody tr').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('无快照')
+    expect(wrapper.text()).not.toContain('jobs/u1/evidence/frame-00000138.jpg')
+  })
+
   it('缺 frame/t 时只带 task_uid', async () => {
     vi.mocked(platformApiExtra.events).mockResolvedValue({
       items: [

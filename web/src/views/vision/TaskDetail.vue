@@ -178,7 +178,22 @@ function handleDetectionSeek(timestampMs: number): void {
   playerRef.value?.seek(timestampMs / 1000)
 }
 
-/** 点击事件行定位到对应帧，并选中该帧首个检测；无时间/帧时不打扰播放器。 */
+/** 目标时间戳是否早于首帧或晚于末帧；无帧时视为窗口内。 */
+function isTimestampOutsideWindow(timestampMs: number): boolean {
+  const frames = store.frames
+  if (frames.length === 0) {
+    return false
+  }
+  return (
+    timestampMs < frames[0].timestamp_ms ||
+    timestampMs > frames[frames.length - 1].timestamp_ms
+  )
+}
+
+/**
+ * 点击事件行定位到对应帧，并选中该帧首个检测；无时间/帧时不打扰播放器。
+ * 目标时间戳超出已加载帧窗口时仍 seek，但不选中窗口边缘的错误检测。
+ */
 function jumpToEvent(event: { payload: Record<string, unknown> | null }): void {
   const payload = event.payload ?? {}
   const target = resolveEventJump(
@@ -189,7 +204,9 @@ function jumpToEvent(event: { payload: Record<string, unknown> | null }): void {
     return
   }
   playerRef.value?.seek(target.timestampMs / 1000)
-  selectedDetectionId.value = target.detectionId
+  selectedDetectionId.value = isTimestampOutsideWindow(target.timestampMs)
+    ? null
+    : target.detectionId
 }
 
 /**
@@ -207,7 +224,7 @@ function isTargetOutsideWindow(): boolean {
   if (typeof tRaw === 'string' && tRaw.trim() !== '') {
     const ms = Number(tRaw)
     if (Number.isFinite(ms)) {
-      return ms < frames[0].timestamp_ms || ms > frames[frames.length - 1].timestamp_ms
+      return isTimestampOutsideWindow(ms)
     }
   }
   const frameRaw = route.query.frame
@@ -500,6 +517,19 @@ onBeforeUnmount(() => {
               <h3 class="task-detail__panel-title">识别汇总</h3>
             </template>
 
+            <el-descriptions class="task-detail__trace" :column="1" size="small">
+              <el-descriptions-item label="视觉 Trace">
+                <router-link
+                  v-if="task.trace_id"
+                  class="task-detail__mono task-detail__trace-link"
+                  :to="`/observability/traces/${task.trace_id}`"
+                >
+                  {{ task.trace_id }}
+                </router-link>
+                <span v-else class="task-detail__mono">—</span>
+              </el-descriptions-item>
+            </el-descriptions>
+
             <template v-if="result">
               <el-descriptions :column="1" size="small">
                 <el-descriptions-item label="处理帧数">
@@ -522,16 +552,6 @@ onBeforeUnmount(() => {
                 </el-descriptions-item>
                 <el-descriptions-item label="Agent 错误">
                   {{ result.agent_error ?? '—' }}
-                </el-descriptions-item>
-                <el-descriptions-item label="视觉 Trace">
-                  <router-link
-                    v-if="task.trace_id"
-                    class="task-detail__mono task-detail__trace-link"
-                    :to="`/observability/traces/${task.trace_id}`"
-                  >
-                    {{ task.trace_id }}
-                  </router-link>
-                  <span v-else class="task-detail__mono">—</span>
                 </el-descriptions-item>
                 <el-descriptions-item label="Trace ID">
                   <router-link
@@ -774,6 +794,10 @@ onBeforeUnmount(() => {
   color: #2563eb;
   font-size: 13px;
   text-decoration: none;
+}
+
+.task-detail__trace {
+  margin-bottom: 8px;
 }
 
 .task-detail__trace-link {

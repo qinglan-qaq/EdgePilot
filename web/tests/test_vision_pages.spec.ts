@@ -651,7 +651,7 @@ describe('识别记录页', () => {
     expect(text).toContain('31.0 秒')
   })
 
-  it('admin 可以删除，viewer 看不到删除按钮', async () => {
+  it('admin 可以删除，viewer/operator 看不到删除按钮', async () => {
     authState.role = 'admin'
     vi.mocked(visionApi.tasks).mockResolvedValue(
       makeTasksResponse([makeTaskRow()]) as never,
@@ -675,6 +675,10 @@ describe('识别记录页', () => {
     authState.role = 'viewer'
     const viewerWrapper = await mountPage(Records, '/vision/records')
     expect(viewerWrapper.find('[data-test="delete-task"]').exists()).toBe(false)
+
+    authState.role = 'operator'
+    const operatorWrapper = await mountPage(Records, '/vision/records')
+    expect(operatorWrapper.find('[data-test="delete-task"]').exists()).toBe(false)
   })
 
   it('失败原因为空时回退 error_code，耗时缺失显示 —', async () => {
@@ -922,6 +926,23 @@ describe('任务详情页（Task 23）', () => {
     expect(wrapper.text()).toContain('"evidence"')
   })
 
+  it('artifact 校验失败时仍展示视觉 Trace 链接', async () => {
+    vi.mocked(visionApi.task).mockResolvedValue({
+      ...TASK_DETAIL,
+      status: 'failed',
+      result: null,
+      error_code: 'artifact_sha256_mismatch',
+      trace_id: 'f'.repeat(32),
+    } as never)
+    const wrapper = await mountPage(TaskDetail, '/vision/records/task-1')
+    await flushPromises()
+
+    expect(
+      wrapper.find(`a[href="/observability/traces/${'f'.repeat(32)}"]`).exists(),
+    ).toBe(true)
+    expect(wrapper.text()).toContain('暂无识别结果')
+  })
+
   it('带 ?t= 时只 seek 一次', async () => {
     seekSpy.mockClear()
     const wrapper = await mountPage(
@@ -1041,6 +1062,51 @@ describe('任务详情页（Task 23）', () => {
 
     await wrapper.find('[data-test="event-row"]').trigger('click')
     expect(seekSpy).not.toHaveBeenCalled()
+    expect(
+      wrapper.find('[data-test="detection-panel"]').attributes('data-selected'),
+    ).toBe('')
+  })
+
+  it('事件时间戳超出已加载帧窗口时仍 seek 但不选中检测', async () => {
+    seekSpy.mockClear()
+    const outside = {
+      ...EVENT_ROW,
+      payload: { task_uid: 'task-1', timestamp_ms: 5000 },
+    }
+    vi.mocked(visionApi.events).mockResolvedValue({
+      items: [outside],
+      total: 1,
+    } as never)
+    vi.mocked(visionApi.results).mockResolvedValue({
+      ...TASK_RESULTS,
+      query: { ...TASK_RESULTS.query, total: 2 },
+      frames: [
+        TASK_RESULTS.frames[0],
+        {
+          frame_id: 200,
+          timestamp_ms: 1000,
+          inference_ms: 42,
+          evidence: 'evidence/frame-00000200.jpg',
+          detections: [
+            {
+              detection_id: '200-0',
+              class_id: 0,
+              class_name: 'person',
+              confidence: 0.9,
+              bbox: { x1: 10, y1: 10, x2: 50, y2: 90 },
+            },
+          ],
+        },
+      ],
+    } as never)
+    const wrapper = await mountPage(TaskDetail, '/vision/records/task-1', {
+      VisionPlayer: VisionPlayerStub,
+      DetectionPanel: DetectionPanelStub,
+    })
+    await flushPromises()
+
+    await wrapper.find('[data-test="event-row"]').trigger('click')
+    expect(seekSpy).toHaveBeenCalledWith(5)
     expect(
       wrapper.find('[data-test="detection-panel"]').attributes('data-selected'),
     ).toBe('')
