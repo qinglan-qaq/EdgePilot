@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 
 import { ApiError } from '@/api/http'
 import { platformApiExtra, type EventItem } from '@/api/platform'
@@ -8,7 +9,9 @@ import PageHeader from '@/components/common/PageHeader.vue'
 import Panel from '@/components/common/Panel.vue'
 import ReadoutStrip from '@/components/common/ReadoutStrip.vue'
 import type { ReadoutItem } from '@/components/common/readout'
+import { useEventSnapshots } from '@/composables/useEventSnapshots'
 import { formatDateTime } from '@/utils/datetime'
+import { eventTaskQuery } from '@/utils/vision'
 
 const TYPE_LABELS: Record<string, string> = {
   'vision.detection': '视觉检测',
@@ -43,6 +46,20 @@ const severityFilter = ref('')
 const statusFilter = ref('')
 const selected = ref<EventItem | null>(null)
 const drawerVisible = ref(false)
+
+const router = useRouter()
+const snapshots = useEventSnapshots()
+/** 只有上传视频事件且带 task_uid 时才有跳转目标。 */
+const jumpTarget = computed(() =>
+  selected.value ? eventTaskQuery(selected.value) : null,
+)
+
+// 抽屉打开且事件确有快照时才发起请求，避免列表页批量下载。
+watch([() => selected.value?.id, () => drawerVisible.value], ([, visible]) => {
+  if (visible && selected.value?.has_snapshot) {
+    snapshots.ensure(selected.value.id, true)
+  }
+})
 
 function errorToMessage(value: unknown): string {
   if (value instanceof ApiError) {
@@ -101,6 +118,22 @@ function handlePageChange(next: number): void {
 function openDetail(row: EventItem): void {
   selected.value = row
   drawerVisible.value = true
+}
+
+/** 跳回视觉任务详情；缺 frame/t 时只带 task_uid，交给详情页自行定位。 */
+function jumpToTask(): void {
+  const target = jumpTarget.value
+  if (!target) {
+    return
+  }
+  void router.push({
+    name: 'vision-task-detail',
+    params: { taskUid: target.task_uid },
+    query: {
+      ...(target.frame !== null ? { frame: String(target.frame) } : {}),
+      ...(target.t !== null ? { t: String(target.t) } : {}),
+    },
+  })
 }
 
 const readouts = computed<ReadoutItem[]>(() => {
@@ -278,9 +311,41 @@ function payloadText(event: EventItem): string {
           <dd>{{ selected.track_id ?? '—' }}</dd>
           <dt>边界框</dt>
           <dd class="ep-num">{{ bboxText(selected) }}</dd>
-          <dt>快照路径</dt>
-          <dd><code class="events-page__code">{{ selected.snapshot_path ?? '未落盘' }}</code></dd>
+          <dt>快照</dt>
+          <dd>
+            <template v-if="selected.has_snapshot">
+              <img
+                v-if="snapshots.state(selected.id) === 'ready'"
+                class="events-page__snapshot"
+                :src="snapshots.url(selected.id) ?? ''"
+                alt="事件快照"
+              />
+              <span v-else class="events-page__muted">
+                {{ snapshots.state(selected.id) === 'missing'
+                  ? '快照已清理'
+                  : snapshots.state(selected.id) === 'forbidden'
+                    ? '无权限查看快照'
+                    : '快照加载中…' }}
+              </span>
+            </template>
+            <span v-else class="events-page__muted">无快照</span>
+            <code v-if="selected.snapshot_path" class="events-page__code">
+              {{ selected.snapshot_path }}
+            </code>
+          </dd>
         </dl>
+
+        <el-button
+          v-if="jumpTarget"
+          class="events-page__jump"
+          type="primary"
+          plain
+          size="small"
+          data-test="view-vision-task"
+          @click="jumpToTask"
+        >
+          查看视觉任务
+        </el-button>
 
         <h4 class="events-page__payload-title">payload</h4>
         <pre class="events-page__payload">{{ payloadText(selected) }}</pre>
@@ -350,6 +415,18 @@ function payloadText(event: EventItem): string {
   color: var(--ep-ink-2);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: var(--ep-text-xs);
+}
+
+.events-page__snapshot {
+  display: block;
+  max-width: 100%;
+  max-height: 240px;
+  margin: 6px 0;
+  border-radius: 4px;
+}
+
+.events-page__jump {
+  margin: 12px 0;
 }
 
 .events-page__payload-title {
