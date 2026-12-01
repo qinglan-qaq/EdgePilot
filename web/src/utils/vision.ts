@@ -148,3 +148,110 @@ export function filterDetections<T extends FilterableDetection>(
       (className === undefined || detection.class_name === className),
   )
 }
+
+/** 事件是否由上传视频产生；只有这类事件能跳回视觉任务。 */
+export function isUploadEvent(
+  payload: Record<string, unknown> | null | undefined,
+): boolean {
+  return payload?.source === 'video_upload'
+}
+
+export interface EventTaskTarget {
+  task_uid: string
+  frame: number | null
+  t: number | null
+}
+
+function finiteNumber(value: unknown): number | null {
+  const parsed = typeof value === 'string' ? Number(value) : value
+  return typeof parsed === 'number' && Number.isFinite(parsed) ? parsed : null
+}
+
+/** 从事件 payload 提取视觉任务深链参数；缺失或类型不符返回 null。 */
+export function eventTaskQuery(event: {
+  payload: Record<string, unknown> | null
+}): EventTaskTarget | null {
+  const payload = event.payload
+  if (!isUploadEvent(payload)) {
+    return null
+  }
+  const uid = payload?.task_uid
+  if (typeof uid !== 'string' || uid.trim() === '') {
+    return null
+  }
+  return {
+    task_uid: uid,
+    frame: finiteNumber(payload?.frame_id),
+    t: finiteNumber(payload?.timestamp_ms),
+  }
+}
+
+export interface JumpTarget {
+  timestampMs: number
+  detectionId: string | null
+}
+
+/** 解析深链目标：优先 t，其次 frame；无效输入返回 null，不伪造目标。 */
+export function resolveEventJump(
+  query: Record<string, unknown>,
+  frames: readonly {
+    frame_id: number
+    timestamp_ms: number
+    detections?: readonly { detection_id: string }[]
+  }[],
+): JumpTarget | null {
+  const t = finiteNumber(query.t)
+  if (t !== null && t >= 0) {
+    const frame = findFrameAt(frames, t)
+    return {
+      timestampMs: t,
+      detectionId: frame?.detections?.[0]?.detection_id ?? null,
+    }
+  }
+  const frameId = finiteNumber(query.frame)
+  if (frameId === null) {
+    return null
+  }
+  const frame = frames.find((item) => item.frame_id === frameId)
+  if (!frame) {
+    return null
+  }
+  return {
+    timestampMs: frame.timestamp_ms,
+    detectionId: frame.detections?.[0]?.detection_id ?? null,
+  }
+}
+
+/** 读取本地视频时长（秒）；元数据超时/失败返回 null，由后端兜底。 */
+export function readVideoDuration(file: File, timeoutMs = 3000): Promise<number | null> {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(file)
+    const video = document.createElement('video')
+    let settled = false
+
+    const finish = (value: number | null) => {
+      if (settled) {
+        return
+      }
+      settled = true
+      video.onloadedmetadata = null
+      video.onerror = null
+      video.removeAttribute('src')
+      video.load()
+      URL.revokeObjectURL(url)
+      resolve(value)
+    }
+
+    const timer = setTimeout(() => finish(null), timeoutMs)
+    video.preload = 'metadata'
+    video.onloadedmetadata = () => {
+      clearTimeout(timer)
+      finish(Number.isFinite(video.duration) ? video.duration : null)
+    }
+    video.onerror = () => {
+      clearTimeout(timer)
+      finish(null)
+    }
+    video.src = url
+  })
+}

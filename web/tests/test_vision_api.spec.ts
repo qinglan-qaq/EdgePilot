@@ -4,6 +4,7 @@ vi.mock('@/api/http', () => ({
   api: {
     get: vi.fn(),
     post: vi.fn(),
+    delete: vi.fn(),
   },
 }))
 
@@ -14,6 +15,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   vi.mocked(api.get).mockResolvedValue({} as never)
   vi.mocked(api.post).mockResolvedValue({} as never)
+  vi.mocked(api.delete).mockResolvedValue({} as never)
 })
 
 function firstGet() {
@@ -91,5 +93,19 @@ describe('visionApi 路由映射（Task 20）', () => {
     const call = firstPost()
     expect(call?.[0]).toBe('/vision/tasks')
     expect(call?.[1]).toBe(form)
+  })
+})
+
+describe('visionApi 删除与事件快照', () => {
+  it('DELETE 使用任务路径', async () => {
+    await visionApi.deleteTask('task-1')
+    expect(api.delete).toHaveBeenCalledWith('/vision/tasks/task-1')
+  })
+
+  it('事件快照走 blob 请求', async () => {
+    const { getEventSnapshot } = await import('@/api/events')
+    vi.mocked(api.get).mockResolvedValue(new Blob(['x']) as never)
+    await getEventSnapshot(9)
+    expect(api.get).toHaveBeenCalledWith('/events/9/snapshot', { responseType: 'blob' })
   })
 })

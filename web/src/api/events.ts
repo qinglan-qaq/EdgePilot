@@ -25,3 +25,13 @@ export interface EventDetail {
 export function getEvent(id: number): Promise<EventDetail> {
   return api.get<EventDetail>(`/events/${encodeURIComponent(String(id))}`)
 }
+
+/**
+ * 读取事件快照；必须带 JWT，因此走 API 客户端而不是 <img src>。
+ * 404 表示无快照或已清理，由调用方映射文案。
+ */
+export function getEventSnapshot(eventId: number): Promise<Blob> {
+  return api.get<Blob>(`/events/${encodeURIComponent(String(eventId))}/snapshot`, {
+    responseType: 'blob',
+  })
+}

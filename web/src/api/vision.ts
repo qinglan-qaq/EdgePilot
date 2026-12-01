@@ -31,6 +31,7 @@ export interface VisionFrame {
   timestamp_ms: number
   inference_ms?: number | null
   detections: VisionDetection[]
+  evidence?: string | null
 }
 
 /** 任务状态的终态集合；其余状态继续轮询。 */
@@ -71,6 +72,7 @@ export interface VisionTask {
   error_message: string | null
   created_at: string | null
   finished_at: string | null
+  trace_id: string | null
 }
 
 /** 任务结果行：联动、Agent 研判与 artifact 元数据。 */
@@ -193,6 +195,8 @@ export interface VisionEvent {
   bbox: Record<string, number> | null
   payload: Record<string, unknown> | null
   dedup_key: string
+  snapshot_path: string | null
+  has_snapshot: boolean
 }
 
 /** GET /vision/tasks/{uid}/events 的分页响应。 */
@@ -264,6 +268,15 @@ export interface VisionModelsResponse {
 export interface VisionCreateTaskResult {
   task: VisionTask
   deduplicated: boolean
+}
+
+/** DELETE /vision/tasks/{uid} 的响应：文件删除结果与摘要保留标记。 */
+export interface VisionDeleteResult {
+  task_uid: string
+  deleted_files: number
+  already_purged: boolean
+  purged_at: string | null
+  audit_action: string
 }
 
 function taskPath(taskUid: string): string {
@@ -341,6 +354,11 @@ export const visionApi = {
   /** 对任务的最新事件发起 Agent 研判。 */
   analyze(taskUid: string): Promise<Record<string, unknown>> {
     return api.post<Record<string, unknown>>(`${taskPath(taskUid)}/analyze`)
+  },
+
+  /** 删除任务文件并保留摘要；仅 admin。 */
+  deleteTask(taskUid: string): Promise<VisionDeleteResult> {
+    return api.delete<VisionDeleteResult>(taskPath(taskUid))
   },
 
   /** 对指定事件发起 Agent 研判。 */

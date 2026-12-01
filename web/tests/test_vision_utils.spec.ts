@@ -1,9 +1,13 @@
-import { describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
+  eventTaskQuery,
   filterDetections,
   findFrameAt,
   fitVideoRect,
+  isUploadEvent,
+  readVideoDuration,
+  resolveEventJump,
   scaleBBox,
 } from '../src/utils/vision'
 
@@ -190,5 +194,143 @@ describe('filterDetections', () => {
   it('空帧或空检测返回空数组，不构造假目标', () => {
     expect(filterDetections(makeFrame(), 0.5)).toEqual([])
     expect(filterDetections(makeFrame(), 0.5, 'person')).toEqual([])
+  })
+})
+
+describe('事件深链与 payload 解析', () => {
+  it('只识别 video_upload 且 task_uid 有效的事件', () => {
+    expect(isUploadEvent({ source: 'video_upload', task_uid: 't1' })).toBe(true)
+    expect(isUploadEvent({ source: 'mqtt', task_uid: 't1' })).toBe(false)
+    expect(isUploadEvent(null)).toBe(false)
+    expect(eventTaskQuery({ payload: { source: 'video_upload' } })).toBeNull()
+    expect(eventTaskQuery({ payload: { source: 'video_upload', task_uid: 't1', frame_id: 7, timestamp_ms: 280 } }))
+      .toEqual({ task_uid: 't1', frame: 7, t: 280 })
+  })
+
+  it('优先按 t 定位，缺失时按 frame 反查', () => {
+    const frames = [
+      { frame_id: 0, timestamp_ms: 0, detections: [{ detection_id: '0-0' }] },
+      { frame_id: 7, timestamp_ms: 280, detections: [{ detection_id: '7-0' }, { detection_id: '7-1' }] },
+    ]
+    expect(resolveEventJump({ t: '280' }, frames)).toEqual({
+      timestampMs: 280,
+      detectionId: '7-0',
+    })
+    expect(resolveEventJump({ frame: '7' }, frames)).toEqual({
+      timestampMs: 280,
+      detectionId: '7-0',
+    })
+    expect(resolveEventJump({ t: 'abc' }, frames)).toBeNull()
+    expect(resolveEventJump({}, frames)).toBeNull()
+  })
+})
+
+describe('resolveEventJump 边界', () => {
+  const frames = [
+    { frame_id: 0, timestamp_ms: 0, detections: [{ detection_id: '0-0' }] },
+    { frame_id: 7, timestamp_ms: 280, detections: [] },
+  ]
+
+  it('t=0 命中首帧；负 t 与非法 t 视为无目标', () => {
+    expect(resolveEventJump({ t: 0 }, frames)).toEqual({
+      timestampMs: 0,
+      detectionId: '0-0',
+    })
+    expect(resolveEventJump({ t: -1 }, frames)).toBeNull()
+    expect(resolveEventJump({ t: 'abc' }, frames)).toBeNull()
+  })
+
+  it('frame 命中但无检测时 detectionId 为 null', () => {
+    expect(resolveEventJump({ frame: 7 }, frames)).toEqual({
+      timestampMs: 280,
+      detectionId: null,
+    })
+  })
+
+  it('t 有效但没有帧时仍返回定位点；未知 frame 返回 null', () => {
+    expect(resolveEventJump({ t: 100 }, [])).toEqual({
+      timestampMs: 100,
+      detectionId: null,
+    })
+    expect(resolveEventJump({ frame: 99 }, frames)).toBeNull()
+  })
+})
+
+describe('readVideoDuration', () => {
+  const createObjectURL = vi.fn(() => 'blob:video')
+  const revokeObjectURL = vi.fn()
+
+  beforeEach(() => {
+    Object.defineProperty(URL, 'createObjectURL', {
+      value: createObjectURL,
+      configurable: true,
+    })
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      value: revokeObjectURL,
+      configurable: true,
+    })
+    createObjectURL.mockClear()
+    revokeObjectURL.mockClear()
+  })
+
+  function installVideo(duration: number, fail = false) {
+    const video = {
+      preload: '',
+      duration,
+      onloadedmetadata: null as null | (() => void),
+      onerror: null as null | (() => void),
+      removeAttribute: vi.fn(),
+      load: vi.fn(),
+    }
+    Object.defineProperty(video, 'src', {
+      configurable: true,
+      set() {
+        queueMicrotask(() => {
+          if (fail) {
+            video.onerror?.()
+          } else {
+            video.onloadedmetadata?.()
+          }
+        })
+      },
+    })
+    const spy = vi
+      .spyOn(document, 'createElement')
+      .mockReturnValue(video as unknown as HTMLElement)
+    return { video, spy }
+  }
+
+  it('读到时长并回收 objectURL', async () => {
+    const { spy } = installVideo(12.5)
+    await expect(readVideoDuration(new File(['x'], 'a.mp4'))).resolves.toBeCloseTo(12.5)
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:video')
+    spy.mockRestore()
+  })
+
+  it('元数据错误返回 null', async () => {
+    const { spy } = installVideo(0, true)
+    await expect(readVideoDuration(new File(['x'], 'a.mp4'))).resolves.toBeNull()
+    spy.mockRestore()
+  })
+
+  it('超时返回 null 并回收', async () => {
+    vi.useFakeTimers()
+    const video = {
+      preload: '',
+      duration: Number.NaN,
+      onloadedmetadata: null,
+      onerror: null,
+      removeAttribute: vi.fn(),
+      load: vi.fn(),
+    }
+    const spy = vi
+      .spyOn(document, 'createElement')
+      .mockReturnValue(video as unknown as HTMLElement)
+    const promise = readVideoDuration(new File(['x'], 'a.mp4'), 3000)
+    await vi.advanceTimersByTimeAsync(3000)
+    await expect(promise).resolves.toBeNull()
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:video')
+    spy.mockRestore()
+    vi.useRealTimers()
   })
 })
