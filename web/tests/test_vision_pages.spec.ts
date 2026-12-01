@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
-import ElementPlus from 'element-plus'
+import ElementPlus, { ElMessage, ElMessageBox } from 'element-plus'
 import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter, type Router } from 'vue-router'
 import type { Component } from 'vue'
@@ -29,6 +29,7 @@ vi.mock('@/api/vision', () => ({
     events: vi.fn(),
     analyze: vi.fn(),
     analyzeEvent: vi.fn(),
+    deleteTask: vi.fn(),
   },
 }))
 
@@ -329,6 +330,23 @@ beforeEach(() => {
   vi.mocked(visionApi.trigger).mockResolvedValue({} as never)
   vi.mocked(visionApi.analyze).mockResolvedValue({} as never)
   vi.mocked(visionApi.analyzeEvent).mockResolvedValue({} as never)
+  vi.mocked(visionApi.deleteTask).mockResolvedValue({
+    task_uid: 'task-1',
+    deleted_files: 3,
+    already_purged: false,
+    purged_at: '2026-12-01T00:00:00+00:00',
+    audit_action: 'vision.cleanup',
+  })
+
+  // jsdom 不实现 objectURL 静态方法；只补静态桩，不替换 URL 构造器（路由/深链仍用真实 URL）。
+  Object.defineProperty(URL, 'createObjectURL', {
+    value: vi.fn(() => 'blob:thumb'),
+    configurable: true,
+  })
+  Object.defineProperty(URL, 'revokeObjectURL', {
+    value: vi.fn(),
+    configurable: true,
+  })
 
   // 页面如果挂载播放器，jsdom 不实现 canvas 与 rAF；这里提供最小桩，
   // 让页面级测试聚焦路由/角色/空态，而不是重复播放器绘制细节。
@@ -557,6 +575,116 @@ describe('识别记录页', () => {
     expect(visionApi.tasks).toHaveBeenLastCalledWith(
       expect.objectContaining({ page: 1, size: 20, q: 'gate' }),
     )
+  })
+
+  it('展示失败原因与处理耗时', async () => {
+    vi.mocked(visionApi.tasks).mockResolvedValue({
+      items: [
+        {
+          ...makeTaskRow(),
+          status: 'failed',
+          error_code: 'inference_failed',
+          error_message: '推理失败: GPU oom',
+          created_at: '2026-12-01T00:00:00+00:00',
+          finished_at: '2026-12-01T00:00:31+00:00',
+        },
+      ],
+      total: 1,
+    } as never)
+    const wrapper = await mountPage(Records, '/vision/records')
+    const text = wrapper.text()
+    expect(text).toContain('推理失败: GPU oom')
+    expect(text).toContain('31.0 秒')
+  })
+
+  it('admin 可以删除，viewer 看不到删除按钮', async () => {
+    authState.role = 'admin'
+    vi.mocked(visionApi.tasks).mockResolvedValue(
+      makeTasksResponse([makeTaskRow()]) as never,
+    )
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    vi.mocked(visionApi.deleteTask).mockResolvedValue({
+      task_uid: 'task-1',
+      deleted_files: 3,
+      already_purged: false,
+      purged_at: '2026-12-01T00:00:00+00:00',
+      audit_action: 'vision.cleanup',
+    })
+    const wrapper = await mountPage(Records, '/vision/records')
+    const button = wrapper.find('[data-test="delete-task"]')
+    expect(button.exists()).toBe(true)
+    await button.trigger('click')
+    await flushPromises()
+    expect(confirm).toHaveBeenCalled()
+    expect(visionApi.deleteTask).toHaveBeenCalledWith('task-1')
+
+    authState.role = 'viewer'
+    const viewerWrapper = await mountPage(Records, '/vision/records')
+    expect(viewerWrapper.find('[data-test="delete-task"]').exists()).toBe(false)
+  })
+
+  it('失败原因为空时回退 error_code，耗时缺失显示 —', async () => {
+    vi.mocked(visionApi.tasks).mockResolvedValue({
+      items: [
+        {
+          ...makeTaskRow(),
+          status: 'failed',
+          error_code: 'inference_failed',
+          error_message: null,
+          created_at: '2026-12-01T00:00:00+00:00',
+          finished_at: null,
+        },
+      ],
+      total: 1,
+    } as never)
+    const wrapper = await mountPage(Records, '/vision/records')
+    expect(wrapper.text()).toContain('inference_failed')
+    expect(wrapper.text()).toContain('—')
+  })
+
+  it('删除 409 显示运行中提示', async () => {
+    authState.role = 'admin'
+    vi.mocked(visionApi.tasks).mockResolvedValue(
+      makeTasksResponse([makeTaskRow()]) as never,
+    )
+    vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    const errorSpy = vi.spyOn(ElMessage, 'error').mockImplementation(() => undefined as never)
+    vi.mocked(visionApi.deleteTask).mockRejectedValueOnce(
+      new ApiError(409, 409, '任务运行中，请先取消'),
+    )
+    const wrapper = await mountPage(Records, '/vision/records')
+    await wrapper.find('[data-test="delete-task"]').trigger('click')
+    await flushPromises()
+    expect(errorSpy).toHaveBeenCalledWith('任务运行中，请先取消')
+  })
+
+  it('删除请求未完成时重复点击只发一次', async () => {
+    authState.role = 'admin'
+    vi.mocked(visionApi.tasks).mockResolvedValue(
+      makeTasksResponse([makeTaskRow()]) as never,
+    )
+    vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    let resolveDelete!: (value: unknown) => void
+    vi.mocked(visionApi.deleteTask).mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveDelete = resolve
+      }) as never,
+    )
+    const wrapper = await mountPage(Records, '/vision/records')
+    const button = wrapper.find('[data-test="delete-task"]')
+    await button.trigger('click')
+    await flushPromises()
+    await button.trigger('click')
+    await flushPromises()
+    expect(visionApi.deleteTask).toHaveBeenCalledTimes(1)
+    resolveDelete({
+      task_uid: 'task-1',
+      deleted_files: 1,
+      already_purged: false,
+      purged_at: null,
+      audit_action: 'vision.cleanup',
+    })
+    await flushPromises()
   })
 })
 

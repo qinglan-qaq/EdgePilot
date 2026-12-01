@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { ElMessage, ElMessageBox } from 'element-plus'
 
 import { ApiError } from '@/api/http'
 import { visionApi, type VisionTask, type VisionTaskListParams } from '@/api/vision'
 import AsyncState from '@/components/common/AsyncState.vue'
 import PageHeader from '@/components/common/PageHeader.vue'
+import { useAuthStore } from '@/stores/auth'
 import { formatDateTime } from '@/utils/datetime'
 import { formatDurationMs } from '@/utils/status'
 
@@ -49,6 +51,9 @@ function errorToMessage(value: unknown): string {
 }
 
 const router = useRouter()
+const auth = useAuthStore()
+const isAdmin = computed(() => auth.role === 'admin')
+const deletingUid = ref<string | null>(null)
 
 const items = ref<VisionTask[]>([])
 const total = ref(0)
@@ -154,9 +159,14 @@ function statusTagType(value: string): StatusTagType {
 
 /** el-table 的行插槽类型是 DefaultRow（索引签名），这里只声明用到的字段。 */
 interface TaskRowLike {
+  task_uid?: string
   processed_frames?: number | null
   detection_count?: number
   video_duration_ms?: number | null
+  error_code?: string | null
+  error_message?: string | null
+  created_at?: string | null
+  finished_at?: string | null
 }
 
 function framesText(task: TaskRowLike): string {
@@ -170,6 +180,71 @@ function durationText(task: TaskRowLike): string {
   return task.video_duration_ms === null || task.video_duration_ms === undefined
     ? '—'
     : formatDurationMs(task.video_duration_ms)
+}
+
+/** 失败原因优先展示后端文案，缺失时回退 error_code，成功任务显示「—」。 */
+function failureText(row: TaskRowLike): string {
+  return row.error_message?.trim() || row.error_code || '—'
+}
+
+/** 处理耗时 = finished_at - created_at；运行中或时间缺失显示「—」。 */
+function processedDurationText(row: TaskRowLike): string {
+  if (!row.finished_at || !row.created_at) {
+    return '—'
+  }
+  const start = Date.parse(row.created_at)
+  const end = Date.parse(row.finished_at)
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) {
+    return '—'
+  }
+  return formatDurationMs(end - start)
+}
+
+/** 删除错误按状态码给出确定文案，其余沿用后端消息。 */
+function deleteErrorMessage(cause: unknown): string {
+  if (cause instanceof ApiError) {
+    if (cause.status === 409) {
+      return '任务运行中，请先取消'
+    }
+    if (cause.status === 404) {
+      return '任务不存在或已删除'
+    }
+    if (cause.status === 403) {
+      return '无权限'
+    }
+  }
+  const message = errorToMessage(cause)
+  return message.includes('运行中') ? '任务运行中，请先取消' : message
+}
+
+async function handleDelete(row: TaskRowLike): Promise<void> {
+  if (!isAdmin.value || deletingUid.value !== null || !row.task_uid) {
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      '将删除视频、结果文件与截图，保留任务摘要与事件记录。',
+      '删除任务',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+
+  const taskUid = row.task_uid
+  deletingUid.value = taskUid
+  try {
+    const result = await visionApi.deleteTask(taskUid)
+    ElMessage.success(`已删除 ${result.deleted_files} 个文件`)
+    if (items.value.length === 1 && page.value > 1) {
+      page.value -= 1
+    }
+    await load()
+  } catch (cause) {
+    ElMessage.error(deleteErrorMessage(cause))
+  } finally {
+    deletingUid.value = null
+  }
 }
 
 function openTask(task: VisionTask): void {
@@ -258,6 +333,32 @@ onBeforeUnmount(() => {
         <el-table-column label="模型版本" min-width="120">
           <template #default="{ row }">{{ row.model_version ?? '—' }}</template>
         </el-table-column>
+        <el-table-column label="失败原因" min-width="160">
+          <template #default="{ row }">
+            <el-tooltip :content="failureText(row)" placement="top">
+              <span class="vision-records__muted vision-records__ellipsis">
+                {{ failureText(row) }}
+              </span>
+            </el-tooltip>
+          </template>
+        </el-table-column>
+        <el-table-column label="处理耗时" width="110">
+          <template #default="{ row }">{{ processedDurationText(row) }}</template>
+        </el-table-column>
+        <el-table-column v-if="isAdmin" label="操作" width="90">
+          <template #default="{ row }">
+            <el-button
+              link
+              type="danger"
+              size="small"
+              data-test="delete-task"
+              :loading="deletingUid === row.task_uid"
+              @click.stop="handleDelete(row)"
+            >
+              删除
+            </el-button>
+          </template>
+        </el-table-column>
         <el-table-column label="创建时间" width="150">
           <template #default="{ row }">
             <span class="vision-records__muted">{{ formatDateTime(row.created_at) }}</span>
@@ -315,6 +416,13 @@ onBeforeUnmount(() => {
 .vision-records__muted {
   color: var(--ep-ink-3);
   font-size: var(--ep-text-sm);
+}
+
+.vision-records__ellipsis {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .vision-records__pagination {
