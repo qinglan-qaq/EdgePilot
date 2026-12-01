@@ -52,6 +52,7 @@ npx vitest run tests/test_vision_pages.spec.ts
 | `web/tests/test_vision_api.spec.ts` | API 契约 | 修改 |
 | `web/tests/test_vision_utils.spec.ts` | 纯函数 | 修改 |
 | `web/tests/test_event_snapshots.spec.ts` | composable | 新建 |
+| `web/tests/test_event_thumb.spec.ts` | 缩略图组件边界 | 新建 |
 | `web/tests/test_vision_pages.spec.ts` | 页面行为 | 修改 |
 | `web/tests/test_events_vision.spec.ts` | 事件页接入 | 新建 |
 
@@ -1784,6 +1785,455 @@ Expected: 全部通过；构建成功。
 ```bash
 git add README.md README.en.md docs/specs/2026-11-26-edgepilot-vision-delivery.md
 git commit -m "docs(vision): 同步前端接入后的能力与边界"
+```
+
+
+## 边界测试补充（不重复各任务已列用例）
+
+以下用例按接缝追加到对应测试文件；它们补齐各任务 Step 1 未覆盖的边界，不替代已有用例。执行时把这些用例并入对应 Task 的 Step 1，再进入红→绿循环。
+
+### T1. `web/tests/test_vision_utils.spec.ts`
+
+```ts
+describe('resolveEventJump 边界', () => {
+  const frames = [
+    { frame_id: 0, timestamp_ms: 0, detections: [{ detection_id: '0-0' }] },
+    { frame_id: 7, timestamp_ms: 280, detections: [] },
+  ]
+
+  it('t=0 命中首帧；负 t 与非法 t 视为无目标', () => {
+    expect(resolveEventJump({ t: 0 }, frames)).toEqual({
+      timestampMs: 0,
+      detectionId: '0-0',
+    })
+    expect(resolveEventJump({ t: -1 }, frames)).toBeNull()
+    expect(resolveEventJump({ t: 'abc' }, frames)).toBeNull()
+  })
+
+  it('frame 命中但无检测时 detectionId 为 null', () => {
+    expect(resolveEventJump({ frame: 7 }, frames)).toEqual({
+      timestampMs: 280,
+      detectionId: null,
+    })
+  })
+
+  it('t 有效但没有帧时仍返回定位点；未知 frame 返回 null', () => {
+    expect(resolveEventJump({ t: 100 }, [])).toEqual({
+      timestampMs: 100,
+      detectionId: null,
+    })
+    expect(resolveEventJump({ frame: 99 }, frames)).toBeNull()
+  })
+})
+
+describe('readVideoDuration', () => {
+  const createObjectURL = vi.fn(() => 'blob:video')
+  const revokeObjectURL = vi.fn()
+
+  beforeEach(() => {
+    Object.defineProperty(URL, 'createObjectURL', {
+      value: createObjectURL,
+      configurable: true,
+    })
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      value: revokeObjectURL,
+      configurable: true,
+    })
+    createObjectURL.mockClear()
+    revokeObjectURL.mockClear()
+  })
+
+  function installVideo(duration: number, fail = false) {
+    const video = {
+      preload: '',
+      duration,
+      onloadedmetadata: null as null | (() => void),
+      onerror: null as null | (() => void),
+      removeAttribute: vi.fn(),
+      load: vi.fn(),
+    }
+    Object.defineProperty(video, 'src', {
+      configurable: true,
+      set() {
+        queueMicrotask(() => {
+          if (fail) {
+            video.onerror?.()
+          } else {
+            video.onloadedmetadata?.()
+          }
+        })
+      },
+    })
+    const spy = vi
+      .spyOn(document, 'createElement')
+      .mockReturnValue(video as unknown as HTMLElement)
+    return { video, spy }
+  }
+
+  it('读到时长并回收 objectURL', async () => {
+    const { spy } = installVideo(12.5)
+    await expect(readVideoDuration(new File(['x'], 'a.mp4'))).resolves.toBeCloseTo(12.5)
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:video')
+    spy.mockRestore()
+  })
+
+  it('元数据错误返回 null', async () => {
+    const { spy } = installVideo(0, true)
+    await expect(readVideoDuration(new File(['x'], 'a.mp4'))).resolves.toBeNull()
+    spy.mockRestore()
+  })
+
+  it('超时返回 null 并回收', async () => {
+    vi.useFakeTimers()
+    const video = {
+      preload: '',
+      duration: Number.NaN,
+      onloadedmetadata: null,
+      onerror: null,
+      removeAttribute: vi.fn(),
+      load: vi.fn(),
+    }
+    const spy = vi
+      .spyOn(document, 'createElement')
+      .mockReturnValue(video as unknown as HTMLElement)
+    const promise = readVideoDuration(new File(['x'], 'a.mp4'), 3000)
+    await vi.advanceTimersByTimeAsync(3000)
+    await expect(promise).resolves.toBeNull()
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:video')
+    spy.mockRestore()
+    vi.useRealTimers()
+  })
+})
+```
+
+### T2. `web/tests/test_event_snapshots.spec.ts`
+
+```ts
+  it('403 记为 forbidden；enabled=false 不发请求', async () => {
+    vi.mocked(getEventSnapshot).mockRejectedValueOnce(
+      new ApiError(403, 403, 'forbidden'),
+    )
+    const scope = effectScope()
+    const snapshots = scope.run(() => useEventSnapshots())!
+
+    snapshots.ensure(20, false)
+    expect(getEventSnapshot).not.toHaveBeenCalled()
+
+    snapshots.ensure(21, true)
+    await vi.waitFor(() => expect(snapshots.state(21)).toBe('forbidden'))
+    scope.stop()
+  })
+
+  it('reset 清空缓存并允许重新加载', async () => {
+    vi.mocked(getEventSnapshot).mockResolvedValue(new Blob(['x']))
+    const scope = effectScope()
+    const snapshots = scope.run(() => useEventSnapshots())!
+
+    snapshots.ensure(30, true)
+    await vi.waitFor(() => expect(snapshots.state(30)).toBe('ready'))
+    snapshots.reset()
+    expect(snapshots.state(30)).toBe('idle')
+    expect(snapshots.url(30)).toBeNull()
+
+    snapshots.ensure(30, true)
+    await vi.waitFor(() => expect(snapshots.state(30)).toBe('ready'))
+    expect(getEventSnapshot).toHaveBeenCalledTimes(2)
+    scope.stop()
+  })
+
+  it('乱序完成时 URL 仍按 id 归位', async () => {
+    const first = deferred<Blob>()
+    const second = deferred<Blob>()
+    vi.mocked(getEventSnapshot)
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise)
+    const scope = effectScope()
+    const snapshots = scope.run(() => useEventSnapshots())!
+
+    snapshots.ensure(40, true)
+    snapshots.ensure(41, true)
+    second.resolve(new Blob(['b']))
+    await vi.waitFor(() => expect(snapshots.state(41)).toBe('ready'))
+    first.resolve(new Blob(['a']))
+    await vi.waitFor(() => expect(snapshots.state(40)).toBe('ready'))
+
+    expect(snapshots.url(40)).not.toBe(snapshots.url(41))
+    scope.stop()
+  })
+```
+
+### T3. `web/tests/test_event_thumb.spec.ts`（新）
+
+```ts
+import { describe, expect, it, vi } from 'vitest'
+import { mount } from '@vue/test-utils'
+
+import EventThumb from '@/components/vision/EventThumb.vue'
+import type { EventSnapshots } from '@/composables/useEventSnapshots'
+
+function makeSnapshots(overrides: Partial<EventSnapshots> = {}): EventSnapshots {
+  return {
+    url: vi.fn(() => null),
+    state: vi.fn(() => 'idle'),
+    ensure: vi.fn(),
+    reset: vi.fn(),
+    ...overrides,
+  }
+}
+
+describe('EventThumb', () => {
+  it('无快照不发请求，显示明确文案', () => {
+    const snapshots = makeSnapshots()
+    const wrapper = mount(EventThumb, {
+      props: { eventId: 1, hasSnapshot: false, snapshots },
+    })
+    expect(snapshots.ensure).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('无快照')
+  })
+
+  it('ready 时渲染 blob 图片', () => {
+    const snapshots = makeSnapshots({
+      state: vi.fn((_: number) => 'ready' as const),
+      url: vi.fn(() => 'blob:thumb'),
+    })
+    const wrapper = mount(EventThumb, {
+      props: { eventId: 2, hasSnapshot: true, snapshots },
+    })
+    const img = wrapper.find('img')
+    expect(img.attributes('src')).toBe('blob:thumb')
+    expect(img.attributes('alt')).toBe('事件快照')
+  })
+
+  it.each([
+    ['missing', '已清理'],
+    ['forbidden', '无权限'],
+    ['error', '加载失败'],
+  ])('%s 显示降级文案', (state, text) => {
+    const snapshots = makeSnapshots({ state: vi.fn(() => state as never) })
+    const wrapper = mount(EventThumb, {
+      props: { eventId: 3, hasSnapshot: true, snapshots },
+    })
+    expect(wrapper.text()).toContain(text)
+  })
+
+  it('无 IntersectionObserver 时立即请求', () => {
+    const snapshots = makeSnapshots()
+    const original = globalThis.IntersectionObserver
+    // jsdom 默认没有 IntersectionObserver；显式删掉避免环境差异。
+    // @ts-expect-error 测试环境允许删除
+    delete globalThis.IntersectionObserver
+    mount(EventThumb, {
+      props: { eventId: 4, hasSnapshot: true, snapshots },
+    })
+    expect(snapshots.ensure).toHaveBeenCalledWith(4, true)
+    globalThis.IntersectionObserver = original
+  })
+})
+```
+
+### T4. `web/tests/test_vision_pages.spec.ts` — Detect
+
+```ts
+  it('元数据读取失败仍允许提交', async () => {
+    vi.mocked(readVideoDuration).mockResolvedValueOnce(null)
+    const wrapper = await mountPage(Detect, '/vision/detect')
+    const file = new File([new Uint8Array(32)], 'gate.mp4', { type: 'video/mp4' })
+    const input = wrapper.find('input[type="file"]')
+    Object.defineProperty(input.element, 'files', { value: [file], configurable: true })
+    await input.trigger('change')
+    await wrapper.find('[data-test="upload"]').trigger('click')
+    await flushPromises()
+    expect(visionApi.createTask).toHaveBeenCalledTimes(1)
+  })
+
+  it('恰好 900 秒放行', async () => {
+    vi.mocked(readVideoDuration).mockResolvedValueOnce(900)
+    const wrapper = await mountPage(Detect, '/vision/detect')
+    const file = new File([new Uint8Array(32)], 'edge.mp4', { type: 'video/mp4' })
+    const input = wrapper.find('input[type="file"]')
+    Object.defineProperty(input.element, 'files', { value: [file], configurable: true })
+    await input.trigger('change')
+    await wrapper.find('[data-test="upload"]').trigger('click')
+    await flushPromises()
+    expect(visionApi.createTask).toHaveBeenCalledTimes(1)
+  })
+
+  it('换文件后清空上一份的时长错误', async () => {
+    vi.mocked(readVideoDuration).mockResolvedValueOnce(901).mockResolvedValueOnce(20)
+    const wrapper = await mountPage(Detect, '/vision/detect')
+    const input = wrapper.find('input[type="file"]')
+    const longFile = new File([new Uint8Array(32)], 'long.mp4', { type: 'video/mp4' })
+    Object.defineProperty(input.element, 'files', { value: [longFile], configurable: true })
+    await input.trigger('change')
+    await wrapper.find('[data-test="upload"]').trigger('click')
+    await flushPromises()
+    expect(document.body.textContent ?? '').toContain('900')
+
+    const shortFile = new File([new Uint8Array(32)], 'short.mp4', { type: 'video/mp4' })
+    Object.defineProperty(input.element, 'files', { value: [shortFile], configurable: true })
+    await input.trigger('change')
+    await flushPromises()
+    expect(document.body.textContent ?? '').not.toContain('超过 900 秒')
+  })
+```
+
+### T5. `web/tests/test_vision_pages.spec.ts` — Records
+
+```ts
+  it('失败原因为空时回退 error_code，耗时缺失显示 —', async () => {
+    vi.mocked(visionApi.tasks).mockResolvedValue({
+      items: [
+        {
+          ...(makeTasksResponse().items[0] as object),
+          status: 'failed',
+          error_code: 'inference_failed',
+          error_message: null,
+          created_at: '2026-12-01T00:00:00+00:00',
+          finished_at: null,
+        },
+      ],
+      total: 1,
+    } as never)
+    const wrapper = await mountPage(Records, '/vision/records')
+    expect(wrapper.text()).toContain('inference_failed')
+    expect(wrapper.text()).toContain('—')
+  })
+
+  it('删除 409 显示运行中提示', async () => {
+    authState.role = 'admin'
+    vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    const errorSpy = vi.spyOn(ElMessage, 'error').mockImplementation(() => undefined as never)
+    vi.mocked(visionApi.deleteTask).mockRejectedValueOnce(
+      new ApiError(409, 409, '任务运行中，请先取消'),
+    )
+    const wrapper = await mountPage(Records, '/vision/records')
+    await wrapper.find('[data-test="delete-task"]').trigger('click')
+    await flushPromises()
+    expect(errorSpy).toHaveBeenCalledWith('任务运行中，请先取消')
+  })
+
+  it('删除请求未完成时重复点击只发一次', async () => {
+    authState.role = 'admin'
+    vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    let resolveDelete!: (value: unknown) => void
+    vi.mocked(visionApi.deleteTask).mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveDelete = resolve
+      }) as never,
+    )
+    const wrapper = await mountPage(Records, '/vision/records')
+    const button = wrapper.find('[data-test="delete-task"]')
+    await button.trigger('click')
+    await flushPromises()
+    await button.trigger('click')
+    await flushPromises()
+    expect(visionApi.deleteTask).toHaveBeenCalledTimes(1)
+    resolveDelete({
+      task_uid: 'task-1',
+      deleted_files: 1,
+      already_purged: false,
+      purged_at: null,
+      audit_action: 'vision.cleanup',
+    })
+    await flushPromises()
+  })
+```
+
+测试文件需导入 `ElMessage`：
+
+```ts
+import { ElMessage, ElMessageBox } from 'element-plus'
+```
+
+### T6. `web/tests/test_vision_pages.spec.ts` — TaskDetail
+
+```ts
+  it('?frame= 回退时按帧时间 seek', async () => {
+    seekSpy.mockClear()
+    await mountPage(TaskDetail, '/vision/records/task-1?frame=0', {
+      VisionPlayer: VisionPlayerStub,
+    })
+    expect(seekSpy).toHaveBeenCalledWith(0)
+  })
+
+  it('非法 t 不 seek', async () => {
+    seekSpy.mockClear()
+    await mountPage(TaskDetail, '/vision/records/task-1?t=abc', {
+      VisionPlayer: VisionPlayerStub,
+    })
+    expect(seekSpy).not.toHaveBeenCalled()
+  })
+
+  it('视频缺失时不挂播放器也不 seek，帧 JSON 禁用', async () => {
+    seekSpy.mockClear()
+    vi.mocked(visionApi.task).mockResolvedValue({
+      ...TASK_DETAIL,
+      has_video: false,
+      video_missing: true,
+      video_url: null,
+    } as never)
+    const wrapper = await mountPage(TaskDetail, '/vision/records/task-1?t=280', {
+      VisionPlayer: VisionPlayerStub,
+    })
+    expect(seekSpy).not.toHaveBeenCalled()
+    const jsonButton = wrapper.find('[data-test="frame-json"]')
+    expect(jsonButton.attributes('disabled')).toBeDefined()
+  })
+
+  it('删除 409 在页面显示错误', async () => {
+    authState.role = 'admin'
+    vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    vi.mocked(visionApi.deleteTask).mockRejectedValueOnce(
+      new ApiError(409, 409, '任务运行中，请先取消'),
+    )
+    const wrapper = await mountPage(TaskDetail, '/vision/records/task-1')
+    await wrapper.find('[data-test="delete-task"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('任务运行中，请先取消')
+  })
+```
+
+### T7. `web/tests/test_events_vision.spec.ts`
+
+```ts
+  it('快照 404 显示已清理', async () => {
+    vi.mocked(getEventSnapshot).mockRejectedValueOnce(
+      new ApiError(404, 404, '快照不存在'),
+    )
+    const { wrapper } = await mountEvents()
+    await wrapper.find('[data-test="events-table"] tbody tr').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('快照已清理')
+  })
+
+  it('缺 frame/t 时只带 task_uid', async () => {
+    vi.mocked(platformApiExtra.events).mockResolvedValue({
+      items: [
+        {
+          ...EVENT,
+          payload: { source: 'video_upload', task_uid: 'u1' },
+        },
+      ],
+      total: 1,
+    } as never)
+    const { wrapper, router } = await mountEvents()
+    await wrapper.find('[data-test="events-table"] tbody tr').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-test="view-vision-task"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe('/vision/records/u1')
+  })
+
+  it('抽屉未打开时不请求快照', async () => {
+    await mountEvents()
+    expect(getEventSnapshot).not.toHaveBeenCalled()
+  })
+```
+
+测试文件需导入 `ApiError`：
+
+```ts
+import { ApiError } from '@/api/http'
 ```
 
 ---
