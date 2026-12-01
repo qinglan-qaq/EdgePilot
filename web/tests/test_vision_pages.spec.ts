@@ -3,12 +3,43 @@ import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import ElementPlus, { ElMessage, ElMessageBox } from 'element-plus'
 import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter, type Router } from 'vue-router'
+import { defineComponent, h, onMounted } from 'vue'
 import type { Component } from 'vue'
 
 import type { UserRole } from '../src/api/http'
 
 // auth 仓库只依赖 role，保持 mock 轻量；避免页面在挂载时读取真实用户信息。
 const authState = vi.hoisted(() => ({ role: 'operator' as UserRole }))
+
+// 视觉详情页不直接请求事件快照；保留轻量 mock 防止后续联动引入真实网络。
+vi.mock('@/api/events', () => ({
+  getEventSnapshot: vi.fn().mockResolvedValue(new Blob(['x'])),
+}))
+
+const seekSpy = vi.hoisted(() => vi.fn())
+
+/**
+ * 播放器桩：挂载时立即上报首帧，让父组件的当前帧/深链逻辑可在页面级测试中驱动。
+ */
+const VisionPlayerStub = defineComponent({
+  name: 'VisionPlayer',
+  props: {
+    frames: { type: Array, default: () => [] },
+    selectedId: { type: String, default: null },
+  },
+  setup(props, { emit, expose }) {
+    expose({ seek: seekSpy })
+    onMounted(() => {
+      const frames = props.frames as Array<{
+        frame_id: number
+        timestamp_ms: number
+        detections: unknown[]
+      }>
+      emit('frame-change', frames[0] ?? null)
+    })
+    return () => h('div', { 'data-test': 'vision-player' })
+  },
+})
 
 vi.mock('@/stores/auth', () => ({
   useAuthStore: () => authState,
@@ -187,6 +218,7 @@ const TASK_RESULTS = {
       frame_id: 0,
       timestamp_ms: 0,
       inference_ms: 42,
+      evidence: 'evidence/frame-00000000.jpg',
       detections: [
         {
           detection_id: '0-0',
@@ -273,7 +305,11 @@ function makeTestRouter(): Router {
   })
 }
 
-async function mountPage(component: Component, path: string) {
+async function mountPage(
+  component: Component,
+  path: string,
+  stubs: Record<string, Component> = {},
+) {
   const pinia = createPinia()
   setActivePinia(pinia)
   const testRouter = makeTestRouter()
@@ -284,6 +320,7 @@ async function mountPage(component: Component, path: string) {
     attachTo: document.body,
     global: {
       plugins: [ElementPlus, pinia, testRouter],
+      stubs,
     },
   })
   await flushPromises()
@@ -315,6 +352,7 @@ const PAGES: Array<{ name: string; component: Component; path: string }> = [
 
 beforeEach(() => {
   vi.clearAllMocks()
+  seekSpy.mockClear()
   authState.role = 'operator'
 
   vi.mocked(visionApi.tasks).mockResolvedValue(makeTasksResponse() as never)
@@ -847,6 +885,70 @@ describe('任务详情页（Task 23）', () => {
     expect(wrapper.text()).toContain('结果文件已清理')
     expect(wrapper.find('[data-test="vision-player"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('person 93.0%')
+  })
+
+  it('展示视觉 Trace 链接与帧 JSON 抽屉', async () => {
+    vi.mocked(visionApi.task).mockResolvedValue({
+      ...TASK_DETAIL,
+      trace_id: 'f'.repeat(32),
+    } as never)
+    const wrapper = await mountPage(TaskDetail, '/vision/records/task-1', {
+      VisionPlayer: VisionPlayerStub,
+    })
+    await flushPromises()
+
+    expect(wrapper.find(`a[href*="/observability/traces/${'f'.repeat(32)}"]`).exists()).toBe(true)
+
+    const jsonButton = findButtonByText(wrapper, '帧 JSON')
+    expect(jsonButton).toBeTruthy()
+    await jsonButton?.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('"evidence"')
+  })
+
+  it('带 ?t= 时只 seek 一次', async () => {
+    seekSpy.mockClear()
+    const wrapper = await mountPage(
+      TaskDetail,
+      '/vision/records/task-1?t=280',
+      { VisionPlayer: VisionPlayerStub },
+    )
+    const player = wrapper.findComponent(VisionPlayerStub)
+    expect(player.props('frames').length).toBeGreaterThan(0)
+    expect(seekSpy).toHaveBeenCalledTimes(1)
+    expect(seekSpy).toHaveBeenCalledWith(0.28)
+  })
+
+  it('?frame= 回退时按帧时间 seek', async () => {
+    seekSpy.mockClear()
+    await mountPage(TaskDetail, '/vision/records/task-1?frame=0', {
+      VisionPlayer: VisionPlayerStub,
+    })
+    expect(seekSpy).toHaveBeenCalledWith(0)
+  })
+
+  it('非法 t 不 seek', async () => {
+    seekSpy.mockClear()
+    await mountPage(TaskDetail, '/vision/records/task-1?t=abc', {
+      VisionPlayer: VisionPlayerStub,
+    })
+    expect(seekSpy).not.toHaveBeenCalled()
+  })
+
+  it('视频缺失时不挂播放器也不 seek，帧 JSON 禁用', async () => {
+    seekSpy.mockClear()
+    vi.mocked(visionApi.task).mockResolvedValue({
+      ...TASK_DETAIL,
+      has_video: false,
+      video_missing: true,
+      video_url: null,
+    } as never)
+    const wrapper = await mountPage(TaskDetail, '/vision/records/task-1?t=280', {
+      VisionPlayer: VisionPlayerStub,
+    })
+    expect(seekSpy).not.toHaveBeenCalled()
+    const jsonButton = wrapper.find('[data-test="frame-json"]')
+    expect(jsonButton.attributes('disabled')).toBeDefined()
   })
 })
 

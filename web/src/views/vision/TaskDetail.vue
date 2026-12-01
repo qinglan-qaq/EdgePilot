@@ -11,6 +11,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useVisionStore } from '@/stores/vision'
 import { formatDateTime } from '@/utils/datetime'
 import { formatDurationMs } from '@/utils/status'
+import { resolveEventJump } from '@/utils/vision'
 
 const TERMINAL_STATUSES = ['completed', 'failed', 'cancelled']
 
@@ -56,6 +57,15 @@ const playerRef = ref<InstanceType<typeof VisionPlayer> | null>(null)
 /** 播放器当前命中帧；由 VisionPlayer 的 frame-change 驱动目标面板。 */
 const currentFrame = ref<VisionFrame | null>(null)
 const selectedDetectionId = ref<string | null>(null)
+/** 帧 JSON 抽屉；只读展示当前帧，不做下载。 */
+const jsonVisible = ref(false)
+/** 深链只定位一次，用户后续拖动不再拉回。 */
+const hasJumped = ref(false)
+
+/** 当前帧序列化结果；没有当前帧时为空串，按钮同步禁用。 */
+const frameJson = computed(() =>
+  currentFrame.value === null ? '' : JSON.stringify(currentFrame.value, null, 2),
+)
 
 const canWrite = computed(
   () => auth.role === 'admin' || auth.role === 'operator',
@@ -142,6 +152,28 @@ function handleDetectionSeek(timestampMs: number): void {
   playerRef.value?.seek(timestampMs / 1000)
 }
 
+/**
+ * 事件深链只执行一次：数据与播放器就绪后 seek，并选中该帧首个检测。
+ * 用户手动拖动后不再拉回；目标帧不在加载窗口时仍按时间定位。
+ */
+function applyDeepLink(): void {
+  if (hasJumped.value || !playerVisible.value || store.frames.length === 0) {
+    return
+  }
+  const target = resolveEventJump(route.query, store.frames)
+  if (!target) {
+    return
+  }
+  hasJumped.value = true
+  playerRef.value?.seek(target.timestampMs / 1000)
+  selectedDetectionId.value = target.detectionId
+}
+
+watch([() => store.frames.length, playerVisible], applyDeepLink, {
+  immediate: true,
+  flush: 'post',
+})
+
 function statusLabel(value: string): string {
   return STATUS_LABELS[value] ?? value
 }
@@ -168,6 +200,7 @@ function load(): void {
   actionError.value = null
   currentFrame.value = null
   selectedDetectionId.value = null
+  hasJumped.value = false
   store.startPolling(uid.value)
   void store.loadEvents(uid.value)
 }
@@ -308,7 +341,19 @@ onBeforeUnmount(() => {
         <div class="task-detail__panels">
           <el-card class="task-detail__panel" shadow="never">
             <template #header>
-              <h3 class="task-detail__panel-title">视频与检测框</h3>
+              <div class="task-detail__panel-head">
+                <h3 class="task-detail__panel-title">视频与检测框</h3>
+                <el-button
+                  link
+                  type="primary"
+                  size="small"
+                  data-test="frame-json"
+                  :disabled="currentFrame === null"
+                  @click="jsonVisible = true"
+                >
+                  帧 JSON
+                </el-button>
+              </div>
             </template>
 
             <VisionPlayer
@@ -360,6 +405,16 @@ onBeforeUnmount(() => {
                 </el-descriptions-item>
                 <el-descriptions-item label="Agent 错误">
                   {{ result.agent_error ?? '—' }}
+                </el-descriptions-item>
+                <el-descriptions-item label="视觉 Trace">
+                  <router-link
+                    v-if="task.trace_id"
+                    class="task-detail__mono task-detail__trace-link"
+                    :to="`/observability/traces/${task.trace_id}`"
+                  >
+                    {{ task.trace_id }}
+                  </router-link>
+                  <span v-else class="task-detail__mono">—</span>
                 </el-descriptions-item>
                 <el-descriptions-item label="Trace ID">
                   <router-link
@@ -461,6 +516,10 @@ onBeforeUnmount(() => {
         </el-card>
       </template>
     </AsyncState>
+
+    <el-drawer v-model="jsonVisible" title="当前帧 JSON" size="520px">
+      <pre class="task-detail__json">{{ frameJson }}</pre>
+    </el-drawer>
   </section>
 </template>
 
@@ -548,6 +607,24 @@ onBeforeUnmount(() => {
   color: var(--ep-ink);
   font-size: var(--ep-text-md);
   font-weight: 600;
+}
+
+.task-detail__panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ep-space-2);
+}
+
+.task-detail__json {
+  margin: 0;
+  padding: 0;
+  overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .task-detail__placeholder {
