@@ -179,7 +179,7 @@ flowchart LR
 ```bash
 cd backend && REDIS_URL=redis://localhost:6379/0 python -m pytest -q   # 882 passed, 1 skipped
 cd edge-agent && python -m pytest -q       # 8 passed
-cd web && npm test                          # 145 passed
+cd web && npm test                          # 200 passed（24 files）
 cd web && npm run build                    # 类型检查 + 产物
 ```
 
@@ -227,8 +227,8 @@ cd web && npm run build                    # 类型检查 + 产物
 - 视觉事件快照来自 vision-service 的 evidence JPEG（person ≥ 0.6、单任务上限 200 张）；`GET /events/{id}/snapshot` 对视频上传事件按 `VISION_STORAGE_DIR` 解析，作业目录清理后返回 404，不伪造占位图。
 - 视觉任务在结果入库时补记一条 `source=vision_task` Trace（upload/inference/events/trigger 四段），`vision_tasks.trace_id` 落库；工作流与 Agent 仍是独立 Trace，用链接串联。
 - `DELETE /vision/tasks/{uid}`（admin）删除视频、artifact 与截图，保留任务摘要并写审计 `vision.cleanup`；运行中的任务需先取消，批量清理仍走 `scripts/vision_cleanup.py`。
-- API 状态值 `running` 等价于需求文档中的 `processing`（不改库值）；后端与推理服务默认置信度均为 0.6，可显式下调查看低分框；上传 UI 仍显式传 0.25，不要据此推断 UI 默认值为 0.6。
-- 前端事件页与任务详情尚未展示快照缩略图，也没有视觉 Trace 入口与任务删除按钮；本轮只补齐后端接口与数据。
+- API 状态值 `running` 等价于需求文档中的 `processing`（不改库值）；后端、推理服务与上传页默认置信度均为 0.6（滑杆范围 0.05–0.95），可下调查看低分框。
+- 前端已接入视觉快照、视觉 Trace、帧 JSON 与任务删除：事件中心抽屉和任务详情事件列表展示快照图片（无快照/已清理/无权限有明确文案），事件列表列只显示「有/无」；任务详情可跳转视觉 Trace、查看当前帧 JSON，并支持 `?frame=&t=` 深链定位；Records 与详情页的删除按钮仅 admin 可见，记录页展示失败原因与处理耗时。不做事件列表内联缩略图、目标级裁剪或下载。
 - 前端仅「系统设置」仍为占位页；概览、Agent 管理、节点、设备、事件中心、知识库均已接入真实接口。
 - 知识库当前未接入 embedding，向量腿不参与融合；中文全文检索在 `simple` 配置下不生效，实际命中来自 trigram 相似度。
 - 大数据量下的 Trace 首屏/导出优化、运行级实时事件、证据 Markdown 自动定位留待后续迭代。

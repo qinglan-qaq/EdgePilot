@@ -178,7 +178,7 @@ See [architecture](./docs/architecture.md) and [data model](./docs/er.md).
 ```bash
 cd backend && REDIS_URL=redis://localhost:6379/0 python -m pytest -q   # 882 passed, 1 skipped
 cd edge-agent && python -m pytest -q       # 8 passed
-cd web && npm test                          # 145 passed
+cd web && npm test                          # 200 passed (24 files)
 cd web && npm run build                    # type check + build
 ```
 
@@ -227,8 +227,8 @@ Reproduction commands and limits: [evaluation report](./docs/eval.md).
 - Vision event snapshots come from vision-service evidence JPEGs (person ≥ 0.6, at most 200 per task); `GET /events/{id}/snapshot` resolves video-upload events against `VISION_STORAGE_DIR` and returns 404 after the job directory is purged — no placeholder image is fabricated.
 - Ingest records one `source=vision_task` trace per task (upload/inference/events/trigger spans) and stores `vision_tasks.trace_id`; workflow and agent runs keep their own traces and are linked, not merged into one tree.
 - `DELETE /vision/tasks/{uid}` (admin) deletes the video, artifact and snapshots but keeps the task summary and writes a `vision.cleanup` audit entry; running tasks must be cancelled first, and bulk cleanup stays in `scripts/vision_cleanup.py`.
-- The API status value `running` is equivalent to `processing` in the requirements (database values are unchanged); the backend and vision-service both default to confidence 0.6, and lower values can still be requested explicitly. The upload UI still sends 0.25 explicitly, so do not infer a 0.6 UI default from this.
-- The frontend events page and task detail do not yet show snapshot thumbnails, a vision trace entry or a task delete button; this round only adds backend APIs and data.
+- The API status value `running` is equivalent to `processing` in the requirements (database values are unchanged); the backend, vision-service and upload page all default to confidence 0.6 (slider range 0.05–0.95), and lower values can be requested to inspect low-score boxes.
+- The frontend now covers vision snapshots, the vision trace, frame JSON and task deletion: the events drawer and the task-detail event list show snapshot images with explicit no-snapshot, purged and forbidden messages, while the events list column only shows yes/no; task detail links to the vision trace, opens the current frame's JSON and positions deep links via `?frame=&t=`; the delete button on records and task detail is rendered only for admins and calls `DELETE /vision/tasks/{uid}`; records show the failure reason and processing time. Inline thumbnails in the events list, target-level cropping and downloads are not implemented.
 - In the frontend only **Settings** is still a placeholder; overview, agents, nodes, devices, events and knowledge base are wired to real APIs.
 - The knowledge base has no embedding provider configured, so the vector leg is excluded from fusion; Chinese full-text search does not match under the `simple` configuration, and hits come from trigram similarity.
 - Trace first-paint and export optimisation at scale, run-level realtime events and automatic evidence anchoring remain future work.
