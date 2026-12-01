@@ -178,23 +178,18 @@ function handleDetectionSeek(timestampMs: number): void {
   playerRef.value?.seek(timestampMs / 1000)
 }
 
-/** 事件时间戳：缺失或非法时返回 null，调用方不跳帧。 */
-function eventTimestamp(event: { payload: Record<string, unknown> | null }): number | null {
-  const raw = event.payload?.timestamp_ms
-  if (raw === null || raw === undefined || (typeof raw === 'string' && raw.trim() === '')) {
-    return null
-  }
-  const value = typeof raw === 'number' ? raw : Number(raw)
-  return Number.isFinite(value) && value >= 0 ? value : null
-}
-
-/** 点击事件行定位到对应帧；没有可用时间时不打扰播放器。 */
+/** 点击事件行定位到对应帧，并选中该帧首个检测；无时间/帧时不打扰播放器。 */
 function jumpToEvent(event: { payload: Record<string, unknown> | null }): void {
-  const timestamp = eventTimestamp(event)
-  if (timestamp === null) {
+  const payload = event.payload ?? {}
+  const target = resolveEventJump(
+    { t: payload.timestamp_ms, frame: payload.frame_id },
+    store.frames,
+  )
+  if (!target) {
     return
   }
-  playerRef.value?.seek(timestamp / 1000)
+  playerRef.value?.seek(target.timestampMs / 1000)
+  selectedDetectionId.value = target.detectionId
 }
 
 /**

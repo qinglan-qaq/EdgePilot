@@ -41,6 +41,19 @@ const VisionPlayerStub = defineComponent({
   },
 })
 
+/** 检测面板桩：把选中的检测 id 暴露到 DOM，便于断言事件点击后的选中态。 */
+const DetectionPanelStub = defineComponent({
+  name: 'DetectionPanel',
+  props: { selectedId: { type: String, default: null } },
+  setup(props) {
+    return () =>
+      h('div', {
+        'data-test': 'detection-panel',
+        'data-selected': props.selectedId ?? '',
+      })
+  },
+})
+
 vi.mock('@/stores/auth', () => ({
   useAuthStore: () => authState,
 }))
@@ -987,22 +1000,50 @@ describe('任务详情页（Task 23）', () => {
     expect(seekSpy).toHaveBeenCalledWith(0.28)
   })
 
-  it('事件无时间戳时点击不 seek', async () => {
+  it('事件仅有 frame_id 时按帧时间 seek 并选中首个检测', async () => {
+    seekSpy.mockClear()
+    const framed = {
+      ...EVENT_ROW,
+      payload: { task_uid: 'task-1', frame_id: 0 },
+    }
+    vi.mocked(visionApi.events).mockResolvedValueOnce({
+      items: [framed],
+      total: 1,
+    } as never)
+    const wrapper = await mountPage(TaskDetail, '/vision/records/task-1', {
+      VisionPlayer: VisionPlayerStub,
+      DetectionPanel: DetectionPanelStub,
+    })
+    await flushPromises()
+
+    await wrapper.find('[data-test="event-row"]').trigger('click')
+    expect(seekSpy).toHaveBeenCalledWith(0)
+    expect(
+      wrapper.find('[data-test="detection-panel"]').attributes('data-selected'),
+    ).toBe('0-0')
+  })
+
+  it('事件无时间戳且无 frame 时点击不 seek 且不选中', async () => {
     seekSpy.mockClear()
     const untimed = {
       ...EVENT_ROW,
-      payload: { task_uid: 'task-1', class_name: 'person' },
+      payload: { task_uid: 'task-1' },
     }
-    vi.mocked(visionApi.events).mockResolvedValue(
-      Object.assign([untimed], { items: [untimed], total: 1, page: 1, size: 20 }) as never,
-    )
+    vi.mocked(visionApi.events).mockResolvedValue({
+      items: [untimed],
+      total: 1,
+    } as never)
     const wrapper = await mountPage(TaskDetail, '/vision/records/task-1', {
       VisionPlayer: VisionPlayerStub,
+      DetectionPanel: DetectionPanelStub,
     })
     await flushPromises()
 
     await wrapper.find('[data-test="event-row"]').trigger('click')
     expect(seekSpy).not.toHaveBeenCalled()
+    expect(
+      wrapper.find('[data-test="detection-panel"]').attributes('data-selected'),
+    ).toBe('')
   })
 
   it('admin 可在详情页删除并返回记录页', async () => {
