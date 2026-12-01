@@ -147,4 +147,20 @@ describe('useEventSnapshots', () => {
     expect(snapshots.url(40)).not.toBe(snapshots.url(41))
     scope.stop()
   })
+
+  it('dispose 时在途响应不会泄漏 objectURL', async () => {
+    const gate = deferred<Blob>()
+    vi.mocked(getEventSnapshot).mockReturnValueOnce(gate.promise)
+    const scope = effectScope()
+    const snapshots = scope.run(() => useEventSnapshots())!
+
+    snapshots.ensure(50, true)
+    scope.stop()
+    gate.resolve(new Blob(['x']))
+
+    // 先等在途响应完成（创建了 objectURL），再断言其已被回收。
+    // 若直接 waitFor(revoked === created)，首轮同步检查时两者都为空会假通过。
+    await vi.waitFor(() => expect(created).toHaveLength(1))
+    expect(revoked).toEqual(created)
+  })
 })

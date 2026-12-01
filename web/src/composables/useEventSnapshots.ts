@@ -37,6 +37,12 @@ export function useEventSnapshots(maxConcurrent = MAX_CONCURRENT): EventSnapshot
   const queue: number[] = []
   const pending = new Set<number>()
   let active = 0
+  /**
+   * 代际计数：reset（含作用域销毁）后自增。
+   * 在途请求完成时若代际不匹配，说明其成果已被清理，必须丢弃，
+   * 否则会在清理之后创建无人回收的 objectURL，或写入过期状态。
+   */
+  let generation = 0
 
   function url(id: number): string | null {
     return urls.get(id) ?? null
@@ -61,18 +67,35 @@ export function useEventSnapshots(maxConcurrent = MAX_CONCURRENT): EventSnapshot
   function pump(): void {
     while (active < maxConcurrent && queue.length > 0) {
       const id = queue.shift()!
+      // reset 之后可能残留同一 id 的重复队列项，已终态的直接丢弃。
+      if (SETTLED.has(state(id))) {
+        continue
+      }
       active += 1
+      const gen = generation
       getEventSnapshot(id)
         .then((blob) => {
-          urls.set(id, URL.createObjectURL(blob))
+          // 先创建再校验代际：过期成果必须立即回收，不能留下悬空 URL。
+          const objectUrl = URL.createObjectURL(blob)
+          if (gen !== generation) {
+            URL.revokeObjectURL(objectUrl)
+            return
+          }
+          urls.set(id, objectUrl)
           states.set(id, 'ready')
         })
         .catch((cause: unknown) => {
+          if (gen !== generation) {
+            return
+          }
           markError(id, cause)
         })
         .finally(() => {
           active -= 1
-          pending.delete(id)
+          // 过期请求的 id 可能已被新一代重新登记，不能误删。
+          if (gen === generation) {
+            pending.delete(id)
+          }
           pump()
         })
     }
@@ -92,6 +115,8 @@ export function useEventSnapshots(maxConcurrent = MAX_CONCURRENT): EventSnapshot
   }
 
   function reset(): void {
+    // 先推进代际，使所有在途请求的成果都判定为过期。
+    generation += 1
     for (const value of urls.values()) {
       URL.revokeObjectURL(value)
     }
