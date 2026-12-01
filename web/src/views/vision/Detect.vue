@@ -136,6 +136,10 @@ async function handleUpload(): Promise<void> {
       probingDuration.value = false
     }
   }
+  // 等待探测期间按钮仍可点击，需要重新确认没有另一个提交已接管。
+  if (submitting.value) {
+    return
+  }
   const invalid = validate(selectedFile.value)
   if (invalid) {
     fileError.value = invalid

@@ -289,6 +289,15 @@ async function mountPage(component: Component, path: string) {
   return wrapper
 }
 
+/** 手动控制 Promise 落定，用于构造「探测仍在途」的竞态窗口。 */
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((res) => {
+    resolve = res
+  })
+  return { promise, resolve }
+}
+
 type PageWrapper = Awaited<ReturnType<typeof mountPage>>
 
 function findButtonByText(wrapper: PageWrapper, text: string) {
@@ -835,5 +844,41 @@ describe('识别页上传（Task 22）', () => {
     await input.trigger('change')
     await flushPromises()
     expect(document.body.textContent ?? '').not.toContain('超过 900 秒')
+  })
+
+  it('探测未完成时点击，>900 秒视频不会抢跑', async () => {
+    const gate = deferred<number | null>()
+    vi.mocked(readVideoDuration).mockReturnValueOnce(gate.promise)
+    const wrapper = await mountPage(Detect, '/vision/detect')
+    const file = new File([new Uint8Array(32)], 'long.mp4', { type: 'video/mp4' })
+    const input = wrapper.find('input[type="file"]')
+    Object.defineProperty(input.element, 'files', { value: [file], configurable: true })
+    await input.trigger('change')
+
+    await wrapper.find('[data-test="upload"]').trigger('click')
+    gate.resolve(901)
+    await flushPromises()
+
+    expect(visionApi.createTask).not.toHaveBeenCalled()
+    expect(document.body.textContent ?? '').toContain('900')
+  })
+
+  it('探测等待期间双击只提交一次', async () => {
+    const gate = deferred<number | null>()
+    vi.mocked(readVideoDuration).mockReturnValueOnce(gate.promise)
+    const wrapper = await mountPage(Detect, '/vision/detect')
+    const file = new File([new Uint8Array(32)], 'gate.mp4', { type: 'video/mp4' })
+    const input = wrapper.find('input[type="file"]')
+    Object.defineProperty(input.element, 'files', { value: [file], configurable: true })
+    await input.trigger('change')
+
+    const upload = wrapper.find('[data-test="upload"]')
+    await upload.trigger('click')
+    await upload.trigger('click')
+    gate.resolve(20)
+    await flushPromises()
+    await flushPromises()
+
+    expect(visionApi.createTask).toHaveBeenCalledTimes(1)
   })
 })
