@@ -950,6 +950,25 @@ describe('任务详情页（Task 23）', () => {
     const jsonButton = wrapper.find('[data-test="frame-json"]')
     expect(jsonButton.attributes('disabled')).toBeDefined()
   })
+
+  it('深链目标超出已加载窗口时仍 seek 并提示，不选中错误帧检测', async () => {
+    seekSpy.mockClear()
+    const wrapper = await mountPage(TaskDetail, '/vision/records/task-1?t=19000', {
+      VisionPlayer: VisionPlayerStub,
+    })
+    expect(seekSpy).toHaveBeenCalledWith(19)
+    expect(wrapper.find('[data-test="jump-notice"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('目标帧不在当前加载窗口')
+  })
+
+  it('窗口内的 frame 深链不显示提示', async () => {
+    seekSpy.mockClear()
+    const wrapper = await mountPage(TaskDetail, '/vision/records/task-1?frame=0', {
+      VisionPlayer: VisionPlayerStub,
+    })
+    expect(seekSpy).toHaveBeenCalledWith(0)
+    expect(wrapper.find('[data-test="jump-notice"]').exists()).toBe(false)
+  })
 })
 
 describe('识别页上传（Task 22）', () => {

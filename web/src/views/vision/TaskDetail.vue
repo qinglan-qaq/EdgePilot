@@ -61,6 +61,8 @@ const selectedDetectionId = ref<string | null>(null)
 const jsonVisible = ref(false)
 /** 深链只定位一次，用户后续拖动不再拉回。 */
 const hasJumped = ref(false)
+/** 深链目标不在已加载窗口时的非阻塞提示。 */
+const jumpNotice = ref<string | null>(null)
 
 /** 当前帧序列化结果；没有当前帧时为空串，按钮同步禁用。 */
 const frameJson = computed(() =>
@@ -153,8 +155,36 @@ function handleDetectionSeek(timestampMs: number): void {
 }
 
 /**
+ * 深链目标是否超出已加载帧窗口。
+ *
+ * 只做窗口判断，不重复解析语义：`t` 落在首末帧之间视为窗口内；
+ * `frame` 必须能在已加载帧中找到。无 frames 或非法查询参数时返回 false。
+ */
+function isTargetOutsideWindow(): boolean {
+  const frames = store.frames
+  if (frames.length === 0) {
+    return false
+  }
+  const tRaw = route.query.t
+  if (typeof tRaw === 'string' && tRaw.trim() !== '') {
+    const ms = Number(tRaw)
+    if (Number.isFinite(ms)) {
+      return ms < frames[0].timestamp_ms || ms > frames[frames.length - 1].timestamp_ms
+    }
+  }
+  const frameRaw = route.query.frame
+  if (typeof frameRaw === 'string' && frameRaw.trim() !== '') {
+    const id = Number(frameRaw)
+    if (Number.isFinite(id)) {
+      return !frames.some((frame) => frame.frame_id === id)
+    }
+  }
+  return false
+}
+
+/**
  * 事件深链只执行一次：数据与播放器就绪后 seek，并选中该帧首个检测。
- * 用户手动拖动后不再拉回；目标帧不在加载窗口时仍按时间定位。
+ * 用户手动拖动后不再拉回；目标帧不在加载窗口时仍按时间定位，但不选中任何检测。
  */
 function applyDeepLink(): void {
   if (hasJumped.value || !playerVisible.value || store.frames.length === 0) {
@@ -164,9 +194,11 @@ function applyDeepLink(): void {
   if (!target) {
     return
   }
+  const outside = isTargetOutsideWindow()
   hasJumped.value = true
+  jumpNotice.value = outside ? '目标帧不在当前加载窗口' : null
   playerRef.value?.seek(target.timestampMs / 1000)
-  selectedDetectionId.value = target.detectionId
+  selectedDetectionId.value = outside ? null : target.detectionId
 }
 
 watch([() => store.frames.length, playerVisible], applyDeepLink, {
@@ -201,6 +233,7 @@ function load(): void {
   currentFrame.value = null
   selectedDetectionId.value = null
   hasJumped.value = false
+  jumpNotice.value = null
   store.startPolling(uid.value)
   void store.loadEvents(uid.value)
 }
@@ -334,6 +367,16 @@ onBeforeUnmount(() => {
           data-test="truncation-notice"
           type="info"
           :title="truncationNotice"
+          :closable="false"
+          show-icon
+        />
+
+        <el-alert
+          v-if="jumpNotice"
+          class="task-detail__alert"
+          data-test="jump-notice"
+          type="info"
+          :title="jumpNotice"
           :closable="false"
           show-icon
         />
