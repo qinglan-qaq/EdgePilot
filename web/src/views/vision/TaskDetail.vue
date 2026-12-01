@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
+import { ElMessage, ElMessageBox } from 'element-plus'
 
 import { ApiError } from '@/api/http'
 import { visionApi, type VisionFrame } from '@/api/vision'
 import AsyncState from '@/components/common/AsyncState.vue'
 import DetectionPanel from '@/components/vision/DetectionPanel.vue'
+import EventThumb from '@/components/vision/EventThumb.vue'
 import VisionPlayer from '@/components/vision/VisionPlayer.vue'
+import { useEventSnapshots } from '@/composables/useEventSnapshots'
 import { useAuthStore } from '@/stores/auth'
 import { useVisionStore } from '@/stores/vision'
 import { formatDateTime } from '@/utils/datetime'
@@ -43,9 +46,27 @@ function errorToMessage(value: unknown): string {
   return '操作失败，请稍后重试'
 }
 
+/** 删除错误按状态码给出确定文案，与记录页保持一致。 */
+function deleteErrorMessage(cause: unknown): string {
+  if (cause instanceof ApiError) {
+    if (cause.status === 409) {
+      return '任务运行中，请先取消'
+    }
+    if (cause.status === 404) {
+      return '任务不存在或已删除'
+    }
+    if (cause.status === 403) {
+      return '无权限'
+    }
+  }
+  return errorToMessage(cause)
+}
+
 const route = useRoute()
+const router = useRouter()
 const auth = useAuthStore()
 const store = useVisionStore()
+const snapshots = useEventSnapshots()
 
 const uid = computed(() => String(route.params.taskUid ?? ''))
 const task = computed(() => store.task)
@@ -53,6 +74,7 @@ const result = computed(() => store.task?.result ?? null)
 const classCounts = computed(() => result.value?.class_counts ?? {})
 const acting = ref(false)
 const actionError = ref<string | null>(null)
+const deleting = ref(false)
 const playerRef = ref<InstanceType<typeof VisionPlayer> | null>(null)
 /** 播放器当前命中帧；由 VisionPlayer 的 frame-change 驱动目标面板。 */
 const currentFrame = ref<VisionFrame | null>(null)
@@ -72,6 +94,8 @@ const frameJson = computed(() =>
 const canWrite = computed(
   () => auth.role === 'admin' || auth.role === 'operator',
 )
+
+const isAdmin = computed(() => auth.role === 'admin')
 
 const isTerminal = computed(
   () => TERMINAL_STATUSES.includes(task.value?.status ?? ''),
@@ -152,6 +176,25 @@ function handleDetectionSelect(detectionId: string): void {
 /** 点击目标回跳播放器到该帧（秒），由播放器自行处理边界。 */
 function handleDetectionSeek(timestampMs: number): void {
   playerRef.value?.seek(timestampMs / 1000)
+}
+
+/** 事件时间戳：缺失或非法时返回 null，调用方不跳帧。 */
+function eventTimestamp(event: { payload: Record<string, unknown> | null }): number | null {
+  const raw = event.payload?.timestamp_ms
+  if (raw === null || raw === undefined || (typeof raw === 'string' && raw.trim() === '')) {
+    return null
+  }
+  const value = typeof raw === 'number' ? raw : Number(raw)
+  return Number.isFinite(value) && value >= 0 ? value : null
+}
+
+/** 点击事件行定位到对应帧；没有可用时间时不打扰播放器。 */
+function jumpToEvent(event: { payload: Record<string, unknown> | null }): void {
+  const timestamp = eventTimestamp(event)
+  if (timestamp === null) {
+    return
+  }
+  playerRef.value?.seek(timestamp / 1000)
 }
 
 /**
@@ -268,6 +311,32 @@ function handleAnalyze(): void {
   void runAction(() => visionApi.analyze(uid.value))
 }
 
+async function handleDelete(): Promise<void> {
+  if (!isAdmin.value || deleting.value) {
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      '将删除视频、结果文件与截图，保留任务摘要与事件记录。',
+      '删除任务',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  deleting.value = true
+  actionError.value = null
+  try {
+    await visionApi.deleteTask(uid.value)
+    ElMessage.success('任务文件已删除')
+    await router.push({ name: 'vision-records' })
+  } catch (cause) {
+    actionError.value = deleteErrorMessage(cause)
+  } finally {
+    deleting.value = false
+  }
+}
+
 onMounted(load)
 
 watch(uid, (next, previous) => {
@@ -336,6 +405,16 @@ onBeforeUnmount(() => {
           @click="handleAnalyze"
         >
           研判
+        </el-button>
+        <el-button
+          v-if="isAdmin"
+          type="danger"
+          plain
+          :loading="deleting"
+          data-test="delete-task"
+          @click="handleDelete"
+        >
+          删除
         </el-button>
       </div>
     </header>
@@ -514,17 +593,26 @@ onBeforeUnmount(() => {
               v-for="event in store.events"
               :key="event.id"
               class="task-detail__event"
+              data-test="event-row"
+              @click="jumpToEvent(event)"
             >
-              <el-tag size="small" effect="light">{{ event.event_type }}</el-tag>
-              <span class="task-detail__event-time">
-                {{ formatDateTime(event.occurred_at) }}
-              </span>
-              <span v-if="event.confidence !== null" class="task-detail__event-meta">
-                置信度 {{ formatConfidence(event.confidence) }}
-              </span>
-              <span v-if="event.severity" class="task-detail__event-meta">
-                级别 {{ event.severity }}
-              </span>
+              <EventThumb
+                :event-id="event.id"
+                :has-snapshot="event.has_snapshot"
+                :snapshots="snapshots"
+              />
+              <div class="task-detail__event-main">
+                <el-tag size="small" effect="light">{{ event.event_type }}</el-tag>
+                <span class="task-detail__event-time">
+                  {{ formatDateTime(event.occurred_at) }}
+                </span>
+                <span v-if="event.confidence !== null" class="task-detail__event-meta">
+                  置信度 {{ formatConfidence(event.confidence) }}
+                </span>
+                <span v-if="event.severity" class="task-detail__event-meta">
+                  级别 {{ event.severity }}
+                </span>
+              </div>
             </li>
           </ul>
         </el-card>
@@ -711,12 +799,19 @@ onBeforeUnmount(() => {
 
 .task-detail__event {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   padding: 8px 0;
   border-bottom: 1px solid #f1f5f9;
   font-size: 13px;
+  cursor: pointer;
+}
+
+.task-detail__event-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 
 .task-detail__event-time,

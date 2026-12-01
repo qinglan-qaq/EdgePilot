@@ -81,6 +81,7 @@ import Models from '../src/views/vision/Models.vue'
 import Overview from '../src/views/vision/Overview.vue'
 import Records from '../src/views/vision/Records.vue'
 import TaskDetail from '../src/views/vision/TaskDetail.vue'
+import EventThumb from '@/components/vision/EventThumb.vue'
 
 enableAutoUnmount(afterEach)
 
@@ -280,8 +281,10 @@ const EVENT_ROW = {
   confidence: 0.93,
   occurred_at: '2026-11-26T10:00:05+00:00',
   bbox: { x: 10, y: 10, w: 40, h: 80 },
-  payload: { task_uid: 'task-1', class_name: 'person' },
+  payload: { task_uid: 'task-1', class_name: 'person', timestamp_ms: 280 },
   dedup_key: 'dedup-1',
+  snapshot_path: 'jobs/task-1/evidence/frame-00000000.jpg',
+  has_snapshot: true,
 }
 
 const EVENTS_RESPONSE = Object.assign([EVENT_ROW], {
@@ -298,7 +301,7 @@ function makeTestRouter(): Router {
       { path: '/', component: { template: '<div />' } },
       { path: '/vision', component: { template: '<div />' } },
       { path: '/vision/detect', component: { template: '<div />' } },
-      { path: '/vision/records', component: { template: '<div />' } },
+      { path: '/vision/records', name: 'vision-records', component: { template: '<div />' } },
       { path: '/vision/records/:taskUid', component: { template: '<div />' } },
       { path: '/vision/models', component: { template: '<div />' } },
     ],
@@ -968,6 +971,76 @@ describe('任务详情页（Task 23）', () => {
     })
     expect(seekSpy).toHaveBeenCalledWith(0)
     expect(wrapper.find('[data-test="jump-notice"]').exists()).toBe(false)
+  })
+
+  it('事件行渲染缩略图并支持点击定位', async () => {
+    seekSpy.mockClear()
+    const wrapper = await mountPage(TaskDetail, '/vision/records/task-1', {
+      VisionPlayer: VisionPlayerStub,
+    })
+    await flushPromises()
+
+    const thumb = wrapper.findComponent(EventThumb)
+    expect(thumb.exists()).toBe(true)
+    await wrapper.find('[data-test="event-row"]').trigger('click')
+    expect(seekSpy).toHaveBeenCalledTimes(1)
+    expect(seekSpy).toHaveBeenCalledWith(0.28)
+  })
+
+  it('事件无时间戳时点击不 seek', async () => {
+    seekSpy.mockClear()
+    const untimed = {
+      ...EVENT_ROW,
+      payload: { task_uid: 'task-1', class_name: 'person' },
+    }
+    vi.mocked(visionApi.events).mockResolvedValue(
+      Object.assign([untimed], { items: [untimed], total: 1, page: 1, size: 20 }) as never,
+    )
+    const wrapper = await mountPage(TaskDetail, '/vision/records/task-1', {
+      VisionPlayer: VisionPlayerStub,
+    })
+    await flushPromises()
+
+    await wrapper.find('[data-test="event-row"]').trigger('click')
+    expect(seekSpy).not.toHaveBeenCalled()
+  })
+
+  it('admin 可在详情页删除并返回记录页', async () => {
+    authState.role = 'admin'
+    vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    vi.mocked(visionApi.deleteTask).mockResolvedValue({
+      task_uid: 'task-1',
+      deleted_files: 2,
+      already_purged: false,
+      purged_at: null,
+      audit_action: 'vision.cleanup',
+    })
+    const wrapper = await mountPage(TaskDetail, '/vision/records/task-1')
+    const button = wrapper.find('[data-test="delete-task"]')
+    expect(button.exists()).toBe(true)
+    await button.trigger('click')
+    await flushPromises()
+    expect(visionApi.deleteTask).toHaveBeenCalledWith('task-1')
+    expect(
+      (wrapper.vm as unknown as { $router: Router }).$router.currentRoute.value.name,
+    ).toBe('vision-records')
+  })
+
+  it('非 admin 不显示详情页删除入口', async () => {
+    const wrapper = await mountPage(TaskDetail, '/vision/records/task-1')
+    expect(wrapper.find('[data-test="delete-task"]').exists()).toBe(false)
+  })
+
+  it('删除 409 在页面显示错误', async () => {
+    authState.role = 'admin'
+    vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    vi.mocked(visionApi.deleteTask).mockRejectedValueOnce(
+      new ApiError(409, 409, '任务运行中，请先取消'),
+    )
+    const wrapper = await mountPage(TaskDetail, '/vision/records/task-1')
+    await wrapper.find('[data-test="delete-task"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('任务运行中，请先取消')
   })
 })
 
