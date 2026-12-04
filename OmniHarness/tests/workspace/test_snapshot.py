@@ -72,3 +72,22 @@ def test_create_checkpoint_hash_matches_checkpoint(tmp_path: Path) -> None:
     checkpoint = snapshotter.create_checkpoint("step-1")
 
     assert snapshotter.create_checkpoint_hash("step-1") == checkpoint.commit_hash
+
+
+def test_checkpoint_rollback_multi_step(tmp_path: Path) -> None:
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "custom").write_text("keep")
+    snapshotter = WorkspaceSnapshotter(tmp_path)
+    snapshotter.init()
+    (tmp_path / "a.py").write_text("one\n")
+    step1 = snapshotter.create_checkpoint("step-1")
+    (tmp_path / "a.py").write_text("two\n")
+    snapshotter.create_checkpoint("step-2")
+
+    snapshotter.rollback_to_step("step-1")
+
+    assert (tmp_path / "a.py").read_text() == "one\n"
+    assert snapshotter.current_head() == step1.commit_hash
+    assert (tmp_path / ".git" / "custom").read_text() == "keep"
+    diff = snapshotter.get_diff(step1.commit_hash, snapshotter.current_head())
+    assert diff == ""
