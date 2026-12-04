@@ -312,6 +312,7 @@ def manager() -> SandboxManager:
                     client,
                     workspaces_root=ROOT,
                     mounted_volumes=_engine_mounted_volumes(client),
+                    state_root=META_ROOT,
                 )
     return _manager
 

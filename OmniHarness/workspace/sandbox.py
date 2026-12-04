@@ -77,11 +77,13 @@ class SandboxManager:
         now: Callable[[], datetime] | None = None,
         mounted_volumes: set[str] | None = None,
         retry_sleep: Callable[[float], None] = time.sleep,
+        state_root: Path | None = None,
     ) -> None:
         self._client = client
         self._root = Path(workspaces_root)
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._retry_sleep = retry_sleep
+        self._state = JsonLedger(Path(state_root) / "sandboxes.json") if state_root else None
         self._lock = threading.RLock()
         self._map: dict[str, str] = {}
         self._infos: dict[str, SandboxInfo] = {}
@@ -346,6 +348,8 @@ class SandboxManager:
             if last is not None and (now - last).total_seconds() < _TOUCH_INTERVAL_SEC:
                 return
             self._last_label_write[sandbox_id] = now
+        if self._state is not None:
+            self._state.put(("last_used", sandbox_id), _iso(now))
         container = None
         try:
             container = self._client.containers.get(info.container_id)
@@ -839,6 +843,12 @@ class SandboxManager:
             status_map = {"running": "running", "created": "created"}
             created_at = _parse_iso(labels.get(_LABEL_CREATED), now)
             last_used = _parse_iso(labels.get(_LABEL_LAST_USED), now)
+            if self._state is not None:
+                stored_last_used = self._state.get(("last_used", sandbox_id))
+                if isinstance(stored_last_used, str):
+                    persisted = _parse_iso(stored_last_used, last_used)
+                    if persisted > last_used:
+                        last_used = persisted
             workdir = labels.get(_LABEL_WORKDIR) or str(
                 Path(os.path.realpath(self._root)) / workspace_id
             )

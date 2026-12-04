@@ -405,3 +405,35 @@ async def test_worktree_workdir_symlink_is_rejected(tmp_path: Path) -> None:
         await manager.create(spec)
 
     assert exc.value.code == "path_escape"
+
+
+@pytest.mark.asyncio
+async def test_last_used_survives_restart_via_state_ledger(tmp_path: Path) -> None:
+    clock = [datetime(2026, 12, 4, tzinfo=timezone.utc)]
+    docker = FakeDocker()
+    docker.volumes.create("workspace_data")
+    first = SandboxManager(
+        docker,
+        workspaces_root=tmp_path,
+        mounted_volumes={"workspace_data"},
+        retry_sleep=lambda _seconds: None,
+        now=lambda: clock[0],
+        state_root=tmp_path / "state",
+    )
+    info = await first.create(SandboxSpec(workspace_id="ws1", workspaces_root=str(tmp_path)))
+    await first.start(info.sandbox_id)
+    clock[0] += timedelta(minutes=5)
+    await first.get(info.sandbox_id)
+
+    clock[0] += timedelta(minutes=7)
+    restarted = SandboxManager(
+        docker,
+        workspaces_root=tmp_path,
+        mounted_volumes={"workspace_data"},
+        retry_sleep=lambda _seconds: None,
+        now=lambda: clock[0],
+        state_root=tmp_path / "state",
+    )
+    report = await restarted.reclaim_expired(ttl_sec=10 * 60)
+
+    assert report.removed == []
