@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import logging
@@ -15,8 +16,10 @@ import re
 import tempfile
 import threading
 import uuid
+from collections import OrderedDict
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Iterator, Literal
 
 import docker
 from fastapi import Depends, FastAPI, Header, Request, Response
@@ -24,6 +27,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .models import HarnessError, SandboxSpec
 from .sandbox import SandboxManager
@@ -38,6 +42,7 @@ ROOT = Path(os.environ.get("HARNESS_WORKSPACES_ROOT", "/data/workspaces"))
 _WORKSPACE_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _HASH_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 _DIFF_LIMIT = 256 * 1024
+_CACHE_LIMIT = 1024
 
 
 def require_token(
@@ -52,9 +57,10 @@ app = FastAPI(title="OmniHarness workspace-engine", version="0.1.0", dependencie
 
 _manager: SandboxManager | None = None
 _manager_lock = threading.Lock()
-_checkpoint_cache: dict[tuple[str, str], dict[str, Any]] = {}
-_batch_cache: dict[tuple[str, str], dict[str, Any]] = {}
+_checkpoint_cache: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+_batch_cache: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
 _revisions: dict[str, int] = {}
+_workspace_locks: dict[str, threading.Lock] = {}
 _state_lock = threading.Lock()
 
 
@@ -161,6 +167,52 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
     )
 
 
+def _http_code(status_code: int) -> str:
+    if status_code == 404:
+        return "not_found"
+    if status_code == 405:
+        return "method_not_allowed"
+    return f"http_{status_code}"
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_error_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+    detail = exc.detail
+    if isinstance(detail, dict):
+        code = str(detail.get("code") or _http_code(exc.status_code))
+        value = detail.get("message") or detail.get("detail") or detail
+        message = str(value)
+        payload = {key: item for key, item in detail.items() if key not in {"code", "message", "detail"}}
+    else:
+        code = _http_code(exc.status_code)
+        message = str(detail)
+        payload = {}
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "code": code,
+            "message": message,
+            "detail": payload,
+            "trace_id": _trace_id(request),
+        },
+        headers=getattr(exc, "headers", None),
+    )
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    logger.exception("unhandled error on %s %s", request.method, request.url.path)
+    return JSONResponse(
+        status_code=500,
+        content={
+            "code": "internal_error",
+            "message": "internal server error",
+            "detail": None,
+            "trace_id": _trace_id(request),
+        },
+    )
+
+
 def _docker_client() -> Any:
     try:
         return docker.from_env()
@@ -212,6 +264,73 @@ def _safe_path(workspace_id: str, rel_path: str) -> Path:
     if target == root:
         raise HarnessError("invalid_argument", "path must point to a file")
     return target
+
+
+def _workspace_lock(workspace_id: str) -> threading.Lock:
+    with _state_lock:
+        lock = _workspace_locks.get(workspace_id)
+        if lock is None:
+            lock = threading.Lock()
+            _workspace_locks[workspace_id] = lock
+        return lock
+
+
+def _acquire_workspace(workspace_id: str) -> threading.Lock:
+    lock = _workspace_lock(workspace_id)
+    if not lock.acquire(blocking=False):
+        raise HarnessError(
+            "workspace_busy",
+            f"workspace {workspace_id} already has an active operation",
+            retryable=True,
+        )
+    return lock
+
+
+@contextmanager
+def _workspace_lease(workspace_id: str) -> Iterator[None]:
+    lock = _acquire_workspace(workspace_id)
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def _cache_get(cache: OrderedDict[tuple[str, str], dict[str, Any]], key: tuple[str, str]) -> dict[str, Any] | None:
+    with _state_lock:
+        value = cache.get(key)
+        if value is not None:
+            cache.move_to_end(key)
+        return value
+
+
+def _cache_put(
+    cache: OrderedDict[tuple[str, str], dict[str, Any]],
+    key: tuple[str, str],
+    value: dict[str, Any],
+) -> None:
+    with _state_lock:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > _CACHE_LIMIT:
+            cache.popitem(last=False)
+
+
+def _revision_for(workspace_id: str) -> int:
+    with _state_lock:
+        return _revisions.get(workspace_id, 0)
+
+
+async def _kill_active_execs(workspace_id: str) -> None:
+    sandbox_manager = manager()
+    for info in await sandbox_manager.list_active():
+        if info.workspace_id != workspace_id:
+            continue
+        try:
+            await sandbox_manager.kill_process_group(info.sandbox_id)
+        except HarnessError as exc:
+            logger.warning(
+                "rollback could not kill execs for sandbox %s: %s", info.sandbox_id, exc.message
+            )
 
 
 def _sha256(data: bytes) -> str:
@@ -298,6 +417,10 @@ def _validate_exec_env(env: dict[str, str] | None) -> None:
 
 @app.get("/health")
 def health() -> dict[str, str]:
+    try:
+        docker.from_env().ping()
+    except Exception:
+        return {"status": "ok", "docker": "degraded"}
     return {"status": "ok", "docker": "ok"}
 
 
@@ -311,11 +434,23 @@ async def create_sandbox(spec: SandboxSpec) -> dict[str, Any]:
 
 @app.post("/internal/v1/sandboxes/{sandbox_id}/exec")
 async def exec_sandbox(sandbox_id: str, body: ExecBody) -> dict[str, Any]:
-    _validate_exec_env(body.env)
-    result = await manager().exec_command(
-        sandbox_id, body.cmd, body.timeout_sec, cwd=body.cwd, env=body.env
-    )
-    return result.model_dump(mode="json")
+    info = await manager().get(sandbox_id)
+    lock = _workspace_lock(info.workspace_id)
+    acquired = await asyncio.to_thread(lock.acquire, False)
+    if not acquired:
+        raise HarnessError(
+            "workspace_busy",
+            f"workspace {info.workspace_id} already has an active operation",
+            retryable=True,
+        )
+    try:
+        _validate_exec_env(body.env)
+        result = await manager().exec_command(
+            sandbox_id, body.cmd, body.timeout_sec, cwd=body.cwd, env=body.env
+        )
+        return result.model_dump(mode="json")
+    finally:
+        await asyncio.to_thread(lock.release)
 
 
 @app.post("/internal/v1/sandboxes/{sandbox_id}/kill_pgid")
@@ -350,22 +485,23 @@ async def delete_sandbox(sandbox_id: str, remove_volume: bool = False) -> Any:
 @app.post("/internal/v1/workspaces/{workspace_id}/checkpoints")
 def checkpoint(workspace_id: str, body: CheckpointBody) -> dict[str, Any]:
     key = (workspace_id, body.step_id)
-    with _state_lock:
-        cached = _checkpoint_cache.get(key)
-    if cached is not None:
-        return cached
-    result = _snapshotter(workspace_id).create_checkpoint(body.step_id, body.metadata)
-    payload = result.model_dump(mode="json")
-    with _state_lock:
-        _checkpoint_cache.setdefault(key, payload)
-    return payload
+    with _workspace_lease(workspace_id):
+        cached = _cache_get(_checkpoint_cache, key)
+        if cached is not None:
+            return {**cached, "noop": True}
+        result = _snapshotter(workspace_id).create_checkpoint(body.step_id, body.metadata)
+        payload = result.model_dump(mode="json")
+        _cache_put(_checkpoint_cache, key, payload)
+        return payload
 
 
 @app.post("/internal/v1/workspaces/{workspace_id}/rollback")
 def rollback(workspace_id: str, body: RollbackBody) -> dict[str, Any]:
-    snapshotter = _snapshotter(workspace_id)
-    snapshotter.rollback_to_step(body.step_id)
-    return {"rolled_back": True, "commit_hash": snapshotter.current_head()}
+    with _workspace_lease(workspace_id):
+        asyncio.run(_kill_active_execs(workspace_id))
+        snapshotter = _snapshotter(workspace_id)
+        snapshotter.rollback_to_step(body.step_id)
+        return {"rolled_back": True, "commit_hash": snapshotter.current_head()}
 
 
 @app.get("/internal/v1/workspaces/{workspace_id}/diff")
@@ -379,76 +515,76 @@ def diff(workspace_id: str, from_hash: str, to_hash: str) -> dict[str, Any]:
 @app.post("/internal/v1/workspaces/{workspace_id}/files/batch")
 def files_batch(workspace_id: str, body: FileBatchBody) -> dict[str, Any]:
     key = (workspace_id, body.batch_id)
-    with _state_lock:
-        cached = _batch_cache.get(key)
-    if cached is not None:
-        return cached
+    with _workspace_lease(workspace_id):
+        cached = _cache_get(_batch_cache, key)
+        if cached is not None:
+            return cached
 
-    targets: list[tuple[FileOpBody, Path]] = []
-    conflicts: list[dict[str, Any]] = []
-    for op in body.ops:
-        target = _safe_path(workspace_id, op.path)
-        targets.append((op, target))
-        if op.base_sha256 is not None:
-            current = _file_sha256(target)
-            if current != op.base_sha256.lower():
-                conflicts.append(
-                    {
-                        "path": op.path,
-                        "base_sha256": op.base_sha256,
-                        "actual_sha256": current,
-                    }
-                )
+        targets: list[tuple[FileOpBody, Path]] = []
+        conflicts: list[dict[str, Any]] = []
+        for op in body.ops:
+            target = _safe_path(workspace_id, op.path)
+            targets.append((op, target))
+            if op.base_sha256 is not None:
+                current = _file_sha256(target)
+                if current != op.base_sha256.lower():
+                    conflicts.append(
+                        {
+                            "path": op.path,
+                            "base_sha256": op.base_sha256,
+                            "actual_sha256": current,
+                        }
+                    )
 
-    if conflicts:
-        result: dict[str, Any] = {
-            "applied": 0,
-            "revision": _revisions.get(workspace_id, 0),
-            "failed": [],
-            "conflicts": conflicts,
-        }
+        if conflicts:
+            return {
+                "applied": 0,
+                "revision": _revision_for(workspace_id),
+                "failed": [],
+                "conflicts": conflicts,
+            }
+
+        applied = 0
+        failed: list[dict[str, Any]] = []
+        for op, target in targets:
+            try:
+                if op.op == "DELETE":
+                    target.unlink(missing_ok=True)
+                else:
+                    data = _decode_content(op.patch_or_content)
+                    expected = op.sha256 or (op.patch_or_content or {}).get("sha256")
+                    if expected and _sha256(data) != expected.lower():
+                        raise ValueError("sha256 mismatch")
+                    _atomic_write(target, data)
+                applied += 1
+            except Exception as exc:
+                failed.append({"path": op.path, "error": str(exc)})
+                break
+
         with _state_lock:
-            _batch_cache.setdefault(key, result)
+            if applied:
+                _revisions[workspace_id] = _revisions.get(workspace_id, 0) + 1
+            revision = _revisions.get(workspace_id, 0)
+        result: dict[str, Any] = {
+            "applied": applied,
+            "revision": revision,
+            "failed": failed,
+            "conflicts": [],
+        }
+        if not failed:
+            _cache_put(_batch_cache, key, result)
         return result
-
-    applied = 0
-    failed: list[dict[str, Any]] = []
-    for op, target in targets:
-        try:
-            if op.op == "DELETE":
-                target.unlink(missing_ok=True)
-            else:
-                data = _decode_content(op.patch_or_content)
-                expected = op.sha256 or (op.patch_or_content or {}).get("sha256")
-                if expected and _sha256(data) != expected.lower():
-                    raise ValueError("sha256 mismatch")
-                _atomic_write(target, data)
-            applied += 1
-        except Exception as exc:
-            failed.append({"path": op.path, "error": str(exc)})
-            break
-
-    if applied:
-        _revisions[workspace_id] = _revisions.get(workspace_id, 0) + 1
-    result = {
-        "applied": applied,
-        "revision": _revisions.get(workspace_id, 0),
-        "failed": failed,
-        "conflicts": [],
-    }
-    with _state_lock:
-        _batch_cache.setdefault(key, result)
-    return result
 
 
 @app.post("/internal/v1/workspaces/{workspace_id}/swarm/merge")
 def swarm_merge(workspace_id: str, body: MergeBody) -> dict[str, Any]:
-    snapshotter = _snapshotter(workspace_id)
-    coordinator = SwarmWorkspaceCoordinator(
-        snapshotter,
-        _workspace_root(workspace_id),
-        workspaces_root=ROOT,
-        sandbox_manager=manager(),
-    )
-    result = coordinator.merge_agent_branch(body.agent_id, body.verify_cmd)
-    return result.model_dump(mode="json")
+    with _workspace_lease(workspace_id):
+        snapshotter = _snapshotter(workspace_id)
+        coordinator = SwarmWorkspaceCoordinator(
+            snapshotter,
+            _workspace_root(workspace_id),
+            workspaces_root=ROOT,
+            sandbox_manager=manager(),
+        )
+        result = coordinator.merge_agent_branch(body.agent_id, body.verify_cmd)
+        return result.model_dump(mode="json")
