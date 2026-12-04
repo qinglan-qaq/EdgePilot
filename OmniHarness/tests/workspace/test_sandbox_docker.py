@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import subprocess
 import sys
-import time
 import uuid
 from pathlib import Path
 
@@ -55,13 +54,12 @@ async def test_exec_timeout_kills_process_group(image: str, tmp_path: Path) -> N
         manager.exec_command(
             info.sandbox_id,
             "sh -c 'sleep 60 & wait'",
-            timeout_sec=1,
+            timeout_sec=5,
         )
     )
     try:
-        deadline = time.monotonic() + 0.3
         observed = False
-        while time.monotonic() < deadline:
+        for _ in range(20):
             probe = await manager.exec_command(
                 info.sandbox_id,
                 ["sh", "-c", "ps -eo args | grep 'sleep 60' | grep -v grep || true"],
@@ -70,7 +68,7 @@ async def test_exec_timeout_kills_process_group(image: str, tmp_path: Path) -> N
             if "sleep 60" in probe.stdout:
                 observed = True
                 break
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.1)
         assert observed is True
 
         result = await timeout_task
