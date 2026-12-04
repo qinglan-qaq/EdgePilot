@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 import uuid
 from datetime import datetime, timezone
@@ -15,6 +16,8 @@ except ModuleNotFoundError:  # pragma: no cover - only hit when docker SDK is no
     NotFound = KeyError  # type: ignore[assignment,misc]
     APIError = RuntimeError  # type: ignore[assignment,misc]
 
+
+logger = logging.getLogger(__name__)
 
 
 class SandboxManager:
@@ -31,6 +34,7 @@ class SandboxManager:
         self._map: dict[str, str] = {}
         self._infos: dict[str, SandboxInfo] = {}
         self._specs: dict[str, SandboxSpec] = {}
+        self.active_execs: dict[str, list[tuple[str, int | None]]] = {}
 
     def _container(self, sandbox_id: str):
         container_id = self._map.get(sandbox_id)
@@ -201,6 +205,28 @@ class SandboxManager:
             raise HarnessError("path_escape", f"cwd {cwd} is outside workspace roots")
         return normalized
 
+    def _register_exec(self, sandbox_id: str, exec_id: str) -> None:
+        self.active_execs.setdefault(sandbox_id, []).append((exec_id, None))
+
+    def _set_exec_pgid(self, sandbox_id: str, exec_id: str, pgid: int) -> None:
+        entries = self.active_execs.get(sandbox_id)
+        if not entries:
+            return
+        for index, (tracked_id, _) in enumerate(entries):
+            if tracked_id == exec_id:
+                entries[index] = (exec_id, pgid)
+                return
+
+    def _deregister_exec(self, sandbox_id: str, exec_id: str) -> None:
+        entries = self.active_execs.get(sandbox_id)
+        if not entries:
+            return
+        remaining = [entry for entry in entries if entry[0] != exec_id]
+        if remaining:
+            self.active_execs[sandbox_id] = remaining
+        else:
+            self.active_execs.pop(sandbox_id, None)
+
     async def exec_command(
         self,
         sandbox_id: str,
@@ -231,24 +257,25 @@ class SandboxManager:
                 environment=environment,
                 workdir=workdir,
             )
-            stream = await asyncio.to_thread(
-                container.client.api.exec_start,
-                exec_obj["Id"],
-                stream=True,
-                demux=True,
-            )
         except Exception as exc:
             raise HarnessError(
                 "exec_failed",
-                "exec start failed",
+                "exec create failed",
                 retryable=True,
                 detail={"cause": str(exc)},
             ) from exc
+
+        self._register_exec(sandbox_id, exec_id)
         stdout: list[bytes] = []
         stderr: list[bytes] = []
+        detail: dict = {}
         timed_out = False
         truncated = False
         total_bytes = 0
+        read_error: str | None = None
+        stream = None
+        pgid_task: asyncio.Task[int | None] | None = None
+        reader: asyncio.Task | None = None
 
         def append(bucket: list[bytes], chunk: bytes, stream_name: str) -> None:
             nonlocal truncated, total_bytes
@@ -265,42 +292,101 @@ class SandboxManager:
                 on_output(stream_name, chunk.decode("utf-8", "replace"))
 
         def read() -> None:
+            nonlocal read_error, truncated, total_bytes
             try:
                 for out, err in stream:
                     if out:
                         append(stdout, out, "stdout")
                     if err:
                         append(stderr, err, "stderr")
-            except Exception:
-                # The stream is closed from the event loop on timeout; the
-                # reader thread may observe a shutdown-related error.
-                pass
+            except Exception as exc:
+                read_error = f"stream read failed: {exc}"
+                message = read_error.encode("utf-8", "replace")
+                remaining = 1024 * 1024 - total_bytes
+                if remaining > 0:
+                    stderr.append(message[:remaining])
+                    total_bytes += min(len(message), remaining)
+                if len(message) > remaining:
+                    truncated = True
 
-        reader = asyncio.create_task(asyncio.to_thread(read))
         try:
-            await asyncio.wait_for(reader, timeout=timeout_sec)
-        except asyncio.TimeoutError:
-            timed_out = True
-            pgid = await self._read_pgid(container, exec_id)
-            if pgid is not None:
-                await self._kill_pgid(container, pgid)
             try:
-                stream.close()
-            except Exception:
-                pass
-            try:
-                await asyncio.wait_for(reader, timeout=1)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                pass
+                stream = await asyncio.to_thread(
+                    container.client.api.exec_start,
+                    exec_obj["Id"],
+                    stream=True,
+                    demux=True,
+                )
+            except Exception as exc:
+                raise HarnessError(
+                    "exec_failed",
+                    "exec start failed",
+                    retryable=True,
+                    detail={"cause": str(exc)},
+                ) from exc
+            pgid_task = asyncio.create_task(
+                self._track_pgid(sandbox_id, container, exec_id)
+            )
+            reader = asyncio.create_task(asyncio.to_thread(read))
+            done, _ = await asyncio.wait({reader}, timeout=timeout_sec)
+            if not done:
+                timed_out = True
+                pgid = await pgid_task
+                if pgid is not None:
+                    await self._kill_pgid(container, pgid)
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+                await asyncio.wait({reader}, timeout=1)
+                if pgid is not None and await self._pgid_survives(container, pgid):
+                    detail["pgid_leaked"] = True
+                    logger.warning(
+                        "exec %s in sandbox %s leaked pgid %s after timeout",
+                        exec_id,
+                        sandbox_id,
+                        pgid,
+                    )
+        finally:
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            if pgid_task is not None:
+                if not pgid_task.done():
+                    pgid_task.cancel()
+                try:
+                    await pgid_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
+            if reader is not None:
+                if not reader.done():
+                    reader.cancel()
+                try:
+                    await reader
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
+            self._deregister_exec(sandbox_id, exec_id)
+            await self._remove_pgid_file(container, exec_id)
+
         duration_ms = int((time.monotonic() - started) * 1000)
         if timed_out:
-            code = 0
+            code = 124
+        elif read_error is not None:
+            code = 1
         else:
             try:
                 inspected = await asyncio.to_thread(
                     container.client.api.exec_inspect, exec_obj["Id"]
                 )
                 code = inspected.get("ExitCode", 1)
+                if code is None:
+                    code = 1
             except Exception:
                 code = 1
         self._infos[sandbox_id] = info.model_copy(update={"last_used_at": self._now()})
@@ -311,25 +397,64 @@ class SandboxManager:
             duration_ms=duration_ms,
             timed_out=timed_out,
             truncated=truncated,
+            detail=detail,
         )
 
-    async def _read_pgid(self, container, exec_id: str) -> int | None:
+    async def _track_pgid(self, sandbox_id: str, container, exec_id: str) -> int | None:
+        pgid = await self._read_pgid(container, exec_id)
+        if pgid is not None:
+            self._set_exec_pgid(sandbox_id, exec_id, pgid)
+        return pgid
+
+    async def _read_pgid(self, container, exec_id: str, timeout_sec: float = 2.0) -> int | None:
+        deadline = time.monotonic() + timeout_sec
+        while True:
+            try:
+                result = await asyncio.to_thread(
+                    container.exec_run,
+                    ["sh", "-c", f"cat /tmp/harness/{exec_id}.pgid 2>/dev/null || true"],
+                )
+                text = result.output.decode("utf-8", "replace").strip()
+                if text.isdigit():
+                    return int(text)
+            except Exception:
+                pass
+            if time.monotonic() >= deadline:
+                return None
+            await asyncio.sleep(0.1)
+
+    async def _remove_pgid_file(self, container, exec_id: str) -> None:
         try:
-            result = await asyncio.to_thread(
+            await asyncio.to_thread(
                 container.exec_run,
-                ["sh", "-c", f"cat /tmp/harness/{exec_id}.pgid 2>/dev/null || true"],
+                ["rm", "-f", f"/tmp/harness/{exec_id}.pgid"],
             )
         except Exception:
-            return None
-        text = result.output.decode("utf-8", "replace").strip()
-        return int(text) if text.isdigit() else None
+            pass
+
+    async def _pgid_survives(self, container, pgid: int, timeout_sec: float = 2.0) -> bool:
+        deadline = time.monotonic() + timeout_sec
+        while True:
+            try:
+                result = await asyncio.to_thread(
+                    container.exec_run,
+                    ["kill", "-0", "--", f"-{pgid}"],
+                )
+                alive = result.exit_code == 0
+            except Exception:
+                alive = False
+            if not alive:
+                return False
+            if time.monotonic() >= deadline:
+                return True
+            await asyncio.sleep(0.1)
 
     async def _kill_pgid(self, container, pgid: int) -> None:
         try:
             exec_obj = await asyncio.to_thread(
                 container.client.api.exec_create,
                 container.id,
-                ["kill", "-KILL", f"-{pgid}"],
+                ["kill", "-KILL", "--", f"-{pgid}"],
             )
             await asyncio.to_thread(container.client.api.exec_start, exec_obj["Id"])
         except Exception:
@@ -337,23 +462,40 @@ class SandboxManager:
             pass
 
     async def kill_process_group(self, sandbox_id: str, pgid: int | None = None) -> None:
-        if pgid is None:
-            raise HarnessError("exec_failed", "active pgid is unknown; pass pgid explicitly")
         container = self._container(sandbox_id)
-        try:
-            exec_obj = await asyncio.to_thread(
-                container.client.api.exec_create,
-                container.id,
-                ["kill", "-KILL", f"-{pgid}"],
+        if pgid is None:
+            targets = sorted(
+                {
+                    tracked_pgid
+                    for _, tracked_pgid in self.active_execs.get(sandbox_id, [])
+                    if tracked_pgid is not None
+                }
             )
-            await asyncio.to_thread(container.client.api.exec_start, exec_obj["Id"])
-        except Exception as exc:
+            if not targets:
+                raise HarnessError(
+                    "exec_failed",
+                    "no active pgid is known; pass pgid explicitly",
+                )
+        else:
+            targets = [pgid]
+        failure: Exception | None = None
+        for target in targets:
+            try:
+                exec_obj = await asyncio.to_thread(
+                    container.client.api.exec_create,
+                    container.id,
+                    ["kill", "-KILL", "--", f"-{target}"],
+                )
+                await asyncio.to_thread(container.client.api.exec_start, exec_obj["Id"])
+            except Exception as exc:
+                failure = exc
+        if failure is not None:
             raise HarnessError(
                 "exec_failed",
                 "process group kill failed",
                 retryable=True,
-                detail={"cause": str(exc)},
-            ) from exc
+                detail={"cause": str(failure)},
+            ) from failure
 
     async def reclaim_expired(self, ttl_sec: int, *, remove_volumes: bool = False) -> ReclaimReport:
         now = self._now()

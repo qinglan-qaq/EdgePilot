@@ -117,6 +117,7 @@ class ExecResult(BaseModel):
     duration_ms: int
     timed_out: bool
     truncated: bool = False
+    detail: dict = Field(default_factory=dict)
 
 
 class ReclaimReport(BaseModel):

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -49,19 +51,49 @@ async def test_exec_timeout_kills_process_group(image: str, tmp_path: Path) -> N
     )
     info = await manager.create(spec)
     await manager.start(info.sandbox_id)
-    try:
-        result = await manager.exec_command(
+    timeout_task = asyncio.create_task(
+        manager.exec_command(
             info.sandbox_id,
             "sh -c 'sleep 60 & wait'",
             timeout_sec=1,
         )
+    )
+    try:
+        deadline = time.monotonic() + 0.3
+        observed = False
+        while time.monotonic() < deadline:
+            probe = await manager.exec_command(
+                info.sandbox_id,
+                ["sh", "-c", "ps -eo args | grep 'sleep 60' | grep -v grep || true"],
+                timeout_sec=1,
+            )
+            if "sleep 60" in probe.stdout:
+                observed = True
+                break
+            await asyncio.sleep(0.05)
+        assert observed is True
+
+        result = await timeout_task
         assert result.timed_out is True
+        assert result.exit_code == 124
         check = await manager.exec_command(
             info.sandbox_id,
             ["sh", "-c", "ps -eo args | grep 'sleep 60' | grep -v grep || true"],
             timeout_sec=5,
         )
         assert check.stdout.strip() == ""
+        assert manager.active_execs == {}
+        container = client.containers.get(info.container_id)
+        leftovers = await asyncio.to_thread(
+            container.exec_run, ["sh", "-c", "ls /tmp/harness 2>/dev/null || true"]
+        )
+        assert leftovers.output.decode().strip() == ""
     finally:
+        if not timeout_task.done():
+            timeout_task.cancel()
+        try:
+            await timeout_task
+        except asyncio.CancelledError:
+            pass
         await manager.stop(info.sandbox_id, remove_volume=True)
         client.volumes.get(volume).remove()
