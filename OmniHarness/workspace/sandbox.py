@@ -227,6 +227,16 @@ class SandboxManager:
         else:
             self.active_execs.pop(sandbox_id, None)
 
+    def _prune_exec_pgids(self, sandbox_id: str, pgids: set[int]) -> None:
+        entries = self.active_execs.get(sandbox_id)
+        if not entries:
+            return
+        remaining = [entry for entry in entries if entry[1] not in pgids]
+        if remaining:
+            self.active_execs[sandbox_id] = remaining
+        else:
+            self.active_execs.pop(sandbox_id, None)
+
     async def exec_command(
         self,
         sandbox_id: str,
@@ -435,14 +445,31 @@ class SandboxManager:
     async def _pgid_survives(self, container, pgid: int, timeout_sec: float = 2.0) -> bool:
         deadline = time.monotonic() + timeout_sec
         while True:
+            script = (
+                f"ps -eo pgid=,stat= | awk '$1 == {pgid} && $2 !~ /^Z/ {{print}}'"
+            )
             try:
                 result = await asyncio.to_thread(
                     container.exec_run,
-                    ["kill", "-0", "--", f"-{pgid}"],
+                    ["sh", "-c", script],
                 )
-                alive = result.exit_code == 0
-            except Exception:
-                alive = False
+            except Exception as exc:
+                logger.warning(
+                    "pgid %s residual check failed in container %s: %s",
+                    pgid,
+                    getattr(container, "id", "unknown"),
+                    exc,
+                )
+                return False
+            if result.exit_code != 0:
+                logger.warning(
+                    "pgid %s residual check exited %s in container %s",
+                    pgid,
+                    result.exit_code,
+                    getattr(container, "id", "unknown"),
+                )
+                return False
+            alive = bool(result.output.decode("utf-8", "replace").strip())
             if not alive:
                 return False
             if time.monotonic() >= deadline:
@@ -479,6 +506,7 @@ class SandboxManager:
         else:
             targets = [pgid]
         failure: Exception | None = None
+        killed: set[int] = set()
         for target in targets:
             try:
                 exec_obj = await asyncio.to_thread(
@@ -487,8 +515,15 @@ class SandboxManager:
                     ["kill", "-KILL", "--", f"-{target}"],
                 )
                 await asyncio.to_thread(container.client.api.exec_start, exec_obj["Id"])
+                inspected = await asyncio.to_thread(
+                    container.client.api.exec_inspect, exec_obj["Id"]
+                )
+                if inspected.get("ExitCode", 1) == 0:
+                    killed.add(target)
             except Exception as exc:
                 failure = exc
+        if killed:
+            self._prune_exec_pgids(sandbox_id, killed)
         if failure is not None:
             raise HarnessError(
                 "exec_failed",

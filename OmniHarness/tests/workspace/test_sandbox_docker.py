@@ -76,6 +76,7 @@ async def test_exec_timeout_kills_process_group(image: str, tmp_path: Path) -> N
         result = await timeout_task
         assert result.timed_out is True
         assert result.exit_code == 124
+        assert not result.detail.get("pgid_leaked")
         check = await manager.exec_command(
             info.sandbox_id,
             ["sh", "-c", "ps -eo args | grep 'sleep 60' | grep -v grep || true"],
