@@ -45,7 +45,7 @@ def call_with_retry(
     while True:
         try:
             return func()
-        except BaseException as exc:  # noqa: BLE001 - re-raised below
+        except Exception as exc:
             if attempt >= len(delays) or not retry_if(exc):
                 raise
             sleep(delays[attempt])
