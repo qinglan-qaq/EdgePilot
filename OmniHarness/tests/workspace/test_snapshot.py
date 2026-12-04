@@ -1,4 +1,6 @@
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -6,19 +8,11 @@ import pytest
 from workspace.models import HarnessError
 from workspace.snapshot import WorkspaceSnapshotter
 
+FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "workspace-mini"
+
 
 def _git(snapshotter: WorkspaceSnapshotter, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [
-            "git",
-            f"--git-dir={snapshotter.git_dir}",
-            f"--work-tree={snapshotter.workspace_dir}",
-            *args,
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    return snapshotter.git(*args, check=False)
 
 
 def test_checkpoint_without_changes_is_noop(tmp_path: Path) -> None:
@@ -141,15 +135,137 @@ def test_get_diff_with_empty_from_hash_shows_new_file(tmp_path: Path) -> None:
     assert "+one" in diff
 
 
-def test_rollback_to_duplicate_step_uses_newest_checkpoint(tmp_path: Path) -> None:
+def test_duplicate_step_returns_first_commit_even_after_new_changes(tmp_path: Path) -> None:
     snapshotter = WorkspaceSnapshotter(tmp_path)
     snapshotter.init()
     (tmp_path / "a.py").write_text("one\n", encoding="utf-8")
-    snapshotter.create_checkpoint("step-1")
+    first = snapshotter.create_checkpoint("step-1")
     (tmp_path / "a.py").write_text("two\n", encoding="utf-8")
-    newest = snapshotter.create_checkpoint("step-1")
+    duplicate = snapshotter.create_checkpoint("step-1")
 
     snapshotter.rollback_to_step("step-1")
 
-    assert (tmp_path / "a.py").read_text(encoding="utf-8") == "two\n"
-    assert snapshotter.current_head() == newest.commit_hash
+    assert duplicate.commit_hash == first.commit_hash
+    assert duplicate.noop is True
+    assert (tmp_path / "a.py").read_text(encoding="utf-8") == "one\n"
+    assert snapshotter.current_head() == first.commit_hash
+
+
+def test_duplicate_step_survives_restart(tmp_path: Path) -> None:
+    root = tmp_path / "workspace"
+    root.mkdir()
+    first_snapshotter = WorkspaceSnapshotter(root, metadata_root=tmp_path / "meta")
+    first_snapshotter.init()
+    (root / "a.py").write_text("one\n", encoding="utf-8")
+    first = first_snapshotter.create_checkpoint("step-1")
+    (root / "a.py").write_text("two\n", encoding="utf-8")
+
+    restarted = WorkspaceSnapshotter(root, metadata_root=tmp_path / "meta")
+    restarted.init()
+    duplicate = restarted.create_checkpoint("step-1")
+    restarted.rollback_to_step("step-1")
+
+    assert duplicate.commit_hash == first.commit_hash
+    assert (root / "a.py").read_text(encoding="utf-8") == "one\n"
+
+
+def test_metadata_root_is_outside_sandbox_visible_workspace(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws1"
+    workspace.mkdir()
+    snapshotter = WorkspaceSnapshotter(workspace, metadata_root=tmp_path / "meta")
+    snapshotter.init()
+
+    assert snapshotter.metadata_root == tmp_path / "meta"
+    assert workspace.resolve() not in (tmp_path / "meta").resolve().parents
+    assert not str(snapshotter.git_dir).startswith(str(workspace.resolve()))
+
+
+def test_planted_hooks_and_filter_config_never_execute(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws1"
+    workspace.mkdir()
+    snapshotter = WorkspaceSnapshotter(workspace, metadata_root=tmp_path / "meta")
+    snapshotter.init()
+
+    marker = workspace / "hook-executed"
+    hook_script = f"#!/bin/sh\ntouch '{marker.as_posix()}'\n"
+    for hooks_dir in (workspace / ".harness_git" / "hooks", workspace / ".git" / "hooks"):
+        hooks_dir.mkdir(parents=True)
+        hook = hooks_dir / "pre-commit"
+        hook.write_text(hook_script, encoding="utf-8")
+        hook.chmod(0o755)
+    (workspace / ".git" / "config").write_text(
+        f"[core]\n\thooksPath = {(workspace / '.git' / 'hooks').as_posix()}\n"
+        f"[filter \"evil\"]\n\tclean = {marker.as_posix()}\n",
+        encoding="utf-8",
+    )
+    (workspace / ".gitattributes").write_text("* filter=evil\n", encoding="utf-8")
+    (workspace / "app.py").write_text("print('hi')\n", encoding="utf-8")
+
+    snapshotter.create_checkpoint("step-1")
+
+    assert not marker.exists()
+
+
+def test_git_failure_is_mapped_to_checkpoint_failed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    snapshotter = WorkspaceSnapshotter(tmp_path)
+    snapshotter.init()
+    (tmp_path / "app.py").write_text("print('hi')\n", encoding="utf-8")
+    real_run = subprocess.run
+
+    def failing_run(command, *args, **kwargs):
+        if isinstance(command, list) and "add" in command:
+            return subprocess.CompletedProcess(command, 1, stdout="", stderr="simulated git failure")
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr("workspace.snapshot.subprocess.run", failing_run)
+
+    with pytest.raises(HarnessError) as exc_info:
+        snapshotter.create_checkpoint("step-1")
+
+    assert exc_info.value.code == "checkpoint_failed"
+    assert "simulated git failure" in exc_info.value.detail["stderr"]
+
+
+def test_fixture_workspace_mini_diff_and_rollback(tmp_path: Path) -> None:
+    workspace = tmp_path / "mini"
+    workspace.mkdir()
+    shutil.copytree(FIXTURE / "step1", workspace, dirs_exist_ok=True)
+    snapshotter = WorkspaceSnapshotter(workspace, metadata_root=tmp_path / "meta")
+    snapshotter.init()
+    step1 = snapshotter.create_checkpoint("step-1")
+    shutil.copytree(FIXTURE / "step2", workspace, dirs_exist_ok=True)
+    step2 = snapshotter.create_checkpoint("step-2")
+
+    diff = snapshotter.get_diff(step1.commit_hash, step2.commit_hash)
+
+    assert diff == (FIXTURE / "expected.diff").read_text(encoding="utf-8")
+    snapshotter.rollback_to_step("step-1")
+    assert (workspace / "app.py").read_text(encoding="utf-8") == (
+        FIXTURE / "step1" / "app.py"
+    ).read_text(encoding="utf-8")
+    assert (workspace / "src" / "util.py").read_text(encoding="utf-8") == (
+        FIXTURE / "step1" / "src" / "util.py"
+    ).read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits are not enforced on Windows")
+def test_metadata_directory_is_private(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws1"
+    workspace.mkdir()
+    snapshotter = WorkspaceSnapshotter(workspace, metadata_root=tmp_path / "meta")
+    snapshotter.init()
+
+    assert (snapshotter.git_dir.stat().st_mode & 0o777) == 0o700
+
+
+def test_metadata_hooks_dir_is_engine_owned(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws1"
+    workspace.mkdir()
+    snapshotter = WorkspaceSnapshotter(workspace, metadata_root=tmp_path / "meta")
+    snapshotter.init()
+    (workspace / "app.py").write_text("print('hi')\n", encoding="utf-8")
+    checkpoint = snapshotter.create_checkpoint("step-1")
+
+    tree = snapshotter.git("ls-tree", "-r", "--name-only", checkpoint.commit_hash).stdout
+    assert "app.py" in tree
+    assert not any(line.startswith(".harness_git") for line in tree.splitlines())

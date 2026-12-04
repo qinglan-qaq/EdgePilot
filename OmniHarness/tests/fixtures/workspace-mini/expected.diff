@@ -1,0 +1,27 @@
+diff --git a/README.md b/README.md
+index c4605c2..f697299 100644
+--- a/README.md
++++ b/README.md
+@@ -1,3 +1,3 @@
+ # Mini workspace
+ 
+-Fixture for snapshot tests.
++Fixture for snapshot and merge tests.
+diff --git a/app.py b/app.py
+index 61985d7..ac81ed9 100644
+--- a/app.py
++++ b/app.py
+@@ -1,2 +1,2 @@
+ def greet(name):
+-    return f"hello {name}"
++    return f"hello, {name}!"
+diff --git a/src/util.py b/src/util.py
+index b15b1b0..390a222 100644
+--- a/src/util.py
++++ b/src/util.py
+@@ -1 +1,5 @@
+ VALUE = 1
++
++
++def double(value):
++    return value * 2
