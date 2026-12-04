@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -87,3 +88,34 @@ async def test_stop_maps_container_failure_to_sandbox_stop_failed(tmp_path: Path
     assert exc.value.code == "sandbox_stop_failed"
     assert exc.value.retryable is True
     assert "boom" in exc.value.detail["cause"]
+
+
+@pytest.mark.asyncio
+async def test_reclaim_expired_removes_only_idle(tmp_path: Path) -> None:
+    docker = FakeDocker()
+    docker.volumes.create("workspace_data")
+    clock = [datetime(2026, 12, 4, tzinfo=timezone.utc)]
+    manager = SandboxManager(docker, workspaces_root=tmp_path, now=lambda: clock[0])
+    idle = await manager.create(SandboxSpec(workspace_id="idle", workspaces_root=str(tmp_path)))
+    await manager.start(idle.sandbox_id)
+    clock[0] += timedelta(hours=2)
+    busy = await manager.create(SandboxSpec(workspace_id="busy", workspaces_root=str(tmp_path)))
+    await manager.start(busy.sandbox_id)
+
+    report = await manager.reclaim_expired(ttl_sec=60)
+
+    assert idle.sandbox_id in report.removed
+    assert (await manager.get(busy.sandbox_id)).status == "running"
+
+
+def test_usage_bytes_sums_workspace_and_worktrees(tmp_path: Path) -> None:
+    docker = FakeDocker()
+    manager = SandboxManager(docker, workspaces_root=tmp_path)
+    workspace = tmp_path / "ws1"
+    worktrees = tmp_path / ".harness_worktrees" / "ws1"
+    workspace.mkdir(parents=True)
+    worktrees.mkdir(parents=True)
+    (workspace / "a.txt").write_bytes(b"12345")
+    (worktrees / "b.txt").write_bytes(b"123")
+
+    assert manager._usage_bytes("ws1") == 8

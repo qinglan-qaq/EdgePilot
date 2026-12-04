@@ -170,3 +170,30 @@ class SandboxManager:
         self._map.pop(sandbox_id, None)
         self._infos.pop(sandbox_id, None)
         self._specs.pop(sandbox_id, None)
+
+    def _usage_bytes(self, workspace_id: str) -> int:
+        roots = [self._root / workspace_id, self._root / ".harness_worktrees" / workspace_id]
+        total = 0
+        for root in roots:
+            if not root.exists():
+                continue
+            for path in root.rglob("*"):
+                if path.is_file():
+                    total += path.stat().st_size
+        return total
+
+    async def reclaim_expired(self, ttl_sec: int, *, remove_volumes: bool = False) -> ReclaimReport:
+        now = self._now()
+        snapshot = list(self._infos.items())
+        removed: list[str] = []
+        errors: list[dict] = []
+        for sandbox_id, info in snapshot:
+            age_sec = (now - info.last_used_at).total_seconds()
+            if age_sec <= ttl_sec:
+                continue
+            try:
+                await self.stop(sandbox_id, remove_volume=remove_volumes)
+                removed.append(sandbox_id)
+            except Exception as exc:
+                errors.append({"sandbox_id": sandbox_id, "error": str(exc)})
+        return ReclaimReport(scanned=len(snapshot), removed=removed, errors=errors)
