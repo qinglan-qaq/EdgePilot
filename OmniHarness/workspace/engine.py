@@ -9,15 +9,18 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import logging
 import os
 import re
+import socket
 import tempfile
 import threading
+import time
 import uuid
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Annotated, Any, Iterator, Literal
 
@@ -29,21 +32,44 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from .ledger import JsonLedger
+from .logging_utils import bind_context, configure_logging, log_context, reset_context
 from .models import HarnessError, SandboxSpec
+from .paths import (
+    assert_safe_leaf,
+    ensure_workspace_dir,
+    nofollow_check,
+    pinned_root,
+    safe_relative_path,
+    unlink_nofollow,
+)
 from .sandbox import SandboxManager
 from .snapshot import WorkspaceSnapshotter
 from .swarm_merge import SwarmWorkspaceCoordinator
 
-logger = logging.getLogger(__name__)
+logger = configure_logging()
 
 TOKEN = os.environ.get("HARNESS_ENGINE_TOKEN", "dev-token")
-ROOT = Path(os.environ.get("HARNESS_WORKSPACES_ROOT", "/data/workspaces"))
+ROOT = pinned_root(os.environ.get("HARNESS_WORKSPACES_ROOT", "/data/workspaces"))
+_configured_meta = os.environ.get("HARNESS_META_ROOT")
+META_ROOT = pinned_root(
+    _configured_meta
+    if _configured_meta
+    else (
+        "/data/harness_meta"
+        if str(ROOT).replace("\\", "/").rstrip("/") == "/data/workspaces"
+        else ROOT.parent / f".{ROOT.name}.harness_meta"
+    )
+)
 
 _WORKSPACE_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _HASH_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 _DIFF_LIMIT = 256 * 1024
 _CACHE_LIMIT = 1024
+_LOCK_LIMIT = 1024
 _ROLLBACK_LEASE_TIMEOUT = 5.0
+_RECLAIM_INTERVAL_SEC = float(os.environ.get("HARNESS_RECLAIM_INTERVAL_SEC", "60"))
+_RECLAIM_TTL_SEC = int(os.environ.get("HARNESS_RECLAIM_TTL_SEC", "3600"))
 
 
 def require_token(
@@ -54,15 +80,18 @@ def require_token(
         raise HarnessError("auth_failed", "invalid or missing bearer token")
 
 
-app = FastAPI(title="OmniHarness workspace-engine", version="0.1.0", dependencies=[Depends(require_token)])
+app = FastAPI(
+    title="OmniHarness workspace-engine",
+    version="0.1.0",
+    dependencies=[Depends(require_token)],
+)
+
 
 _manager: SandboxManager | None = None
 _manager_lock = threading.Lock()
-_checkpoint_cache: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
-_batch_cache: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
-_revisions: dict[str, int] = {}
-_workspace_locks: dict[str, threading.Lock] = {}
-_state_lock = threading.Lock()
+_workspace_locks: OrderedDict[str, threading.Lock] = OrderedDict()
+_state_lock = threading.RLock()
+_state_ledger = JsonLedger(META_ROOT / "engine_state.json")
 
 
 class ExecBody(BaseModel):
@@ -128,7 +157,16 @@ def _status_for(code: str) -> int:
         return 404
     if code == "workspace_busy":
         return 409
-    if code in {"internal_error", "docker_unavailable"}:
+    if code in {
+        "internal_error",
+        "docker_unavailable",
+        "sandbox_create_failed",
+        "sandbox_start_failed",
+        "sandbox_stop_failed",
+        "exec_failed",
+        "checkpoint_failed",
+        "merge_failed",
+    }:
         return 500
     return 400
 
@@ -137,8 +175,25 @@ def _status_for(code: str) -> int:
 async def request_id_middleware(request: Request, call_next):
     request_id = request.headers.get("X-Request-Id") or uuid.uuid4().hex
     request.state.request_id = request_id
-    response = await call_next(request)
+    token = bind_context(trace_id=request_id)
+    started = asyncio.get_running_loop().time()
+    try:
+        response = await call_next(request)
+    finally:
+        reset_context(token)
+    duration_ms = int((asyncio.get_running_loop().time() - started) * 1000)
     response.headers["X-Request-Id"] = request_id
+    logger.info(
+        "http request",
+        extra={
+            "event": "http_request",
+            "trace_id": request_id,
+            "duration_ms": duration_ms,
+            "http_method": request.method,
+            "http_path": request.url.path,
+            "http_status": response.status_code,
+        },
+    )
     return response
 
 
@@ -226,13 +281,38 @@ def _docker_client() -> Any:
         ) from exc
 
 
+def _engine_mounted_volumes(client: Any) -> set[str]:
+    """Discover which named volumes are mounted at the engine's workspace root."""
+    hostname = os.environ.get("HOSTNAME") or socket.gethostname()
+    try:
+        attrs = client.containers.get(hostname).attrs
+        mounts = attrs.get("Mounts") or []
+        names = {
+            mount.get("Name")
+            for mount in mounts
+            if str(mount.get("Destination", "")).replace("\\", "/").rstrip("/")
+            == str(ROOT).replace("\\", "/").rstrip("/")
+        }
+        names.discard(None)
+        if names:
+            return names
+    except Exception:
+        pass
+    return {os.environ.get("HARNESS_VOLUME_NAME", "workspace_data")}
+
+
 def manager() -> SandboxManager:
     """延迟创建 ``SandboxManager``，避免仅导入模块就连接 Docker。"""
     global _manager
     if _manager is None:
         with _manager_lock:
             if _manager is None:
-                _manager = SandboxManager(_docker_client(), workspaces_root=ROOT)
+                client = _docker_client()
+                _manager = SandboxManager(
+                    client,
+                    workspaces_root=ROOT,
+                    mounted_volumes=_engine_mounted_volumes(client),
+                )
     return _manager
 
 
@@ -241,30 +321,22 @@ def _assert_workspace_id(workspace_id: str) -> None:
         raise HarnessError("invalid_argument", f"invalid workspace_id: {workspace_id!r}")
 
 
-def _workspace_root(workspace_id: str) -> Path:
+def _workspace_root(workspace_id: str, *, create: bool = True) -> Path:
     _assert_workspace_id(workspace_id)
-    root = (ROOT / workspace_id).resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    return root
+    return ensure_workspace_dir(ROOT, workspace_id, create=create)
 
 
-def _snapshotter(workspace_id: str) -> WorkspaceSnapshotter:
-    snapshotter = WorkspaceSnapshotter(_workspace_root(workspace_id))
+def _snapshotter(workspace_id: str, *, create: bool = True) -> WorkspaceSnapshotter:
+    snapshotter = WorkspaceSnapshotter(
+        _workspace_root(workspace_id, create=create), metadata_root=META_ROOT
+    )
     snapshotter.init()
     return snapshotter
 
 
 def _safe_path(workspace_id: str, rel_path: str) -> Path:
     root = _workspace_root(workspace_id)
-    normalized = rel_path.replace("\\", "/").strip()
-    if not normalized or normalized in {".", "/"}:
-        raise HarnessError("invalid_argument", "path must not be empty")
-    target = (root / normalized).resolve()
-    if target != root and root not in target.parents:
-        raise HarnessError("path_escape", f"path escapes workspace: {rel_path}")
-    if target == root:
-        raise HarnessError("invalid_argument", "path must point to a file")
-    return target
+    return safe_relative_path(root, rel_path, extra_denied=(META_ROOT,))
 
 
 def _workspace_lock(workspace_id: str) -> threading.Lock:
@@ -274,16 +346,19 @@ def _workspace_lock(workspace_id: str) -> threading.Lock:
         if lock is None:
             lock = threading.Lock()
             _workspace_locks[workspace_id] = lock
+        else:
+            _workspace_locks.move_to_end(workspace_id)
+        while len(_workspace_locks) > _LOCK_LIMIT:
+            oldest_id, oldest_lock = next(iter(_workspace_locks.items()))
+            if oldest_lock.locked():
+                break
+            _workspace_locks.pop(oldest_id)
         return lock
 
 
 def _acquire_workspace(workspace_id: str, timeout: float = 0.0) -> threading.Lock:
     lock = _workspace_lock(workspace_id)
-    acquired = (
-        lock.acquire(blocking=False)
-        if timeout <= 0
-        else lock.acquire(timeout=timeout)
-    )
+    acquired = lock.acquire(blocking=False) if timeout <= 0 else lock.acquire(timeout=timeout)
     if not acquired:
         raise HarnessError(
             "workspace_busy",
@@ -302,37 +377,17 @@ def _workspace_lease(workspace_id: str, timeout: float = 0.0) -> Iterator[None]:
         lock.release()
 
 
-def _cache_get(cache: OrderedDict[tuple[str, str], dict[str, Any]], key: tuple[str, str]) -> dict[str, Any] | None:
-    with _state_lock:
-        value = cache.get(key)
-        if value is not None:
-            cache.move_to_end(key)
-        return value
-
-
-def _cache_put(
-    cache: OrderedDict[tuple[str, str], dict[str, Any]],
-    key: tuple[str, str],
-    value: dict[str, Any],
-) -> None:
-    with _state_lock:
-        cache[key] = value
-        cache.move_to_end(key)
-        while len(cache) > _CACHE_LIMIT:
-            cache.popitem(last=False)
-
-
 def _revision_for(workspace_id: str) -> int:
-    with _state_lock:
-        return _revisions.get(workspace_id, 0)
+    stored = _state_ledger.get(("revision", workspace_id))
+    return int(stored) if isinstance(stored, int) else 0
 
 
-def _invalidate_workspace_caches(workspace_id: str) -> None:
+def _bump_revision(workspace_id: str) -> int:
     with _state_lock:
-        for key in [item for item in _checkpoint_cache if item[0] == workspace_id]:
-            del _checkpoint_cache[key]
-        for key in [item for item in _batch_cache if item[0] == workspace_id]:
-            del _batch_cache[key]
+        value = _state_ledger.update(
+            ("revision", workspace_id), lambda previous: int(previous or 0) + 1
+        )
+        return int(value)
 
 
 async def _kill_active_execs(workspace_id: str) -> None:
@@ -358,7 +413,7 @@ def _sha256(data: bytes) -> str:
 
 
 def _file_sha256(path: Path) -> str | None:
-    if not path.is_file():
+    if not path.is_file() or path.is_symlink():
         return None
     return _sha256(path.read_bytes())
 
@@ -392,8 +447,15 @@ def _decode_content(payload: dict | None) -> bytes:
     raise ValueError(f"unsupported content kind: {kind!r}")
 
 
-def _atomic_write(target: Path, data: bytes) -> None:
+def _atomic_write(root: Path, target: Path, data: bytes) -> None:
+    assert_safe_leaf(root, target)
     target.parent.mkdir(parents=True, exist_ok=True)
+    original_mode = None
+    try:
+        original_mode = target.stat().st_mode & 0o777
+    except OSError:
+        original_mode = None
+    mode = original_mode if original_mode is not None else 0o644
     fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".harness-")
     tmp = Path(tmp_name)
     try:
@@ -401,6 +463,11 @@ def _atomic_write(target: Path, data: bytes) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+        nofollow_check(target)
         os.replace(tmp, target)
     except Exception:
         tmp.unlink(missing_ok=True)
@@ -448,7 +515,12 @@ def health() -> dict[str, str]:
 async def create_sandbox(spec: SandboxSpec) -> dict[str, Any]:
     normalized = _normalize_sandbox_spec(spec)
     info = await manager().create(normalized)
-    info = await manager().start(info.sandbox_id)
+    try:
+        info = await manager().start(info.sandbox_id)
+    except Exception:
+        with contextlib.suppress(Exception):
+            await manager().stop(info.sandbox_id)
+        raise
     return info.model_dump(mode="json")
 
 
@@ -465,10 +537,11 @@ async def exec_sandbox(sandbox_id: str, body: ExecBody) -> dict[str, Any]:
         )
     try:
         _validate_exec_env(body.env)
-        result = await manager().exec_command(
-            sandbox_id, body.cmd, body.timeout_sec, cwd=body.cwd, env=body.env
-        )
-        return result.model_dump(mode="json")
+        with log_context(workspace_id=info.workspace_id, sandbox_id=sandbox_id):
+            result = await manager().exec_command(
+                sandbox_id, body.cmd, body.timeout_sec, cwd=body.cwd, env=body.env
+            )
+            return result.model_dump(mode="json")
     finally:
         await asyncio.to_thread(lock.release)
 
@@ -476,13 +549,7 @@ async def exec_sandbox(sandbox_id: str, body: ExecBody) -> dict[str, Any]:
 @app.post("/internal/v1/sandboxes/{sandbox_id}/kill_pgid")
 async def kill_pgid(sandbox_id: str, body: KillPgidBody) -> dict[str, Any]:
     if body.pgid is None:
-        active = sorted(
-            {
-                pgid
-                for _, pgid in manager().active_execs.get(sandbox_id, [])
-                if pgid is not None
-            }
-        )
+        active = manager().active_pgids(sandbox_id)
         if not active:
             return {"killed": False, "pgid": None}
         await manager().kill_process_group(sandbox_id, None)
@@ -494,55 +561,101 @@ async def kill_pgid(sandbox_id: str, body: KillPgidBody) -> dict[str, Any]:
 @app.delete("/internal/v1/sandboxes/{sandbox_id}", response_model=None)
 async def delete_sandbox(sandbox_id: str, remove_volume: bool = False) -> Any:
     try:
+        info = await manager().get(sandbox_id)
+    except HarnessError as exc:
+        if exc.code == "sandbox_not_found":
+            return Response(status_code=204)
+        raise
+    lock = _workspace_lock(info.workspace_id)
+    acquired = await asyncio.to_thread(lock.acquire, False)
+    if not acquired:
+        raise HarnessError(
+            "workspace_busy",
+            f"workspace {info.workspace_id} already has an active operation",
+            retryable=True,
+        )
+    try:
+        others = [
+            other
+            for other in await manager().list_active()
+            if other.workspace_id == info.workspace_id
+            and other.sandbox_id != sandbox_id
+        ]
+        if others:
+            raise HarnessError(
+                "workspace_busy",
+                f"workspace {info.workspace_id} still has active sandboxes",
+                retryable=True,
+                detail={"workspace_id": info.workspace_id},
+            )
         await manager().stop(sandbox_id, remove_volume=remove_volume)
     except HarnessError as exc:
         if exc.code == "sandbox_not_found":
             return Response(status_code=204)
         raise
+    finally:
+        await asyncio.to_thread(lock.release)
     return {"removed": True}
 
 
 @app.post("/internal/v1/workspaces/{workspace_id}/checkpoints")
 def checkpoint(workspace_id: str, body: CheckpointBody) -> dict[str, Any]:
-    key = (workspace_id, body.step_id)
     with _workspace_lease(workspace_id):
-        cached = _cache_get(_checkpoint_cache, key)
-        if cached is not None:
-            return {**cached, "noop": True}
-        result = _snapshotter(workspace_id).create_checkpoint(body.step_id, body.metadata)
-        payload = result.model_dump(mode="json")
-        _cache_put(_checkpoint_cache, key, payload)
-        return payload
+        with log_context(workspace_id=workspace_id, step_id=body.step_id):
+            started = time.monotonic()
+            result = _snapshotter(workspace_id).create_checkpoint(body.step_id, body.metadata)
+            logger.info(
+                "checkpoint created",
+                extra={
+                    "event": "checkpoint",
+                    "workspace_id": workspace_id,
+                    "step_id": body.step_id,
+                    "noop": result.noop,
+                    "duration_ms": int((time.monotonic() - started) * 1000),
+                },
+            )
+            return result.model_dump(mode="json")
 
 
 @app.post("/internal/v1/workspaces/{workspace_id}/rollback")
 def rollback(workspace_id: str, body: RollbackBody) -> dict[str, Any]:
     _assert_workspace_id(workspace_id)
-    # Signal a running exec before waiting for the lease; the exec keeps the
-    # workspace lease until its process group dies.
+    # Resolve the step *before* killing anything: a typo must not kill a tool
+    # that the agent is still running.
+    snapshotter = _snapshotter(workspace_id, create=False)
+    target_commit = snapshotter.resolve_step_commit(body.step_id)
     asyncio.run(_kill_active_execs(workspace_id))
     with _workspace_lease(workspace_id, timeout=_ROLLBACK_LEASE_TIMEOUT):
-        snapshotter = _snapshotter(workspace_id)
-        snapshotter.rollback_to_step(body.step_id)
-        commit_hash = snapshotter.current_head()
-        _invalidate_workspace_caches(workspace_id)
-        return {"rolled_back": True, "commit_hash": commit_hash}
+        with log_context(workspace_id=workspace_id, step_id=body.step_id):
+            snapshotter.rollback_to(target_commit)
+            commit_hash = snapshotter.current_head()
+            logger.info(
+                "workspace rolled back",
+                extra={
+                    "event": "rollback",
+                    "workspace_id": workspace_id,
+                    "step_id": body.step_id,
+                },
+            )
+            return {"rolled_back": True, "commit_hash": commit_hash}
 
 
 @app.get("/internal/v1/workspaces/{workspace_id}/diff")
-def diff(workspace_id: str, from_hash: str, to_hash: str) -> dict[str, Any]:
-    if not _HASH_RE.match(from_hash or "") or not _HASH_RE.match(to_hash or ""):
-        raise HarnessError("invalid_argument", "from_hash and to_hash must be 40 or 64 hex characters")
-    text = _snapshotter(workspace_id).get_diff(from_hash, to_hash)
+def diff(workspace_id: str, from_hash: str = "", to_hash: str = "") -> dict[str, Any]:
+    if not _HASH_RE.match(to_hash or "") or (from_hash and not _HASH_RE.match(from_hash)):
+        raise HarnessError("invalid_argument", "to_hash must be 40 or 64 hex characters")
+    snapshotter = _snapshotter(workspace_id, create=False)
+    text = snapshotter.get_diff(from_hash, to_hash)
     return {"diff": text[:_DIFF_LIMIT], "truncated": len(text) > _DIFF_LIMIT}
 
 
 @app.post("/internal/v1/workspaces/{workspace_id}/files/batch")
 def files_batch(workspace_id: str, body: FileBatchBody) -> dict[str, Any]:
-    key = (workspace_id, body.batch_id)
+    root = _workspace_root(workspace_id)
+    key = ("batch", workspace_id, body.batch_id)
     with _workspace_lease(workspace_id):
-        cached = _cache_get(_batch_cache, key)
-        if cached is not None:
+        cached = _state_ledger.get(key)
+        if isinstance(cached, dict):
             return cached
 
         targets: list[tuple[FileOpBody, Path]] = []
@@ -562,54 +675,117 @@ def files_batch(workspace_id: str, body: FileBatchBody) -> dict[str, Any]:
                     )
 
         if conflicts:
-            return {
+            result: dict[str, Any] = {
                 "applied": 0,
                 "revision": _revision_for(workspace_id),
                 "failed": [],
                 "conflicts": conflicts,
             }
+            _state_ledger.put(key, result)
+            return result
 
         applied = 0
         failed: list[dict[str, Any]] = []
         for op, target in targets:
             try:
+                assert_safe_leaf(root, target)
                 if op.op == "DELETE":
-                    target.unlink(missing_ok=True)
+                    unlink_nofollow(target)
                 else:
                     data = _decode_content(op.patch_or_content)
                     expected = op.sha256 or (op.patch_or_content or {}).get("sha256")
                     if expected and _sha256(data) != expected.lower():
                         raise ValueError("sha256 mismatch")
-                    _atomic_write(target, data)
+                    _atomic_write(root, target, data)
                 applied += 1
             except Exception as exc:
                 failed.append({"path": op.path, "error": str(exc)})
                 break
 
-        with _state_lock:
-            if applied:
-                _revisions[workspace_id] = _revisions.get(workspace_id, 0) + 1
-            revision = _revisions.get(workspace_id, 0)
-        result: dict[str, Any] = {
+        revision = _bump_revision(workspace_id) if applied else _revision_for(workspace_id)
+        result = {
             "applied": applied,
             "revision": revision,
             "failed": failed,
             "conflicts": [],
         }
-        if not failed:
-            _cache_put(_batch_cache, key, result)
+        _state_ledger.put(key, result)
+        with log_context(workspace_id=workspace_id):
+            logger.info(
+                "file batch applied",
+                extra={
+                    "event": "files_batch",
+                    "workspace_id": workspace_id,
+                    "applied": applied,
+                    "failed": len(failed),
+                },
+            )
         return result
 
 
 @app.post("/internal/v1/workspaces/{workspace_id}/swarm/merge")
 def swarm_merge(workspace_id: str, body: MergeBody) -> dict[str, Any]:
     with _workspace_lease(workspace_id):
-        snapshotter = _snapshotter(workspace_id)
-        coordinator = SwarmWorkspaceCoordinator(
-            snapshotter,
-            _workspace_root(workspace_id),
-            workspaces_root=ROOT,
-            sandbox_manager=manager(),
-        )
-        result = coordinator.merge_agent_branch(body.agent_id, body.verify_cmd)
-        return result.model_dump(mode="json")
+        with log_context(workspace_id=workspace_id):
+            started = time.monotonic()
+            snapshotter = _snapshotter(workspace_id)
+            coordinator = SwarmWorkspaceCoordinator(
+                snapshotter,
+                _workspace_root(workspace_id),
+                workspaces_root=ROOT,
+                sandbox_manager=manager(),
+            )
+            result = coordinator.merge_agent_branch(body.agent_id, body.verify_cmd)
+            logger.info(
+                "swarm merge finished",
+                extra={
+                    "event": "swarm_merge",
+                    "workspace_id": workspace_id,
+                    "status": result.status,
+                    "duration_ms": int((time.monotonic() - started) * 1000),
+                },
+            )
+            return result.model_dump(mode="json")
+
+
+async def _reclaim_loop(sandbox_manager: SandboxManager, interval: float) -> None:
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            report = await sandbox_manager.reclaim_expired(ttl_sec=_RECLAIM_TTL_SEC)
+            if report.removed or report.errors:
+                logger.info(
+                    "periodic reclaim",
+                    extra={
+                        "event": "reclaim",
+                        "removed": len(report.removed),
+                        "errors": len(report.errors),
+                    },
+                )
+        except Exception:
+            logger.exception("periodic reclaim failed")
+
+
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    task: asyncio.Task | None = None
+    try:
+        sandbox_manager = manager()
+        try:
+            await sandbox_manager.restore()
+            await sandbox_manager.reclaim_expired(ttl_sec=_RECLAIM_TTL_SEC)
+        except Exception:
+            logger.exception("startup reclaim failed")
+        task = asyncio.create_task(_reclaim_loop(sandbox_manager, _RECLAIM_INTERVAL_SEC))
+        application.state.reclaim_task = task
+        application.state.last_reclaim_task = task
+        yield
+    finally:
+        application.state.reclaim_task = None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+
+app.router.lifespan_context = lifespan
