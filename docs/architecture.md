@@ -205,7 +205,7 @@ flowchart LR
    目录树、演示夹具、校验和与 `LOAD.md`；目标机 `docker load` 后直接启动，
    不需要构建上下文。
 
-### 6.1 Phase 1 工作区执行时序（OmniHarness）
+## 7. OmniHarness Phase 1 工作区执行时序
 
 ```mermaid
 sequenceDiagram
@@ -235,15 +235,19 @@ sequenceDiagram
 
 `workspace-engine`（端口 `8101`）是唯一持有 Docker socket 与
 `/data/workspaces` 写权限的进程，Runtime 只通过带 Bearer token 的
-`/internal/v1` HTTP 契约操作容器与工作区。所有路径参数统一解析到
-`/data/workspaces/<workspace_id>`，子 Agent 的 worktree 固定位于
-`.harness_worktrees/<workspace_id>/agent-<id>`，因此引擎、控制面与沙箱看到的
-绝对路径一致。副作用工具执行前由 Snapshotter 写入隐藏的 `.harness_git`
-checkpoint；执行超时后按 PGID 整组 SIGKILL 并回滚到最近 checkpoint。
+`/internal/v1` HTTP 契约操作容器与工作区。生产部署中引擎通过
+`DOCKER_HOST=tcp://docker-proxy:2375` 访问受限的 docker-socket-proxy，不挂载
+裸 socket；示例见 `OmniHarness/workspace/docker-compose.engine.yml`。
+所有路径参数统一解析到 `/data/workspaces/<workspace_id>`；启动时解析并固定
+根目录，拒绝 symlink/junction/reparse point 的工作区根与路径组件。子 Agent 的
+worktree 固定位于 `.harness_worktrees/<workspace_id>/agent-<id>`，因此引擎与
+沙箱看到的 worktree 工作目录一致。副作用工具执行前由 Snapshotter 写入隐藏的
+Git shadow repo checkpoint；该元数据位于引擎私有卷 `/data/harness_meta`，
+沙箱既不可挂载也不可写。执行超时后按 PGID 整组 SIGKILL 并回滚到最近 checkpoint。
 子 Agent 完成后由 SwarmCoordinator 执行 Merge Gate：合并、worktree 绑定校验、
 可选沙箱内 verify，失败则回滚主工作区并返回结构化冲突报告。
 
-## 7. 明确的非目标与后续
+## 8. 明确的非目标与后续
 
 - 本期不做 Replay 与评测闭环（P8）：实验管理、LLM judge、数据标注不在仓库中。
 - 视觉只做**预训练 YOLO11n** CPU 推理：不做训练/微调/自定义数据集，

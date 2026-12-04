@@ -5,6 +5,16 @@ COPY . /app
 WORKDIR /app
 RUN pip install --no-cache-dir -e .
 RUN groupadd -g 10001 harness && useradd -u 10001 -g 10001 -m harness \
- && mkdir -p /data/workspaces && chown -R 10001:10001 /data/workspaces
+ && mkdir -p /data/workspaces /data/harness_meta \
+ && chown -R 10001:10001 /data/workspaces /data/harness_meta
+ENV HARNESS_WORKSPACES_ROOT=/data/workspaces \
+    HARNESS_META_ROOT=/data/harness_meta \
+    PYTHONUNBUFFERED=1
 USER 10001:10001
+
+# Docker is reached through DOCKER_HOST=tcp://docker-proxy:2375; the raw socket
+# is never mounted into this container (see workspace/docker-compose.engine.yml).
+HEALTHCHECK --interval=10s --timeout=3s --retries=6 \
+  CMD python -c "import json,os,urllib.request; req=urllib.request.Request('http://127.0.0.1:8101/health', headers={'Authorization':'Bearer '+os.environ.get('HARNESS_ENGINE_TOKEN','dev-token')}); body=json.load(urllib.request.urlopen(req, timeout=2)); raise SystemExit(0 if body.get('docker')=='ok' else 1)"
+
 CMD ["uvicorn", "workspace.engine:app", "--host", "0.0.0.0", "--port", "8101"]

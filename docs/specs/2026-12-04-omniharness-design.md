@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | **已定稿（v1.3）** |
+| 状态 | **已定稿（v1.4）** |
 | 日期 | 2026-12-04 |
-| 版本 | v1.3 |
-| 修订 | v1.3：按 TDD 基线完善测试内容——新增 §5.11（公开 Seam、边界 mock、反模式、垂直切片、固定 fixture），五个 Phase 测试表改为 Given/When/Then 并补测试顺序；v1.2：按评审意见订正 37 项——worktree 双合法根、socket-proxy `DELETE`、showcase 构建路径与镜像依赖、命名卷测试通道、回放索引、单一写者、状态机、base hash、Trace 挂载、API 模型、矩阵实施状态等；v1.1：统一 `/data/workspaces` 挂载路径；修复超时 stream 阻塞；新增 `workspace-engine` HTTP 契约、`InterruptRequest`、Toxiproxy 初始化、§11.6 与追溯条目 |
+| 版本 | v1.4 |
+| 修订 | v1.4：安全收口——Git shadow repo 元数据迁至引擎私有根 `HARNESS_META_ROOT`（默认 `/data/harness_meta`），所有 Git 调用禁用 hooks/fsmonitor/attributes；工作区根与路径组件拒绝 symlink/junction/reparse point；容器默认 2 核配额与完整 hardening；补 Docker 重试、持久化幂等账本、结构化日志与 §12 真实性；v1.3：按 TDD 基线完善测试内容——新增 §5.11（公开 Seam、边界 mock、反模式、垂直切片、固定 fixture），五个 Phase 测试表改为 Given/When/Then 并补测试顺序；v1.2：按评审意见订正 37 项——worktree 双合法根、socket-proxy `DELETE`、showcase 构建路径与镜像依赖、命名卷测试通道、回放索引、单一写者、状态机、base hash、Trace 挂载、API 模型、矩阵实施状态等；v1.1：统一 `/data/workspaces` 挂载路径；修复超时 stream 阻塞；新增 `workspace-engine` HTTP 契约、`InterruptRequest`、Toxiproxy 初始化、§11.6 与追溯条目 |
 | 范围 | 新增独立工程 `OmniHarness/`；Phase 5 以适配层接入 `EdgePilot` |
 | 关联 | `docs/architecture.md`、`backend/app/tools/registry.py`、`backend/app/workflow/engine.py`、`backend/app/agents/supervisor.py`、`edge-agent/edge_agent/outbox.py` |
 | 运行前提 | Python 3.11+、Go 1.22+、Docker Engine 24+（Linux 容器）、Git 2.40+ |
@@ -100,7 +100,7 @@
 | D1 | 仓库形态 | 在 EdgePilot 根目录新增 `OmniHarness/`，独立 `pyproject.toml` + `go.mod`；Phase 5 通过 `backend/app/harness/` 适配 | 满足提示词目录；可整体拆仓，不影响接口 |
 | D2 | 语言/运行时 | Python 3.11+、Go 1.22+、Docker Engine 24+、Git 2.40+ | 提示词要求 |
 | D3 | Docker 接入与路径 | Python `docker` SDK；同步 SDK 调用放 `asyncio.to_thread`；独立 `workspace-engine` 进程持有 socket；`workspace-engine`、控制面与所有沙箱共享命名卷 `workspace_data`，容器内统一挂载到 `/data/workspaces`；沙箱禁止挂载任意宿主目录，仅 Linux 专机部署且显式设置 `HARNESS_ALLOW_HOST_BIND=true` 时允许把宿主 `/data/workspaces` 绑定到同名容器路径；Git 操作只在容器内使用该绝对路径 | 避免 API/worker 持 root 等价权限；保证引擎容器、控制面容器与沙箱容器内的文件与 Git 绝对路径一致 |
-| D4 | 快照机制 | Git shadow repo（`.harness_git`）+ `git worktree`；workspace 根为 `/data/workspaces/<workspace_id>`，子 Agent worktree 为 `/data/workspaces/.harness_worktrees/<workspace_id>/agent-<agent_id>`；Phase 1 不引入 OverlayFS | 提示词明确要求 Git；diff/merge 语义最强；worktree 的 `.git` 绝对路径指针在引擎/沙箱内保持有效 |
+| D4 | 快照机制 | Git shadow repo 元数据存放于引擎私有根 `/data/harness_meta/<workspace_id>`（env `HARNESS_META_ROOT`，不挂载进任何沙箱）+ `git worktree`；workspace 根为 `/data/workspaces/<workspace_id>`，子 Agent worktree 为 `/data/workspaces/.harness_worktrees/<workspace_id>/agent-<agent_id>`；Phase 1 不引入 OverlayFS。worktree 的 `.git` 指针只供引擎使用，沙箱内不执行 Git | 提示词明确要求 Git；diff/merge 语义最强；同时保证沙箱无法写入 hooks/config 或以引擎身份执行代码 |
 | D5 | 端侧存储 | Go `bbolt`（纯 Go、无 CGO）作为 WAL/事件队列 | 跨平台、单文件、事务语义足够 |
 | D6 | 同步协议 | JSON Schema；文本用 unified diff，二进制用 256 KiB 固定偏移块；SHA-256 | 可执行、可校验、实现成本低 |
 | D7 | 状态存储 | `StateStore` 协议；默认 SQLite WAL，EdgePilot 集成用 PostgreSQL 适配 | 满足提示词双实现 |
@@ -399,6 +399,9 @@ class HarnessError(Exception):
 
 - 沙箱：非 root、`cap_drop: ALL`、`no-new-privileges`、只读 rootfs、`pids_limit`、`mem_limit`、`memswap_limit`、`nano_cpus`、`ulimits`。
 - 沙箱禁止挂载任意宿主目录、禁止挂载 docker.sock、禁止共享 PID/IPC/network；默认只挂载专用命名卷 `workspace_data` 到 `/data/workspaces`，`/tmp` 用 tmpfs；仅 Linux 专机部署且显式设置 `HARNESS_ALLOW_HOST_BIND=true` 时，才允许把宿主 `/data/workspaces` 绑定到同名容器路径。
+- 引擎 Git 元数据（shadow repo、hooks 覆盖、checkpoint/merge/batch 幂等账本）位于引擎私有根 `HARNESS_META_ROOT`（默认 `/data/harness_meta`），该根不得出现在任何沙箱挂载中；沙箱提交的 `.harness_git`、`.git` 与任何路径均被拒绝写入引擎元数据。
+- **单租户假设**：Phase 1 的 engine 与所有沙箱共用 UID/GID `10001` 与共享卷，workspace 目录以 `0700` 创建但同一 UID 下仍可跨 workspace 读写。P1 明确按“单租户、受信 Agent 代码”部署；不可信多租户需 per-workspace UID/独立卷或 gVisor/Kata（见 §2.2）。
+- 工作区根在引擎启动时解析并固定；`<ROOT>/<workspace_id>` 必须是真实目录，拒绝 symlink/junction/Windows reparse point；`files/batch` 与删除操作在写入前重新校验路径组件（POSIX 使用 `O_NOFOLLOW`）。
 - 网络默认 `none`；需要外网时只允许到 egress proxy，域名白名单由代理执行；永久拒绝 `169.254.169.254`、链路本地、组播、未指定地址。
 - 路径必须解析到 workspace 根内；拒绝符号链接逃逸、`..`、绝对路径、Windows UNC。
 - 内部服务 Bearer token；外部部署强制 TLS；token 不写入日志。
@@ -699,13 +702,15 @@ class SandboxManager:
 **语义**
 
 - `create`：确保命名卷 `spec.volume_name`（默认 `workspace_data`）存在；该卷必须已挂载到 `workspace-engine` 的 `/data/workspaces`（`workspace-engine` 是 `/data/workspaces` 的唯一写者），否则返回 `sandbox_create_failed`（`detail.reason="volume_not_mounted"`）。创建容器但不启动，容器固定 `volumes={spec.volume_name: {"bind": "/data/workspaces", "mode": "rw"}}`；容器 `working_dir` 使用 `spec.workdir`；创建 `<workspaces_root>/<workspace_id>` 及其父目录；容器标签包含 `omniharness.managed=true`、`omniharness.workspace_id`、`omniharness.created_at`、`omniharness.last_used_at`、`omniharness.ttl_sec`。
-- **路径一致性（默认 `workspace_data` 模式）**：`workspace-engine` 与所有沙箱容器以读写方式把同一卷挂到 `/data/workspaces`（`harness-control` 只读挂载用于断言）。因此 `git worktree` 写入的 `.git` 文件（`gitdir: /data/workspaces/<workspace_id>/.harness_git/worktrees/...`）在引擎与沙箱内指向同一路径，不会因宿主路径或 `/workspace` 默认值失效。禁止沙箱直接挂载宿主目录或使用 `/workspace` 作为工作根；仅 `HARNESS_ALLOW_HOST_BIND=true` 的 Linux 专机部署才允许把宿主 `/data/workspaces` 统一绑定到同名路径；Windows/macOS 开发只使用命名卷，不依赖宿主路径。生产路径下所有 Git 命令必须由 `workspace-engine` 容器执行，禁止宿主进程直接操作卷内 Git；单元测试可在临时目录模拟同等布局。若 `spec.volume_name` 不是默认 `workspace_data`，`workspace-engine` 必须把该独立卷也挂到 `/data/workspaces`，否则拒绝创建（避免 worktree 指针失效）。
+- **路径一致性（默认 `workspace_data` 模式）**：`workspace-engine` 与所有沙箱容器以读写方式把同一卷挂到 `/data/workspaces`（`harness-control` 只读挂载用于断言）。worktree 目录仍位于 `/data/workspaces/.harness_worktrees/<workspace_id>/agent-<id>`，但 Git shadow repo（HEAD/config/hooks/worktrees）位于引擎私有根 `/data/harness_meta/<workspace_id>`，绝不挂载进沙箱；worktree 的 `.git` 指针只供引擎容器解析，沙箱内不执行 Git。禁止沙箱直接挂载宿主目录或使用 `/workspace` 作为工作根；仅 `HARNESS_ALLOW_HOST_BIND=true` 的 Linux 专机部署才允许把宿主 `/data/workspaces` 统一绑定到同名路径；Windows/macOS 开发只使用命名卷，不依赖宿主路径。生产路径下所有 Git 命令必须由 `workspace-engine` 容器执行，禁止宿主进程直接操作卷内 Git；单元测试可在临时目录模拟同等布局。若 `spec.volume_name` 不是默认 `workspace_data`，`workspace-engine` 必须把该独立卷也挂到 `/data/workspaces`，否则拒绝创建（`sandbox_create_failed`，`detail.reason="volume_not_mounted"`）。
+- **引擎可见卷校验**：`workspace-engine` 启动后从自身容器 `Mounts` 读取挂载到 `/data/workspaces` 的卷名（失败时回退到 `HARNESS_VOLUME_NAME`，默认 `workspace_data`）；`create` 只接受该集合内的卷。
+- **容器 hardening**：所有沙箱固定 `cap_drop=["ALL"]`、`security_opt=["no-new-privileges:true"]`、只读 rootfs、`/tmp` tmpfs（`rw,noexec,nosuid,size=64m`）、`nofile` ulimit，并保持 `mem_limit`/`memswap_limit`/`pids_limit`；默认 CPU 为 `cpu_quota=200000` + `cpu_period=100000`（与 `nano_cpus` 互斥）。
 - `SandboxManager` 用内存映射 `sandbox_id -> container_id` 加速查找，同时以 `omniharness.sandbox_id` 标签兜底；进程重启后按标签重建映射，不依赖内存状态。
 - 每次 `exec_command` 更新内存 `last_used_at` 并 best-effort 写回容器标签；标签写失败只记日志，不影响执行。
 - `start`：启动容器，执行 `exec true` 就绪探针；超过 2s 未就绪返回 `sandbox_start_failed`。
 - `exec_command`：`cmd` 为 `list[str]` 时直接执行；为 `str` 时用 `/bin/sh -lc` 执行，并在 Trace 标记 `shell=true`。`cwd` 缺省为 `spec.workdir`，必须位于 `<workspaces_root>/<workspace_id>` 或 `<workspaces_root>/.harness_worktrees/<workspace_id>` 内；越界返回 `path_escape`。必须流式捕获 stdout/stderr；`on_output(stream, chunk)` 同步回调；输出超过 1 MiB 截断并置 `truncated=true`。
 - 磁盘配额按 `<workspaces_root>/<workspace_id>` 与 `<workspaces_root>/.harness_worktrees/<workspace_id>` 的合计占用统计（XFS project quota 或等价的目录配额/用量监控）；共享卷不等于共享配额；超限返回 `quota_exceeded`（单测见 §6.5 `test_quota_exceeded_blocks_exec`）。EdgePilot 适配层必须保证 `workspace_id` 全局唯一（UUID 或 tenant 前缀），避免共享卷下跨租户同名目录碰撞。
-- 共享卷权限：engine 与沙箱统一使用 UID/GID `10001`（或部署配置的一致值）；engine 创建 `/data/workspaces/<workspace_id>` 时设置 `0700` 并 chown 给该 UID/GID，避免非 root 沙箱无法写入或跨 workspace 读取。若卷已存在且属主不是 `10001`，部署时必须执行一次性 `chown -R 10001:10001 /data/workspaces`（或等价的 init job），否则 engine 启动自检失败。
+- 共享卷权限：engine 与沙箱统一使用 UID/GID `10001`（或部署配置的一致值）；engine 创建 `/data/workspaces/<workspace_id>` 时设置 `0700`，worktree 根设置 `0770`，元数据根设置 `0700`，避免非 root 沙箱无法写入。若卷已存在且属主不是 `10001`，部署时必须执行一次性 `chown -R 10001:10001 /data/workspaces /data/harness_meta`（或等价的 init job），否则 engine 启动自检失败。**残余风险**：同 UID 下沙箱仍可跨 workspace 读写，P1 以单租户/受信代码为前提（§5.6）。
 - `stop`：`SIGTERM` → 10s → `SIGKILL`；默认保留卷。`remove_volume=true` 时：若 `volume_name` 是共享卷 `workspace_data`，只删除 `<workspaces_root>/<workspace_id>` 目录，**绝不删除共享卷本身**；仅当该 workspace 没有其他活跃 sandbox 且调用方持有 workspace 租约时才删除，否则返回 `workspace_busy`。仅当使用独立卷时才删除该卷。
 - Docker 调用重试：连接失败、429、5xx 最多 3 次指数退避（200ms/600ms/1.8s）；4xx 不重试；最终失败按 §5.3 映射错误码并记录 Docker 原始 `status_code` 到 `detail`。
 - `reclaim_expired`：按标签扫描，`last_used_at + ttl_sec < now` 的容器强制删除；共享卷场景只清 workspace 子目录，且同一 workspace 仍有活跃 sandbox 时跳过清理；异常收集到 `errors`，不中断其他回收。
@@ -747,14 +752,16 @@ wait "$child"
 #### 6.3.1 初始化
 
 ```bash
-git --git-dir=<workspace>/.harness_git --work-tree=<workspace> init
-git --git-dir=<workspace>/.harness_git config user.email harness@local
-git --git-dir=<workspace>/.harness_git config user.name OmniHarness
-git --git-dir=<workspace>/.harness_git add -A
-git --git-dir=<workspace>/.harness_git commit -m "baseline" --allow-empty
+META=/data/harness_meta/<workspace_id>   # HARNESS_META_ROOT, never mounted into sandboxes
+git --git-dir=$META --work-tree=<workspace> init
+git --git-dir=$META config user.email harness@local
+git --git-dir=$META config user.name OmniHarness
+git --git-dir=$META add -A
+git --git-dir=$META commit -m "baseline" --allow-empty
 ```
 
-- `.harness_git/info/exclude` 写入 `.harness_git/`、`.harness_logs/`、`.harness_worktrees/`、以及默认忽略项。
+- 所有 Git 调用由 engine 加硬化参数：`GIT_CONFIG_NOSYSTEM=1`、`GIT_CONFIG_GLOBAL=/dev/null`、`GIT_CONFIG_SYSTEM=/dev/null`、`GIT_TERMINAL_PROMPT=0`、`-c core.hooksPath=<引擎私有空目录>`、`-c core.fsmonitor=false`、`-c core.attributesFile=/dev/null`。Repo config 由 engine 独占，沙箱不可写。
+- `.harness_git/info/exclude` 等价文件位于 `$META/info/exclude`，写入 `.harness_git/`、`.harness_logs/`、`.harness_worktrees/`、以及默认忽略项。
 - 不读写用户自己的 `.git`；用户 `.git` 作为普通未跟踪目录被排除。
 - 额外忽略：`node_modules/`、`.venv/`、`__pycache__/`、`*.pyc`、`dist/`、`build/`、`.pytest_cache/`、`.mypy_cache/`、`.ruff_cache/`、`*.log`、`.harness_sync.db*`。
 - 允许 workspace 根下 `.harnessignore` 追加规则；语法为 gitignore 子集（`#` 注释、`!` 反选、`*`、`**`、结尾 `/`）。
@@ -799,14 +806,15 @@ class WorkspaceSnapshotter:
   3. `git diff --cached --quiet` 判断是否有变更；
   4. 无变更：返回 `Checkpoint(noop=True, commit_hash=HEAD)`，**不创建空提交**，不抛异常；
   5. 有变更：`git commit -m "checkpoint:<step_id>"`，记录 `parent_hash`、`--stat` 解析的 files/insertions/deletions；
-  6. 在 `.harness_git/checkpoints.jsonl` 追加元数据；重复 `step_id` 直接返回首次结果。
+  6. 在 `$META/checkpoints.jsonl` 追加元数据；重复 `step_id` 直接返回首次结果。
 - `create_checkpoint_hash`：提示词 `create_checkpoint(step_id, metadata) -> commit_hash` 的直接兼容方法；内部调用 `create_checkpoint` 并返回 `Checkpoint.commit_hash`。
-- `rollback_to_step`：按 `step_id` 在 `.harness_git/checkpoints.jsonl` 中解析 commit，再调用 `rollback_to`；满足提示词“按 step_id 回滚”的直接入口。
+- `rollback_to_step`：按 `step_id` 在 `$META/checkpoints.jsonl` 中解析 commit，再调用 `rollback_to`；满足提示词“按 step_id 回滚”的直接入口。
 - `rollback_to`：校验 commit 存在；`git reset --hard <hash>`；`git clean -fdx -e .git -e .harness_git -e .harness_logs -e .harness_worktrees -e .harness_sync.db -e '.harness_sync.db-*'`；清理后 `git status --porcelain` 必须为空。显式 `-e .git` 保护用户仓库，不依赖 Git 对嵌套仓库的隐式跳过行为。
 - `get_diff`：`git diff --unified=3 --no-color <from> <to>`；`from` 为空时用 `git show --format= --unified=3 <to>`。
 - `create_branch` / `checkout_branch`：分支名必须匹配 `[a-zA-Z0-9_./-]+`，拒绝 `..`、`~`、`^`、`:`、空格。
 - 所有 Git 调用用 `subprocess.run(..., check=True, capture_output=True)`，禁止 `shell=True`；失败抛 `checkpoint_failed` 并带 stderr 摘要。
-- 并发：`filelock.FileLock(workspace/.harness_git/harness.lock)`；同一 workspace 的 Git 操作串行。
+- 并发：`filelock.FileLock(<META>/harness.lock)`；同一 workspace 的 Git 操作串行。
+- 幂等账本：`<META>/checkpoints.jsonl` 记录首次 `step_id -> commit`；重复 `step_id` 返回首次 commit（含重启后）。`<META>/replay.json` 保存 merge 与批量幂等结果。
 
 ### 6.4 `SwarmWorkspaceCoordinator`
 
@@ -814,16 +822,20 @@ class WorkspaceSnapshotter:
 
 ```text
 /data/workspaces/                         # workspace_data 卷，引擎/控制面/沙箱统一挂载点
-├── <workspace_id>/                       # 主工作区，分支 main
-│   └── .harness_git/                     # 隐藏 Git 元数据
+├── <workspace_id>/                       # 主工作区，分支 main（不含 Git 元数据）
 └── .harness_worktrees/
     └── <workspace_id>/
         ├── agent-<agent_id>/             # 子 Agent 工作目录
         └── ...
+
+/data/harness_meta/                       # 引擎私有卷，绝不挂载进沙箱
+└── <workspace_id>/                       # shadow Git dir（HEAD/config/hooks/worktrees）
+    ├── checkpoints.jsonl
+    └── replay.json
 ```
 
 - 每个子 Agent：`git worktree add -b agent/<agent_id> /data/workspaces/.harness_worktrees/<workspace_id>/agent-<agent_id> <base_hash>`。
-- worktree 目录不在主工作区内，避免被快照/监听递归包含；但仍在同一 `workspace_data` 卷内，保证 `.git` 绝对路径在引擎与沙箱中一致。
+- worktree 目录不在主工作区内，避免被快照/监听递归包含；其 `.git` 指针指向 `/data/harness_meta/<workspace_id>/worktrees/...`，只由引擎解析；沙箱只把它当普通工作目录。
 - `<workspaces_root>/.harness_worktrees/<workspace_id>` 是沙箱的**第二合法根**：`SandboxSpec.workdir` 与 `exec_command.cwd` 均允许落在该根及其子目录内（见 §6.2.1、§6.2.2）；该目录不参与主工作区快照，也不参与端侧同步。
 - 主分支默认 `main`；`base_hash` 默认当前 HEAD。
 - 子 Agent 完成后，其分支 HEAD 即交付物；worktree 可保留到合并完成或人工检查结束。
@@ -929,7 +941,7 @@ class SwarmWorkspaceCoordinator:
 | `tests/workspace/test_sandbox.py` | `test_quota_exceeded_blocks_exec` | Given 占用超过 `disk_quota_mb` → `exec_command` | 返回 `quota_exceeded`，命令未产生输出 | 单测（Docker 边界替身） |
 | `tests/workspace/test_sandbox_docker.py`（`-m docker`） | `test_exec_timeout_kills_process_group` | Given 真实容器执行 `sh -c 'sleep 60 & wait'` → timeout 1s | `timed_out=True`；容器内无 `sleep 60`；exec stream 已关闭 | 真实 Docker |
 | `tests/workspace/test_sandbox_docker.py`（`-m docker`） | `test_container_destroy_and_reclaim` | Given 真实容器与共享卷 → `stop(remove_volume=True)` / `reclaim_expired` | 容器与 workspace 子目录消失；共享卷 `workspace_data` 保留 | 真实 Docker |
-| `tests/workspace/test_paths.py` | `test_worktree_path_consistency` | Given 引擎与沙箱均挂载同一卷 → 创建 worktree 并读取 `.git` | `gitdir` 指向 `/data/workspaces/...`；`SandboxSpec` 接受 worktree 根 | 集成（Docker） |
+| `tests/workspace/test_paths.py` | `test_worktree_gitdir_points_to_engine_private_metadata` / `test_engine_sandbox_shared_volume_path` | Given 引擎与沙箱均挂载同一卷 → 创建 worktree 并读取 `.git` | `gitdir` 指向 `/data/harness_meta/...`（沙箱不可见）；沙箱内 `pwd` 与 workdir 一致 | 单测 + 集成（Docker） |
 | `tests/workspace/test_engine_api.py` | `test_engine_requires_bearer` | Given 无 token → `POST /internal/v1/sandboxes` | `401`，`code="auth_failed"`，不泄露 token 是否存在 | HTTP 集成 |
 | `tests/workspace/test_engine_api.py` | `test_checkpoint_is_idempotent` | Given 同一 `(workspace_id, step_id)` 调用两次 → 两次 `POST /checkpoints` | 两次返回同一 `commit_hash`，第二次 `noop=True` | HTTP 集成 |
 | `tests/workspace/test_snapshot.py` | `test_checkpoint_rollback_multi_step` | Given 文件依次处于 step-1/step-2 → `rollback_to_step("step-1")` | 文件内容与 tree 等于 step-1；`get_diff` 等于固定 fixture diff；用户 `.git` 完好 | 单测（真实临时 Git） |
@@ -1089,10 +1101,10 @@ class MergeHttpRequest(BaseModel):
 - `POST /sandboxes`：先校验 `SandboxSpec`（`workdir` 必须在 `/data/workspaces/<workspace_id>` 内），再 `create` + `start`；返回就绪的 `SandboxInfo`。创建失败不留下半启动容器；异常按 §5.3 映射。
 - `POST /sandboxes/{id}/exec`：调用 `exec_command`；`cwd` 缺省 `SandboxInfo.workdir`，允许落在主工作区或 worktree 根内；HTTP 返回聚合后的 `ExecResult`（不提供流式 HTTP 响应）；`timed_out=true` 仍返回 `200`，由调用方决定是否回滚；Docker/路径错误返回 `4xx/5xx`。`ExecHttpRequest.env` 是**单次命令覆盖环境**，只允许白名单键（`PATH/LANG/LC_*/CI/HARNESS_*`），拒绝注入宿主敏感变量；`SandboxSpec.env` 是容器创建时的基础环境，两者作用域不同。
 - `POST /sandboxes/{id}/kill_pgid`：`pgid` 缺省时强杀该沙箱 `active_execs` 中登记的全部活跃 PGID；无活跃 exec 返回 `200 {"killed": false}`；sandbox 不存在返回 `404`。该接口用于 Barge-in 的快速止损，幂等。
-- `DELETE /sandboxes/{id}`：停止容器；`remove_volume=true` 时只删除 `<workspaces_root>/<workspace_id>` 目录，**不删除共享卷 `workspace_data`**；sandbox 不存在返回 `204`（幂等）。
+- `DELETE /sandboxes/{id}`：先获取 workspace 租约并确认该 workspace 没有其他活跃 sandbox，否则 `409 workspace_busy`；停止容器后，`remove_volume=true` 只删除 `<workspaces_root>/<workspace_id>` 目录，**不删除共享卷 `workspace_data`**；sandbox 不存在返回 `204`（幂等）。
 - `POST /checkpoints`：按 `step_id` 幂等；空变更返回 `noop=true` 的 `Checkpoint`；Git 失败返回 `checkpoint_failed`。
 - `POST /rollback`：按 `step_id` 解析 commit 并回滚；`step_id` 不存在返回 `404 checkpoint_not_found`；存在活跃 exec 时先 kill PGID 再回滚，仍失败返回 `409 workspace_busy`。
-- `GET /diff`：`from_hash`/`to_hash` 必须为 40/64 位十六进制 commit；非法返回 `400`；diff 使用 unified 3 行上下文，超大 diff 截断到 256 KiB 并置 `truncated=true`。
+- `GET /diff`：`to_hash` 必须为 40/64 位十六进制 commit，`from_hash` 可为空（等价 `git show`）否则同样校验；workspace 不存在返回 `404 workspace_not_found`；非法返回 `400`；diff 使用 unified 3 行上下文，超大 diff 截断到 256 KiB 并置 `truncated=true`。`files/batch` 的路径显式拒绝 `.harness_git/`、`.git/` 与引擎元数据根。
 - `POST /files/batch`：workspace-engine 是 `/data/workspaces` 的**唯一写者**；先校验整批路径与 `base_sha256`，再逐文件「临时文件 → fsync → os.replace」；任一文件失败即停止，返回 `FileBatchResult`（已应用数量、失败项、权威 `revision`），不谎报整批成功；`batch_id` 幂等，重复请求返回首次结果且不重复写。
 - `POST /swarm/merge`：调用 Merge Gate；冲突/校验失败仍返回 `200` + `MergeResult`，由调用方读取 `status`；基础设施错误返回 `5xx`。
 - `GET /health`：返回 `{"status":"ok","docker":"ok|degraded"}`；**同样校验 Bearer token**，不做匿名放行。`GET /metrics` 是 engine 唯一的匿名只读端点（Prometheus 文本），仅内网可达。
@@ -2248,11 +2260,13 @@ services:
       dockerfile: workspace/Dockerfile.engine
     environment:
       HARNESS_WORKSPACES_ROOT: /data/workspaces
+      HARNESS_META_ROOT: /data/harness_meta
       HARNESS_WORKSPACE_ROOT: /data/workspaces
       HARNESS_ENGINE_TOKEN: ${HARNESS_ENGINE_TOKEN:-dev-token}
       DOCKER_HOST: tcp://docker-proxy:2375
     volumes:
       - workspace_data:/data/workspaces
+      - harness_meta:/data/harness_meta
     ports: ["8101:8101"]
     depends_on: [docker-proxy]
 
@@ -2353,6 +2367,8 @@ volumes:
   # 固定物理卷名，workspace-engine 通过 Docker SDK 创建沙箱时直接引用 workspace_data。
   workspace_data:
     name: workspace_data
+  # 引擎私有 Git 元数据；不挂载进任何沙箱。
+  harness_meta:
   state_data:
   local_data:
   edge_db:
@@ -2575,10 +2591,10 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4 → Phase 5
 
 | 需求编号 | 提示词要求 | Spec 落点 | 测试/验收 | 规格状态 | 实施状态 |
 |---|---|---|---|---|---|
-| P1-R1 | Docker SDK 动态创建隔离容器、独立卷/共享卷隔离目录、CPU/内存限制 | §6.2.1–6.2.2 | `test_sandbox.py` | T/A | DONE |
-| P1-R2 | 网络 `none` 或白名单代理 | §5.6、§6.2.1 | `test_sandbox.py` | T/A | DONE |
+| P1-R1 | Docker SDK 动态创建隔离容器、独立卷/共享卷隔离目录、CPU/内存限制 | §6.2.1–6.2.2 | `test_sandbox.py::test_create_uses_required_hardening_and_cpu_quota`、`test_sandbox_docker.py::test_container_hardening_allows_only_workspace_and_tmp_writes` | T/A | DONE |
+| P1-R2 | 网络 `none` 或白名单代理 | §5.6、§6.2.1 | `test_sandbox.py::test_allowlist_proxy_injects_proxy_environment`、`test_allowlist_proxy_requires_proxy_url` | T/A | DONE |
 | P1-R3 | 进程组级超时，SIGKILL 整组，无孤儿 | §6.2.3 | `test_sandbox_docker.py` | T/A | DONE |
-| P1-R4 | TTL 过期 + 异常退出回收 | §6.2.4 | `test_sandbox.py` | T/A | DONE |
+| P1-R4 | TTL 过期 + 异常退出回收 | §6.2.4 | `test_sandbox.py::test_labeled_orphan_is_reclaimed_by_a_new_manager`、`test_engine_api.py::test_lifespan_schedules_and_cancels_reclaim_task` | T/A | DONE |
 | P1-R5 | 隐藏 `.harness_git`，不污染用户 `.git` | §6.3.1 | `test_snapshot.py` | T/A | DONE |
 | P1-R6 | 副作用工具前自动 commit checkpoint | §6.3.3 | `test_snapshot.py` | T/A | DONE |
 | P1-R7 | 按 step_id 回滚，输出 unified diff | §6.3.3 | `test_checkpoint_rollback_multi_step` | T/A | DONE |
@@ -2586,12 +2602,12 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4 → Phase 5
 | P1-R9 | git worktree 为每个子 Agent 隔离目录/分支 | §6.4.1 | `test_swarm_merge.py` | T/A | DONE |
 | P1-R10 | Merge Gate 自动合并 + 校验；失败回滚 | §6.4.3 | `test_swarm_merge.py` | T/A | DONE |
 | P1-R11 | 冲突结构化报告，交协调 Agent/人工 | §6.4.2–6.4.3 | `test_two_agents_same_file_conflict` | T/A | DONE |
-| P1-R12 | Pydantic v2、类型注解、结构化日志 | §5.4、§6.2.1 | 静态检查 + 代码评审 | P/A | DONE |
-| P1-R13 | 外部命令/Docker 调用异常处理与重试 | §5.3、§6.2.2 | `test_sandbox.py` | T/A | DONE |
+| P1-R12 | Pydantic v2、类型注解、结构化日志 | §5.4、§6.2.1 | `test_logging.py::test_json_formatter_emits_required_fields` | T/A | DONE |
+| P1-R13 | 外部命令/Docker 调用异常处理与重试 | §5.3、§6.2.2 | `test_sandbox.py::test_docker_create_retries_flaky_api_errors`、`test_snapshot.py::test_git_failure_is_mapped_to_checkpoint_failed` | T/A | DONE |
 | P1-R14 | `tests/workspace` 覆盖提示词要求的 3 个场景 | §6.5 | `pytest tests/workspace`（固定函数名见 §6.5） | P/T/A | DONE |
-| P1-R15 | 引擎/控制面/沙箱统一 `/data/workspaces`，worktree 绝对路径一致 | §3 D3/D4、§6.2.1–6.2.2、§6.4.1 | `test_paths.py::test_worktree_path_consistency` | T/A | DONE |
+| P1-R15 | 引擎/控制面/沙箱统一 `/data/workspaces`，worktree 绝对路径一致 | §3 D3/D4、§6.2.1–6.2.2、§6.4.1 | `test_paths.py::test_engine_sandbox_shared_volume_path`、`test_worktree_gitdir_points_to_engine_private_metadata` | T/A | DONE |
 | P1-R16 | 超时 kill 后显式关闭 Docker exec stream/socket | §6.2.3 | `test_sandbox_docker.py` | T/A | DONE |
-| P1-R17 | `workspace-engine` 9 条内部 HTTP 契约 + Bearer 鉴权 | §6.8 | `test_engine_api.py` | T/A | DONE |
+| P1-R17 | `workspace-engine` 9 条内部 HTTP 契约 + Bearer 鉴权 | §6.8 | `test_engine_api.py`（9 条路由 + 幂等/错误封套） | T/A | DONE |
 | P2-R1 | 协议信封字段完整 | §7.1.1 | `test_protocol.py` | P/T | TODO |
 | P2-R2 | fsnotify 监听 + 200ms 防抖 + 忽略规则 | §7.2.3 | `watcher_test.go` | P/T | TODO |
 | P2-R3 | SHA-256、增量 Diff/二进制块、WebSocket | §7.1.2、§7.2.5 | `test_gateway.py` | P/T | TODO |
