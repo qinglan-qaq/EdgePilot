@@ -156,6 +156,24 @@ async def test_reclaim_expired_keeps_shared_volume(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_quota_exceeded_blocks_exec(tmp_path: Path) -> None:
+    docker = FakeDocker()
+    docker.volumes.create("workspace_data")
+    manager = SandboxManager(docker, workspaces_root=tmp_path)
+    spec = SandboxSpec(
+        workspace_id="ws1",
+        workspaces_root=str(tmp_path),
+        limits={"disk_quota_mb": 1},
+    )
+    info = await manager.create(spec)
+    (tmp_path / "ws1" / "big.bin").write_bytes(b"x" * (2 * 1024 * 1024))
+
+    with pytest.raises(HarnessError) as exc:
+        await manager.exec_command(info.sandbox_id, ["true"], timeout_sec=1)
+    assert exc.value.code == "quota_exceeded"
+
+
+@pytest.mark.asyncio
 async def test_stop_cleanup_failure_drops_entry_before_raising(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

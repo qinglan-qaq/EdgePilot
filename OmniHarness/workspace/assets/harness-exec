@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+exec_id="${HARNESS_EXEC_ID:?missing HARNESS_EXEC_ID}"
+mkdir -p /tmp/harness
+setsid "$@" &
+child=$!
+echo "$child" > "/tmp/harness/${exec_id}.pgid"
+wait "$child"
