@@ -706,7 +706,7 @@ class SandboxManager:
 - **引擎可见卷校验**：`workspace-engine` 启动后从自身容器 `Mounts` 读取挂载到 `/data/workspaces` 的卷名（失败时回退到 `HARNESS_VOLUME_NAME`，默认 `workspace_data`）；`create` 只接受该集合内的卷。
 - **容器 hardening**：所有沙箱固定 `cap_drop=["ALL"]`、`security_opt=["no-new-privileges:true"]`、只读 rootfs、`/tmp` tmpfs（`rw,noexec,nosuid,size=64m`）、`nofile` ulimit，并保持 `mem_limit`/`memswap_limit`/`pids_limit`；默认 CPU 为 `cpu_quota=200000` + `cpu_period=100000`（与 `nano_cpus` 互斥）。
 - `SandboxManager` 用内存映射 `sandbox_id -> container_id` 加速查找，同时以 `omniharness.sandbox_id` 标签兜底；进程重启后按标签重建映射，不依赖内存状态。
-- 每次 `exec_command` 更新内存 `last_used_at` 并 best-effort 写回容器标签；标签写失败只记日志，不影响执行。
+- 每次 `exec_command`/`get` 更新内存 `last_used_at` 并 best-effort 写回容器标签；同时节流写入引擎私有 `sandboxes.json`，进程重启后以“标签 ∪ 状态账本”的较新值为准。标签写失败只记日志，不影响执行。
 - `start`：启动容器，执行 `exec true` 就绪探针；超过 2s 未就绪返回 `sandbox_start_failed`。
 - `exec_command`：`cmd` 为 `list[str]` 时直接执行；为 `str` 时用 `/bin/sh -lc` 执行，并在 Trace 标记 `shell=true`。`cwd` 缺省为 `spec.workdir`，必须位于 `<workspaces_root>/<workspace_id>` 或 `<workspaces_root>/.harness_worktrees/<workspace_id>` 内；越界返回 `path_escape`。必须流式捕获 stdout/stderr；`on_output(stream, chunk)` 同步回调；输出超过 1 MiB 截断并置 `truncated=true`。
 - 磁盘配额按 `<workspaces_root>/<workspace_id>` 与 `<workspaces_root>/.harness_worktrees/<workspace_id>` 的合计占用统计（XFS project quota 或等价的目录配额/用量监控）；共享卷不等于共享配额；超限返回 `quota_exceeded`（单测见 §6.5 `test_quota_exceeded_blocks_exec`）。EdgePilot 适配层必须保证 `workspace_id` 全局唯一（UUID 或 tenant 前缀），避免共享卷下跨租户同名目录碰撞。
