@@ -36,13 +36,20 @@ class WorkspaceSnapshotter:
         self.git_dir = self.workspace_dir / ".harness_git"
         self.lock = FileLock(str(self.git_dir / "harness.lock"))
 
-    def _git(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            ["git", f"--git-dir={self.git_dir}", f"--work-tree={self.workspace_dir}", *args],
-            check=check,
-            capture_output=True,
-            text=True,
-        )
+    def git(
+        self, *args: str, check: bool = True, cwd: Path | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        """Run git against the shadow repo, or inside a linked worktree when ``cwd`` is given."""
+        if cwd is not None:
+            command = ["git", "-C", str(cwd), *args]
+        else:
+            command = ["git", f"--git-dir={self.git_dir}", f"--work-tree={self.workspace_dir}", *args]
+        return subprocess.run(command, check=check, capture_output=True, text=True)
+
+    def _git(
+        self, *args: str, check: bool = True, cwd: Path | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        return self.git(*args, check=check, cwd=cwd)
 
     def init(self) -> str:
         self.git_dir.mkdir(parents=True, exist_ok=True)

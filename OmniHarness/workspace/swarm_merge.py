@@ -1,0 +1,261 @@
+from __future__ import annotations
+
+import re
+import shutil
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from .models import HarnessError
+from .sandbox import SandboxManager
+from .snapshot import WorkspaceSnapshotter
+
+_AGENT_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_AGENT_BRANCH_PREFIX = "agent/"
+_CONFLICT_BLOCK_LIMIT = 16 * 1024
+
+
+class AgentWorkspace(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    agent_id: str
+    branch: str
+    worktree_path: str
+    base_hash: str
+    head_hash: str | None = None
+
+
+class MergeResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    agent_id: str
+    status: Literal["merged", "conflict", "verification_failed", "error", "noop"]
+    branch: str
+    target_branch: str
+    pre_merge_hash: str
+    merge_commit: str | None = None
+    conflict_files: list[str] = Field(default_factory=list)
+    conflict_blocks: dict[str, str] = Field(default_factory=dict)
+    verify_exit_code: int | None = None
+    verify_stdout: str = ""
+    verify_stderr: str = ""
+    rolled_back: bool = False
+    message: str = ""
+
+
+class SwarmWorkspaceCoordinator:
+    def __init__(
+        self,
+        snapshotter: WorkspaceSnapshotter,
+        workspace_dir: Path,
+        *,
+        workspaces_root: Path = Path("/data/workspaces"),
+        target_branch: str = "main",
+        sandbox_manager: SandboxManager | None = None,
+    ) -> None:
+        self.snapshotter = snapshotter
+        self.workspace_dir = Path(workspace_dir)
+        self.workspaces_root = Path(workspaces_root)
+        self.target_branch = target_branch
+        self.sandbox_manager = sandbox_manager
+        self.worktrees_root = self.workspaces_root / ".harness_worktrees" / self.workspace_dir.name
+        self._base_hashes: dict[str, str] = {}
+
+    def _git(self, *args: str, check: bool = True, cwd: Path | None = None):
+        return self.snapshotter._git(*args, check=check, cwd=cwd)
+
+    def _validate_agent_id(self, agent_id: str) -> None:
+        if not _AGENT_ID_RE.match(agent_id):
+            raise HarnessError("invalid_agent_id", f"invalid agent id: {agent_id!r}")
+
+    def _branch(self, agent_id: str) -> str:
+        return f"{_AGENT_BRANCH_PREFIX}{agent_id}"
+
+    def _worktree_path(self, agent_id: str) -> Path:
+        return self.worktrees_root / f"agent-{agent_id}"
+
+    def create_agent_workspace(self, agent_id: str, base_branch: str | None = None) -> AgentWorkspace:
+        self._validate_agent_id(agent_id)
+        with self.snapshotter.lock:
+            base = (
+                self.snapshotter.current_head()
+                if base_branch is None
+                else self.snapshotter._resolve_commit(base_branch)
+            )
+            branch = self._branch(agent_id)
+            path = self._worktree_path(agent_id)
+            if self._git("show-ref", "--verify", "--quiet", f"refs/heads/{branch}", check=False).returncode == 0:
+                raise HarnessError("branch_exists", f"branch {branch} already exists")
+            if path.exists():
+                raise HarnessError("worktree_exists", f"worktree {path} already exists")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._git("worktree", "add", "-b", branch, str(path), base)
+            self._base_hashes[agent_id] = base
+            return AgentWorkspace(
+                agent_id=agent_id,
+                branch=branch,
+                worktree_path=str(path),
+                base_hash=base,
+            )
+
+    def list_agent_workspaces(self) -> list[AgentWorkspace]:
+        raw = self._git("worktree", "list", "--porcelain").stdout
+        root = self.worktrees_root.resolve()
+        result: list[AgentWorkspace] = []
+        for block in raw.split("\n\n"):
+            worktree_path: str | None = None
+            head_hash: str | None = None
+            branch_ref: str | None = None
+            for line in block.splitlines():
+                if line.startswith("worktree "):
+                    worktree_path = line[len("worktree ") :]
+                elif line.startswith("HEAD "):
+                    head_hash = line[len("HEAD ") :]
+                elif line.startswith("branch "):
+                    branch_ref = line[len("branch ") :]
+            if not worktree_path or not branch_ref:
+                continue
+            if not branch_ref.startswith(f"refs/heads/{_AGENT_BRANCH_PREFIX}"):
+                continue
+            agent_id = branch_ref[len(f"refs/heads/{_AGENT_BRANCH_PREFIX}") :]
+            if not _AGENT_ID_RE.match(agent_id):
+                continue
+            path = Path(worktree_path)
+            try:
+                path.resolve().relative_to(root)
+            except (OSError, ValueError):
+                continue
+            if path.name != f"agent-{agent_id}" or not path.exists():
+                continue
+            result.append(
+                AgentWorkspace(
+                    agent_id=agent_id,
+                    branch=f"{_AGENT_BRANCH_PREFIX}{agent_id}",
+                    worktree_path=str(path),
+                    base_hash=self._base_hashes.get(agent_id, ""),
+                    head_hash=head_hash,
+                )
+            )
+        result.sort(key=lambda workspace: workspace.agent_id)
+        return result
+
+    def _commit_agent_worktree(self, agent_id: str, path: Path) -> None:
+        if not path.is_dir():
+            return
+        self._git("add", "-A", cwd=path)
+        diff = self._git("diff", "--cached", "--quiet", cwd=path, check=False)
+        if diff.returncode == 0:
+            return
+        if diff.returncode > 1:
+            raise HarnessError(
+                "merge_failed",
+                f"git diff failed in worktree: {diff.stderr.strip()}",
+                detail={"stderr": diff.stderr},
+            )
+        self._git("commit", "-m", f"agent:{agent_id}: checkpoint", cwd=path)
+
+    def _read_conflict_block(self, name: str) -> str:
+        candidate = (self.workspace_dir / name).resolve()
+        try:
+            candidate.relative_to(self.workspace_dir.resolve())
+        except (OSError, ValueError):
+            return ""
+        try:
+            data = candidate.read_bytes()[:_CONFLICT_BLOCK_LIMIT]
+        except OSError:
+            return ""
+        return data.decode("utf-8", errors="replace")
+
+    def merge_agent_branch(
+        self,
+        agent_id: str,
+        verify_cmd: str | None = None,
+        *,
+        verify_timeout_sec: float = 120.0,
+    ) -> MergeResult:
+        self._validate_agent_id(agent_id)
+        # verify_cmd/verify_timeout_sec are accepted for API stability; Task 8 implements the merge gate.
+
+        branch = self._branch(agent_id)
+        path = self._worktree_path(agent_id)
+        with self.snapshotter.lock:
+            self._commit_agent_worktree(agent_id, path)
+            head = self._git(
+                "rev-parse", "--verify", "--quiet", "--end-of-options", f"{branch}^{{commit}}", check=False
+            )
+            if head.returncode != 0:
+                raise HarnessError("branch_not_found", f"branch {branch} not found")
+            head_hash = head.stdout.strip()
+            pre = self.snapshotter.current_head()
+
+            if head_hash == pre:
+                return MergeResult(
+                    agent_id=agent_id,
+                    status="noop",
+                    branch=branch,
+                    target_branch=self.target_branch,
+                    pre_merge_hash=pre,
+                    merge_commit=pre,
+                )
+
+            merge = self._git("merge", "--no-ff", branch, "-m", f"merge:{agent_id}", check=False)
+            if merge.returncode != 0:
+                conflicts = self._git("diff", "--name-only", "--diff-filter=U").stdout.splitlines()
+                if conflicts:
+                    blocks = {name: self._read_conflict_block(name) for name in conflicts}
+                    self._git("merge", "--abort", check=False)
+                    self._git("reset", "--hard", pre)
+                    return MergeResult(
+                        agent_id=agent_id,
+                        status="conflict",
+                        branch=branch,
+                        target_branch=self.target_branch,
+                        pre_merge_hash=pre,
+                        conflict_files=conflicts,
+                        conflict_blocks=blocks,
+                        rolled_back=True,
+                        message=f"merge conflict in {len(conflicts)} file(s)",
+                    )
+                self._git("merge", "--abort", check=False)
+                return MergeResult(
+                    agent_id=agent_id,
+                    status="error",
+                    branch=branch,
+                    target_branch=self.target_branch,
+                    pre_merge_hash=pre,
+                    message=(merge.stderr or merge.stdout).strip(),
+                )
+
+            commit = self.snapshotter.current_head()
+            if commit == pre:
+                return MergeResult(
+                    agent_id=agent_id,
+                    status="noop",
+                    branch=branch,
+                    target_branch=self.target_branch,
+                    pre_merge_hash=pre,
+                    merge_commit=pre,
+                )
+            return MergeResult(
+                agent_id=agent_id,
+                status="merged",
+                branch=branch,
+                target_branch=self.target_branch,
+                pre_merge_hash=pre,
+                merge_commit=commit,
+            )
+
+    def cleanup_agent_workspace(self, agent_id: str) -> None:
+        self._validate_agent_id(agent_id)
+        path = self._worktree_path(agent_id)
+        branch = self._branch(agent_id)
+        with self.snapshotter.lock:
+            if path.exists():
+                self._git("worktree", "remove", "--force", str(path), check=False)
+            self._git("worktree", "prune", check=False)
+            if path.exists():
+                shutil.rmtree(path, ignore_errors=True)
+                self._git("worktree", "prune", check=False)
+            self._git("branch", "-D", branch, check=False)
+            self._base_hashes.pop(agent_id, None)
