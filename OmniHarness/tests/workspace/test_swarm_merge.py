@@ -1,11 +1,76 @@
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 
 import pytest
 
-from workspace.models import HarnessError
+from workspace.models import ExecResult, HarnessError, SandboxInfo, SandboxSpec
 from workspace.snapshot import WorkspaceSnapshotter
 from workspace.swarm_merge import SwarmWorkspaceCoordinator
+
+
+class FakeSandbox:
+    """Boundary double for SandboxManager; never touches Docker."""
+
+    def __init__(self, code: int, *, on_exec: Callable[[str], None] | None = None) -> None:
+        self.code = code
+        self.on_exec = on_exec
+        self.commands: list[str] = []
+        self.timeouts: list[float] = []
+        self.cwds: list[str | None] = []
+        self.stopped: list[str] = []
+        self._infos: dict[str, SandboxInfo] = {}
+        self._created = 0
+
+    async def create(self, spec: SandboxSpec) -> SandboxInfo:
+        self._created += 1
+        now = datetime.now(timezone.utc)
+        info = SandboxInfo(
+            sandbox_id=f"fake-{self._created}",
+            container_id=f"fake-container-{self._created}",
+            workspace_id=spec.workspace_id,
+            volume_name=spec.volume_name,
+            workdir=spec.workdir,
+            status="created",
+            created_at=now,
+            last_used_at=now,
+        )
+        self._infos[info.sandbox_id] = info
+        return info
+
+    async def start(self, sandbox_id: str) -> SandboxInfo:
+        info = self._infos[sandbox_id].model_copy(update={"status": "running"})
+        self._infos[sandbox_id] = info
+        return info
+
+    async def stop(self, sandbox_id: str, **kwargs: object) -> None:
+        self.stopped.append(sandbox_id)
+        self._infos.pop(sandbox_id, None)
+
+    async def exec_command(
+        self,
+        sandbox_id: str,
+        cmd: str,
+        timeout_sec: float,
+        *,
+        cwd: str | None = None,
+        **kwargs: object,
+    ) -> ExecResult:
+        assert sandbox_id in self._infos
+        self.commands.append(cmd)
+        self.timeouts.append(timeout_sec)
+        self.cwds.append(cwd)
+        if self.on_exec is not None:
+            self.on_exec(cmd)
+        ok = self.code == 0
+        return ExecResult(
+            exit_code=self.code,
+            stdout="ok" if ok else "",
+            stderr="" if ok else "boom",
+            duration_ms=1,
+            timed_out=False,
+        )
 
 
 def test_two_agents_same_file_conflict(tmp_path: Path) -> None:
@@ -84,9 +149,69 @@ def test_create_list_and_cleanup_agent_workspaces(tmp_path: Path) -> None:
     assert snapshotter.git("status", "--porcelain").stdout == status_before
 
 
-def test_verify_cmd_is_not_executed_in_task_7(tmp_path: Path) -> None:
+def test_verify_cmd_runs_in_fresh_sandbox(tmp_path: Path) -> None:
     snapshotter = WorkspaceSnapshotter(tmp_path)
     snapshotter.init()
+    (tmp_path / "app.py").write_text("v1\n")
+    snapshotter.create_checkpoint("base")
+    marker = tmp_path / "verify-marker"
+    sandbox = FakeSandbox(0, on_exec=lambda _cmd: marker.write_text("ran"))
+    coordinator = SwarmWorkspaceCoordinator(
+        snapshotter,
+        tmp_path,
+        workspaces_root=tmp_path.parent,
+        sandbox_manager=sandbox,
+    )
+    created = coordinator.create_agent_workspace("a")
+    (Path(created.worktree_path) / "app.py").write_text("v2\n")
+
+    result = coordinator.merge_agent_branch("a", verify_cmd="pytest -q")
+
+    assert result.status == "merged"
+    assert marker.exists()
+    assert sandbox.commands == ["pytest -q"]
+    assert sandbox.timeouts == [120.0]
+    assert sandbox.cwds == [str(tmp_path)]
+    assert sandbox.stopped == ["fake-1"]
+
+
+def test_verification_failure_rolls_back(tmp_path: Path) -> None:
+    snapshotter = WorkspaceSnapshotter(tmp_path)
+    snapshotter.init()
+    (tmp_path / "app.py").write_text("v1\n")
+    base = snapshotter.create_checkpoint("base")
+    sandbox = FakeSandbox(1)
+    coordinator = SwarmWorkspaceCoordinator(
+        snapshotter,
+        tmp_path,
+        workspaces_root=tmp_path.parent,
+        sandbox_manager=sandbox,
+    )
+    created = coordinator.create_agent_workspace("a")
+    (Path(created.worktree_path) / "app.py").write_text("v2\n")
+
+    result = coordinator.merge_agent_branch("a", verify_cmd="pytest -q", verify_timeout_sec=30)
+
+    assert result.status == "verification_failed"
+    assert result.rolled_back is True
+    assert result.merge_commit is None
+    assert result.verify_exit_code == 1
+    assert result.verify_stderr == "boom"
+    assert snapshotter.current_head() == base.commit_hash
+    assert (tmp_path / "app.py").read_text() == "v1\n"
+    assert sandbox.commands == ["pytest -q"]
+    assert sandbox.timeouts == [30.0]
+    branch_probe = snapshotter.git(
+        "show-ref", "--verify", "--quiet", "refs/heads/agent/a", check=False
+    )
+    assert branch_probe.returncode == 0
+
+
+def test_verify_cmd_without_sandbox_manager_is_rejected(tmp_path: Path) -> None:
+    snapshotter = WorkspaceSnapshotter(tmp_path)
+    snapshotter.init()
+    (tmp_path / "app.py").write_text("v1\n")
+    base = snapshotter.create_checkpoint("base")
     coordinator = SwarmWorkspaceCoordinator(
         snapshotter,
         tmp_path,
@@ -94,12 +219,14 @@ def test_verify_cmd_is_not_executed_in_task_7(tmp_path: Path) -> None:
     )
     created = coordinator.create_agent_workspace("a")
     (Path(created.worktree_path) / "app.py").write_text("v2\n")
-    marker = tmp_path / "verify-marker"
 
-    result = coordinator.merge_agent_branch("a", verify_cmd=f'touch "{marker}"')
+    result = coordinator.merge_agent_branch("a", verify_cmd="pytest -q")
 
-    assert result.status == "merged"
-    assert not marker.exists()
+    assert result.status == "error"
+    assert result.message == "sandbox_required"
+    assert result.merge_commit is None
+    assert snapshotter.current_head() == base.commit_hash
+    assert (tmp_path / "app.py").read_text() == "v1\n"
 
 
 def test_worktree_with_foreign_gitdir_is_rejected(tmp_path: Path) -> None:

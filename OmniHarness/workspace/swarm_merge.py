@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 import shutil
 from pathlib import Path
@@ -7,13 +8,14 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .models import HarnessError
+from .models import ExecResult, HarnessError, SandboxSpec
 from .sandbox import SandboxManager
 from .snapshot import WorkspaceSnapshotter
 
 _AGENT_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _AGENT_BRANCH_PREFIX = "agent/"
 _CONFLICT_BLOCK_LIMIT = 16 * 1024
+_VERIFY_OUTPUT_LIMIT = 64 * 1024
 
 
 class AgentWorkspace(BaseModel):
@@ -192,6 +194,46 @@ class SwarmWorkspaceCoordinator:
             return ""
         return data.decode("utf-8", errors="replace")[:limit]
 
+    async def _verify_in_sandbox(self, verify_cmd: str, verify_timeout_sec: float) -> ExecResult:
+        assert self.sandbox_manager is not None
+        spec = SandboxSpec(
+            workspace_id=self.workspace_dir.name,
+            workdir=str(self.workspace_dir),
+            workspaces_root=str(self.workspaces_root),
+        )
+        sandbox = await self.sandbox_manager.create(spec)
+        try:
+            sandbox = await self.sandbox_manager.start(sandbox.sandbox_id)
+            return await self.sandbox_manager.exec_command(
+                sandbox.sandbox_id,
+                verify_cmd,
+                timeout_sec=verify_timeout_sec,
+                cwd=str(self.workspace_dir),
+            )
+        finally:
+            await self.sandbox_manager.stop(sandbox.sandbox_id)
+
+    def _verification_failed(
+        self,
+        agent_id: str,
+        branch: str,
+        pre: str,
+        result: ExecResult,
+        message: str = "",
+    ) -> MergeResult:
+        return MergeResult(
+            agent_id=agent_id,
+            status="verification_failed",
+            branch=branch,
+            target_branch=self.target_branch,
+            pre_merge_hash=pre,
+            verify_exit_code=result.exit_code,
+            verify_stdout=result.stdout[:_VERIFY_OUTPUT_LIMIT],
+            verify_stderr=result.stderr[:_VERIFY_OUTPUT_LIMIT],
+            rolled_back=True,
+            message=message,
+        )
+
     def merge_agent_branch(
         self,
         agent_id: str,
@@ -200,7 +242,6 @@ class SwarmWorkspaceCoordinator:
         verify_timeout_sec: float = 120.0,
     ) -> MergeResult:
         self._validate_agent_id(agent_id)
-        # verify_cmd/verify_timeout_sec are accepted for API stability; Task 8 implements the merge gate.
 
         branch = self._branch(agent_id)
         path = self._worktree_path(agent_id)
@@ -222,6 +263,17 @@ class SwarmWorkspaceCoordinator:
                     target_branch=self.target_branch,
                     pre_merge_hash=pre,
                     merge_commit=pre,
+                )
+
+            if verify_cmd and self.sandbox_manager is None:
+                return MergeResult(
+                    agent_id=agent_id,
+                    status="error",
+                    branch=branch,
+                    target_branch=self.target_branch,
+                    pre_merge_hash=pre,
+                    message="sandbox_required",
+                    rolled_back=True,
                 )
 
             merge = self._git("merge", "--no-ff", branch, "-m", f"merge:{agent_id}", check=False)
@@ -267,6 +319,33 @@ class SwarmWorkspaceCoordinator:
                     pre_merge_hash=pre,
                     merge_commit=pre,
                 )
+
+            if verify_cmd:
+                try:
+                    verification = asyncio.run(
+                        self._verify_in_sandbox(verify_cmd, verify_timeout_sec)
+                    )
+                except Exception as exc:
+                    self._git("reset", "--hard", pre)
+                    return MergeResult(
+                        agent_id=agent_id,
+                        status="error",
+                        branch=branch,
+                        target_branch=self.target_branch,
+                        pre_merge_hash=pre,
+                        message=f"verification_error: {exc}",
+                        rolled_back=True,
+                    )
+                if verification.exit_code != 0:
+                    self._git("reset", "--hard", pre)
+                    return self._verification_failed(
+                        agent_id,
+                        branch,
+                        pre,
+                        verification,
+                        message=f"verification command exited {verification.exit_code}",
+                    )
+
             return MergeResult(
                 agent_id=agent_id,
                 status="merged",
