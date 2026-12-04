@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | **已定稿（v1.2）** |
+| 状态 | **已定稿（v1.3）** |
 | 日期 | 2026-12-04 |
-| 版本 | v1.2 |
-| 修订 | v1.2：按评审意见订正 37 项——worktree 双合法根、socket-proxy `DELETE`、showcase 构建路径与镜像依赖、命名卷测试通道、回放索引、单一写者、状态机、base hash、Trace 挂载、API 模型、矩阵实施状态等；v1.1：统一 `/data/workspaces` 挂载路径；修复超时 stream 阻塞；新增 `workspace-engine` HTTP 契约、`InterruptRequest`、Toxiproxy 初始化、§11.6 与追溯条目 |
+| 版本 | v1.3 |
+| 修订 | v1.3：按 TDD 基线完善测试内容——新增 §5.11（公开 Seam、边界 mock、反模式、垂直切片、固定 fixture），五个 Phase 测试表改为 Given/When/Then 并补测试顺序；v1.2：按评审意见订正 37 项——worktree 双合法根、socket-proxy `DELETE`、showcase 构建路径与镜像依赖、命名卷测试通道、回放索引、单一写者、状态机、base hash、Trace 挂载、API 模型、矩阵实施状态等；v1.1：统一 `/data/workspaces` 挂载路径；修复超时 stream 阻塞；新增 `workspace-engine` HTTP 契约、`InterruptRequest`、Toxiproxy 初始化、§11.6 与追溯条目 |
 | 范围 | 新增独立工程 `OmniHarness/`；Phase 5 以适配层接入 `EdgePilot` |
 | 关联 | `docs/architecture.md`、`backend/app/tools/registry.py`、`backend/app/workflow/engine.py`、`backend/app/agents/supervisor.py`、`edge-agent/edge_agent/outbox.py` |
 | 运行前提 | Python 3.11+、Go 1.22+、Docker Engine 24+（Linux 容器）、Git 2.40+ |
@@ -60,6 +60,7 @@
 | S8 | 同一 Trace 可 Mock 回放和真实沙箱重放 | `tests/eval/test_replayer_mock.py`、`tests/eval/test_replayer_live.py` |
 | S9 | 4 个混沌场景可在 3 分钟内全自动跑完并输出 PASS/FAIL | `tests/chaos/e2e_showcase.py` |
 | S10 | 接入 EdgePilot 后，前端 Inspector 可看 Trace 与 Workspace Diff | Phase 5 验收 |
+| S11 | 每个 Phase 的测试只测 §5.11.1 的公开 Seam，且用固定 fixture 连续运行 3 次结果一致 | 测试评审 + 连续 3 次运行 |
 
 ---
 
@@ -160,7 +161,8 @@ OmniHarness/
     ├── sync/                       # Phase 2 Python 网关测试
     ├── runtime/                    # Phase 3 异步单测
     ├── eval/                       # Phase 4 录制/回放测试
-    ├── support/                    # 假 Docker、假 LLM、TCP 代理
+    ├── support/                    # FakeDockerClient、ScriptedLLM、FakeToolRegistry、FakeClock、FakeEngineClient、TCP 代理
+    ├── fixtures/                   # 固定 Trace、仓库快照、期望 diff、期望报告
     └── chaos/                      # Phase 5 混沌演示
         ├── docker-compose.showcase.yml
         ├── Dockerfile.control      # Control Plane 镜像
@@ -446,6 +448,79 @@ class HarnessError(Exception):
 - Windows/macOS 开发：Docker Desktop 的 Linux 容器可用；进程组语义、网络代理、磁盘配额按 Linux 容器执行；宿主路径只作为 Docker volume 挂载，不直接进沙箱。
 - 若 Docker Desktop 不支持某个内核特性，测试必须显式 skip 并记录原因，不得伪造通过。
 
+### 5.11 测试策略（TDD 基线）
+
+本节约束所有 Phase 的测试写法；各 Phase 的测试表只列用例，不重复规则。
+
+#### 5.11.1 只测公开 Seam
+
+测试只允许落在下表列出的公开边界；禁止测试私有方法、内部字段或“实现是否调用了某函数”。
+
+| Seam | 公开接口 | 测试层级 |
+|---|---|---|
+| 沙箱 | `SandboxManager.create/start/exec_command/stop/get/list_active/reclaim_expired` | 单测（Fake Docker 边界）+ `-m docker` 集成 |
+| 快照 | `WorkspaceSnapshotter.create_checkpoint/rollback_to*/get_diff/current_head/list_checkpoints` | 单测（真实临时 Git 仓库） |
+| Swarm | `SwarmWorkspaceCoordinator.create_agent_workspace/merge_agent_branch/cleanup_agent_workspace` | 单测 + Docker 校验 |
+| 引擎 HTTP | `/internal/v1/*` 的 9 条业务路由与错误信封 | HTTP 集成（TestClient） |
+| 同步协议 | `sync_protocol.json` Schema、Go daemon CLI 与 WebSocket 消息 | Schema 单测 + Go 单测 + E2E |
+| 同步网关 | `SyncGateway.handle_message/notify_cloud_change` 与 `/ws/sync/{workspace_id}` | WebSocket 集成（Fake Engine 边界） |
+| Runtime | `HarnessRuntime.start/pause/resume/cancel/interrupt/status` | 异步单测（Scripted LLM / Fake Tool） |
+| 打断 | `DuplexInterruptController.interrupt` | 异步单测（真实沙箱可选） |
+| 治理 | `BudgetGuard.check_*`；`ContextCompactor.compact` | 单测（FakeClock） |
+| Trace | `TraceRecorder.span/close`、`TrajectoryReplayer.replay`、`RegressionRunner.run` | 单测 + 固定 fixture Trace |
+| EdgePilot API | `/api/v1/harness/*` | 后端集成（真实 SQLite/租户） |
+| Inspector | 用户可见的 Trace/Diff/回滚/回放流程 | 前端组件测试（HTTP boundary stub） |
+| 混沌演示 | `e2e_showcase.py` 的退出码与 PASS/FAIL | Compose E2E |
+
+#### 5.11.2 Mock 只放在系统边界
+
+允许替换：Docker SDK（`FakeDockerClient`）、LLM（`ScriptedLLM`）、工具注册表（`FakeToolRegistry`）、时钟（`FakeClock`）、外部 HTTP（`FakeEngineClient`）、网络故障（Toxiproxy）、前端 `fetch`。
+
+禁止 mock：`SandboxManager`、`WorkspaceSnapshotter`、`HarnessRuntime`、`SyncGateway` 等本仓库自有类；也禁止为了断言“调用过某方法”而 mock 内部协作对象。Git 与文件系统使用真实 `tmp_path` 临时仓库，不 mock。
+
+#### 5.11.3 好测试的硬规则
+
+- **行为命名**：`test_<observable_behavior>`，例如 `test_two_agents_same_file_conflict`，不写 `test_calls_merge`。
+- **独立期望值**：期望来自固定 fixture、已知字面量或 spec；不得用与实现相同的算法重算（例如不要用同样的 `sha256(concat(...))` 生成期望值）。
+- **一个逻辑断言**：一个用例只验证一个行为；多个断言必须属于同一结果对象。
+- **不断言调用顺序**：不校验 mock 调用次数/顺序，用最终状态、返回码、文件内容、Trace 事件等可观察结果。
+- **不用 `sleep` 竞态**：等待条件用有界轮询（≤5s），禁止固定 `sleep` 推断完成。
+- **隔离**：每个用例独立 `tmp_path`、workspace、`run_id`；不共享可变全局状态。
+- **可重复**：同一用例连续运行 3 次结果一致；随机、时钟、端口必须注入或固定。
+- **失败可诊断**：断言消息带 `run_id`、`step_id`、路径、命令输出摘要（截断）。
+- **覆盖率不是门禁**：不以行覆盖率数字作为通过条件；以 §12 每行至少一个行为测试、且 §11.2 真实命令全绿为准。
+
+#### 5.11.4 反模式（出现即拒绝合入）
+
+- 测试私有函数、内部字段、日志文本、mock 调用序列。
+- 通过直接读数据库/文件系统旁路接口验证（该路径本身就是被测 seam 时除外）。
+- 把实现生成的同一快照/哈希当作期望值（同义反复）。
+- 先写完整套测试再写实现（horizontal slicing）；必须按 §5.11.5 垂直切片。
+- 用 mock 结果冒充真实 Docker/E2E 通过；skip 不写 `reason`。
+
+#### 5.11.5 垂直切片（Red → Green）
+
+每个 Phase 按“一个 seam → 一个失败测试 → 最小实现 → 下一个 seam”推进：
+
+1. 先写当前切片唯一的失败测试，确认失败原因是“行为缺失”，不是语法/导入错误；
+2. 只写让该测试通过的最小实现，不提前实现后续用例；
+3. 测试绿后立即进入下一个切片；重构留到该 Phase 测试全绿后的 review，不在红绿循环中做；
+4. 每个 Phase 的首个 tracer bullet 与顺序见各 Phase 的“测试顺序”小节；
+5. 每个切片保留“红灯输出 → 绿灯输出”的终端摘要，作为 Phase 证据；没有红灯记录的测试视为未按 TDD 执行。
+
+#### 5.11.6 固定 Fixture 清单
+
+| Fixture | 内容 | 使用方 |
+|---|---|---|
+| `tests/fixtures/workspace-mini/` | 3 个文件、step-1/step-2 两次提交、期望 unified diff | P1 快照/回滚/合并 |
+| `tests/fixtures/sync/` | 合法/非法信封、manifest、冲突消息、`needs_full` ACK | P2 协议/网关 |
+| `tests/fixtures/llm/*.json` | ScriptedLLM 的固定响应序列与 usage | P3 状态机/打断；P5 演示 |
+| `tests/fixtures/trace-mini/` | 1 个 run、5 步、含需脱敏字段的 Trace 目录 | P4 录制/回放/回归 |
+| `tests/fixtures/chaos/` | 4 个场景的输入文件与期望断言 | P5 混沌演示 |
+
+- Fixture 必须提交入库，由人工/独立脚本生成；**禁止用被测实现生成期望值**，否则测试同义反复。
+- 涉及时间、端口、随机 ID 的 fixture 必须写死或在用例内注入固定值。
+
 ---
 
 ## 6. Phase 1：隔离 Workspace 与快照/合并引擎
@@ -629,7 +704,7 @@ class SandboxManager:
 - 每次 `exec_command` 更新内存 `last_used_at` 并 best-effort 写回容器标签；标签写失败只记日志，不影响执行。
 - `start`：启动容器，执行 `exec true` 就绪探针；超过 2s 未就绪返回 `sandbox_start_failed`。
 - `exec_command`：`cmd` 为 `list[str]` 时直接执行；为 `str` 时用 `/bin/sh -lc` 执行，并在 Trace 标记 `shell=true`。`cwd` 缺省为 `spec.workdir`，必须位于 `<workspaces_root>/<workspace_id>` 或 `<workspaces_root>/.harness_worktrees/<workspace_id>` 内；越界返回 `path_escape`。必须流式捕获 stdout/stderr；`on_output(stream, chunk)` 同步回调；输出超过 1 MiB 截断并置 `truncated=true`。
-- 磁盘配额按 `<workspaces_root>/<workspace_id>` 与 `<workspaces_root>/.harness_worktrees/<workspace_id>` 的合计占用统计（XFS project quota 或等价的目录配额/用量监控）；共享卷不等于共享配额；超限返回 `quota_exceeded`（单测见 §6.5 `test_quota_exceeded`）。EdgePilot 适配层必须保证 `workspace_id` 全局唯一（UUID 或 tenant 前缀），避免共享卷下跨租户同名目录碰撞。
+- 磁盘配额按 `<workspaces_root>/<workspace_id>` 与 `<workspaces_root>/.harness_worktrees/<workspace_id>` 的合计占用统计（XFS project quota 或等价的目录配额/用量监控）；共享卷不等于共享配额；超限返回 `quota_exceeded`（单测见 §6.5 `test_quota_exceeded_blocks_exec`）。EdgePilot 适配层必须保证 `workspace_id` 全局唯一（UUID 或 tenant 前缀），避免共享卷下跨租户同名目录碰撞。
 - 共享卷权限：engine 与沙箱统一使用 UID/GID `10001`（或部署配置的一致值）；engine 创建 `/data/workspaces/<workspace_id>` 时设置 `0700` 并 chown 给该 UID/GID，避免非 root 沙箱无法写入或跨 workspace 读取。若卷已存在且属主不是 `10001`，部署时必须执行一次性 `chown -R 10001:10001 /data/workspaces`（或等价的 init job），否则 engine 启动自检失败。
 - `stop`：`SIGTERM` → 10s → `SIGKILL`；默认保留卷。`remove_volume=true` 时：若 `volume_name` 是共享卷 `workspace_data`，只删除 `<workspaces_root>/<workspace_id>` 目录，**绝不删除共享卷本身**；仅当该 workspace 没有其他活跃 sandbox 且调用方持有 workspace 租约时才删除，否则返回 `workspace_busy`。仅当使用独立卷时才删除该卷。
 - Docker 调用重试：连接失败、429、5xx 最多 3 次指数退避（200ms/600ms/1.8s）；4xx 不重试；最终失败按 §5.3 映射错误码并记录 Docker 原始 `status_code` 到 `detail`。
@@ -844,20 +919,39 @@ class SwarmWorkspaceCoordinator:
 
 ### 6.5 Phase 1 测试
 
-| 测试文件 | 用例/函数名 | 断言 |
-|---|---|---|
-| `tests/workspace/test_models.py` | 非法路径、空 allowlist、资源负值 | Pydantic 拒绝 |
-| `tests/workspace/test_sandbox.py` | fake Docker 创建/启动/停止/回收 | 调用序列、标签、异常映射 |
-| `tests/workspace/test_sandbox.py` | `test_quota_exceeded`：目录占用超 `disk_quota_mb` | 返回 `quota_exceeded`，不启动命令 |
-| `tests/workspace/test_sandbox_docker.py`（`-m docker`） | `test_exec_timeout_kills_process_group`：`sh -c 'sleep 60 & wait'` + timeout 1s | `timed_out=True`；容器内 `pgrep -f "sleep 60"` 为空；exec stream/socket 已关闭，读取线程 1s 内退出 |
-| `tests/workspace/test_sandbox_docker.py`（`-m docker`） | `test_container_destroy_and_reclaim`：stop/reclaim 走真实 DELETE | 容器/workspace 子目录确实删除，无 403，共享卷 `workspace_data` 保留 |
-| `tests/workspace/test_paths.py` | `test_worktree_path_consistency`：引擎/沙箱同路径、worktree `.git` 指针 | `.git` 中 `gitdir` 在 `/data/workspaces/...`；sandbox `workdir` 与 engine 一致；worktree 根可被 `SandboxSpec` 接受 |
-| `tests/workspace/test_engine_api.py` | 9 条内部路由 + Bearer | 无 token 401；非法 body 422；路径逃逸 `path_escape`；checkpoint 幂等 |
-| `tests/workspace/test_snapshot.py` | `test_checkpoint_rollback_multi_step`：多步写文件 → checkpoint → rollback | 文件内容、tree hash、diff 精确；用户 `.git` 未被清理 |
-| `tests/workspace/test_snapshot.py` | 同一 `step_id` 重复 checkpoint | `noop=True`，commit 不变，无空提交异常 |
-| `tests/workspace/test_swarm_merge.py` | `test_two_agents_same_file_conflict`：两个 agent 修改同一行 | `status="conflict"`，冲突文件/块存在，目标分支未推进 |
-| `tests/workspace/test_swarm_merge.py` | verify 命令失败 | `status="verification_failed"`，`rolled_back=True` |
-| `tests/workspace/test_swarm_merge.py` | verify 通过 | `status="merged"`，目标 HEAD 为 merge commit |
+| 测试文件 | 用例（公开行为） | Given → When | Then（可观察结果） | 层级/边界 |
+|---|---|---|---|---|
+| `tests/workspace/test_models.py` | `test_rejects_workdir_outside_allowed_roots` | Given `workdir=/tmp/evil` → 构造 `SandboxSpec` | 抛 `ValidationError`，不触达 Docker | 单测 |
+| `tests/workspace/test_models.py` | `test_accepts_agent_worktree_root` | Given `workdir=<root>/.harness_worktrees/ws/agent-a` → 构造 | 模型接受，`workdir` 保持原值 | 单测 |
+| `tests/workspace/test_sandbox.py` | `test_create_returns_running_sandbox` | Given FakeDocker 与命名卷 → `create` + `start` | `get(sandbox_id).status == "running"`，`workdir` 正确 | 单测（Docker 边界替身） |
+| `tests/workspace/test_sandbox.py` | `test_stop_makes_sandbox_unavailable` | Given 运行中的沙箱 → `stop` | `get` 抛 `sandbox_not_found`；共享卷仍存在 | 单测（Docker 边界替身） |
+| `tests/workspace/test_sandbox.py` | `test_reclaim_expired_removes_only_idle` | Given 两个沙箱，一个超过 TTL → `reclaim_expired` | `removed` 只含 idle；另一个仍 `running` | 单测（Docker 边界替身） |
+| `tests/workspace/test_sandbox.py` | `test_quota_exceeded_blocks_exec` | Given 占用超过 `disk_quota_mb` → `exec_command` | 返回 `quota_exceeded`，命令未产生输出 | 单测（Docker 边界替身） |
+| `tests/workspace/test_sandbox_docker.py`（`-m docker`） | `test_exec_timeout_kills_process_group` | Given 真实容器执行 `sh -c 'sleep 60 & wait'` → timeout 1s | `timed_out=True`；容器内无 `sleep 60`；exec stream 已关闭 | 真实 Docker |
+| `tests/workspace/test_sandbox_docker.py`（`-m docker`） | `test_container_destroy_and_reclaim` | Given 真实容器与共享卷 → `stop(remove_volume=True)` / `reclaim_expired` | 容器与 workspace 子目录消失；共享卷 `workspace_data` 保留 | 真实 Docker |
+| `tests/workspace/test_paths.py` | `test_worktree_path_consistency` | Given 引擎与沙箱均挂载同一卷 → 创建 worktree 并读取 `.git` | `gitdir` 指向 `/data/workspaces/...`；`SandboxSpec` 接受 worktree 根 | 集成（Docker） |
+| `tests/workspace/test_engine_api.py` | `test_engine_requires_bearer` | Given 无 token → `POST /internal/v1/sandboxes` | `401`，`code="auth_failed"`，不泄露 token 是否存在 | HTTP 集成 |
+| `tests/workspace/test_engine_api.py` | `test_checkpoint_is_idempotent` | Given 同一 `(workspace_id, step_id)` 调用两次 → 两次 `POST /checkpoints` | 两次返回同一 `commit_hash`，第二次 `noop=True` | HTTP 集成 |
+| `tests/workspace/test_snapshot.py` | `test_checkpoint_rollback_multi_step` | Given 文件依次处于 step-1/step-2 → `rollback_to_step("step-1")` | 文件内容与 tree 等于 step-1；`get_diff` 等于固定 fixture diff；用户 `.git` 完好 | 单测（真实临时 Git） |
+| `tests/workspace/test_snapshot.py` | `test_checkpoint_without_changes_is_noop` | Given 无文件变化 → 同一 `step_id` 再 checkpoint | `noop=True`，`commit_hash` 不变，不抛空提交异常 | 单测（真实临时 Git） |
+| `tests/workspace/test_swarm_merge.py` | `test_two_agents_same_file_conflict` | Given 两个 worktree 修改同一行 → 先合并 A 再合并 B | B `status="conflict"`；冲突文件/块存在；目标 HEAD 仍为 A 的 merge commit | 单测（真实临时 Git） |
+| `tests/workspace/test_swarm_merge.py` | `test_verification_failure_rolls_back` | Given 校验命令返回非零 → `merge_agent_branch(verify_cmd=...)` | `status="verification_failed"`、`rolled_back=True`；目标 HEAD 回到 `pre_merge_hash`；agent 分支保留 | 单测 + Docker 校验 |
+| `tests/workspace/test_swarm_merge.py` | `test_merge_passes_verification` | Given 校验命令返回 0 → `merge_agent_branch(verify_cmd=...)` | `status="merged"`；目标 HEAD 等于 `merge_commit` | 单测 + Docker 校验 |
+
+**测试顺序（Red → Green Tracer Bullets）**
+
+1. `test_rejects_workdir_outside_allowed_roots` → 实现 `SandboxSpec` 路径校验；
+2. `test_accepts_agent_worktree_root` → 加入第二合法根；
+3. `test_create_returns_running_sandbox` → 实现 `create/start/get`（Fake Docker 边界）；
+4. `test_stop_makes_sandbox_unavailable` → 实现 `stop` 与共享卷保留；
+5. `test_reclaim_expired_removes_only_idle` → 实现 TTL 回收；
+6. `test_quota_exceeded_blocks_exec` → 实现配额检查；
+7. `test_exec_timeout_kills_process_group` → 实现 `harness-exec` + PGID kill（此步起需要真实 Docker）；
+8. `test_checkpoint_without_changes_is_noop` → 实现 Git shadow repo 与幂等空变更；
+9. `test_checkpoint_rollback_multi_step` → 实现回滚、diff、`.git` 保护；
+10. `test_two_agents_same_file_conflict` → 实现 worktree 与冲突报告；
+11. `test_verification_failure_rolls_back` / `test_merge_passes_verification` → 实现 Merge Gate 校验与回滚；
+12. `test_engine_requires_bearer` / `test_checkpoint_is_idempotent` → 最后接 HTTP 路由，复用已绿的领域实现。
 
 ### 6.6 Phase 1 验收命令
 
@@ -1156,6 +1250,7 @@ Bucket：
 | `acks` | `event_id` | `{revision, applied_at}` |
 | `conflicts` | `event_id` | 冲突记录 |
 
+- Store 的公开方法固定为 `Append(event)`、`Pending() []Event`、`GetFile(path) FileState`、`MarkAck(eventID, revision, sha256)`、`Snapshot() StoreSnapshot`；reconciler 与测试只使用这些入口，不直接读 bbolt bucket。
 - 每个文件变更与事件写入在同一个 bbolt 事务中，保证 WAL 语义。
 - 收到 `SYNC_ACK` 后删除对应 `events` 的 pending 标记，并把 `files.last_synced_sha256` 更新为 ACK 的版本；`acks` 保留 7 天用于幂等。
 - 启动时 `events` 非空即进入同步模式；断网期间持续追加。
@@ -1173,7 +1268,7 @@ Bucket：
 
 #### 7.2.6 Reconciler
 
-`Reconcile` 流程：
+`Reconcile` 流程（公开入口固定为 `Reconcile(ctx, local, remote) (Plan, error)` 与 `Apply(ctx, plan) error`；单测只断言 `Plan` 与发出的消息，不调用内部步骤）：
 
 1. 构建本地 manifest（遍历 local-dir，排除忽略项，读 `files` bucket 的 hash 缓存，mtime/size 变化才重算）。
 2. 发送 `HELLO`。
@@ -1237,15 +1332,38 @@ FastAPI 端点：
 
 ### 7.4 Phase 2 测试
 
-| 测试 | 内容 |
-|---|---|
-| `cmd/edge-daemon/watcher/watcher_test.go` | 200ms 防抖合并、忽略规则、目录递归、哈希去重、suppress、`ErrEventOverflow` 置 `needs_full_reconcile` |
-| `cmd/edge-daemon/store/store_test.go` | bbolt WAL 重放、事件顺序、ACK 清理、幂等 |
-| `cmd/edge-daemon/reconciler/reconciler_test.go` | 单端修改、双端修改、删除/修改冲突、manifest root |
-| `tests/sync/test_protocol.py` | JSON Schema 校验、非法消息拒绝 |
-| `tests/sync/test_gateway.py` | 原子写入、路径逃逸、base hash 不符回退 full、反向推送 |
-| `tests/sync/test_conflict.py` | 双端修改 → `.local.conflict`、原文件保留云端版本 |
-| `tests/sync_e2e.py` | 启动网关 + Go daemon，模拟断网，双端修改，恢复后对账与冲突保留 |
+| 测试文件 | 用例（公开行为） | Given → When | Then（可观察结果） | 层级/边界 |
+|---|---|---|---|---|
+| `tests/sync/test_protocol.py` | `test_rejects_invalid_envelope` | Given 缺少 `msg_id`/`workspace_id` 的消息 → Schema 校验 | 拒绝并返回字段错误 | 单测 |
+| `tests/sync/test_protocol.py` | `test_accepts_ack_with_needs_full` | Given `SYNC_ACK` 带 `needs_full=true` → Schema 校验 | 通过，字段保留 | 单测 |
+| `cmd/edge-daemon/watcher/watcher_test.go` | `test_debounces_rapid_writes` | Given 200ms 内同一路径写 5 次 → 等待窗口结束 | 仅产生 1 条待发送事件，内容为最终版本 | Go 单测（真实 fsnotify） |
+| `cmd/edge-daemon/watcher/watcher_test.go` | `test_ignores_internal_and_build_files` | Given 命中 `.git/`、`.harness_git/`、`.harness_sync.db`、`node_modules/` 与 `.harnessignore` 反选 → 写入 | 仅允许的文件产生事件 | Go 单测 |
+| `cmd/edge-daemon/watcher/watcher_test.go` | `test_overflow_requests_full_reconcile` | Given 注入 `ErrEventOverflow` → 下一个同步周期 | `needs_full_reconcile=true`，重连后发送 `HELLO` 全量清单 | Go 单测 |
+| `cmd/edge-daemon/store/store_test.go` | `test_reopen_replays_pending_events` | Given 追加 3 条事件后关闭 bbolt → 重新打开 | 3 条事件按原顺序可读，WAL 不丢 | Go 单测（真实 bbolt） |
+| `cmd/edge-daemon/store/store_test.go` | `test_ack_updates_last_synced_hash` | Given 收到 `SYNC_ACK` → 查询文件状态 | `last_synced_sha256` 等于 ACK 版本，pending 清除 | Go 单测 |
+| `cmd/edge-daemon/store/store_test.go` | `test_duplicate_event_is_idempotent` | Given 同一 `event_id` 应用两次 → 查询 revision/事件 | 只应用一次，revision 不重复递增 | Go 单测 |
+| `cmd/edge-daemon/reconciler/reconciler_test.go` | `test_local_only_change_uploads` | Given 本地哈希变化、云端未变 → `Reconcile` | 计划中出现该 path 的 `UPSERT` | Go 单测（Fake transport 边界） |
+| `cmd/edge-daemon/reconciler/reconciler_test.go` | `test_remote_only_change_downloads` | Given 云端哈希变化、本地未变 → `Reconcile` | 本地写入云端内容并 suppress 回声 | Go 单测 |
+| `cmd/edge-daemon/reconciler/reconciler_test.go` | `test_both_changed_creates_conflict` | Given 双端相对 `last_synced_sha256` 都变化 → `Reconcile` | 本地版本改名为 `<path>.local.conflict`；`path` 保留云端版本；发出 `CONFLICT` | Go 单测 |
+| `tests/sync/test_gateway.py` | `test_gateway_delegates_write_to_engine` | Given FakeEngine 边界 → 收到一条 `UPSERT`，随后重发同一 `batch_id` | ACK revision 等于 engine 返回值；workspace 中文件内容只应用一次 | WebSocket 集成 |
+| `tests/sync/test_gateway.py` | `test_gateway_rejects_path_escape` | Given `path="../../etc/passwd"` → 处理消息 | 返回结构化错误；workspace 中不存在越界文件 | WebSocket 集成 |
+| `tests/sync/test_gateway.py` | `test_base_hash_mismatch_falls_back_to_full` | Given `base_sha256` 不匹配 → 处理 diff | 回退 `full`，ACK `needs_full=true` | WebSocket 集成 |
+| `tests/sync/test_gateway.py` | `test_notify_cloud_change_pushes_upsert` | Given 云端文件变更 → `notify_cloud_change` | 端侧收到 `UPSERT`，内容哈希一致 | WebSocket 集成 |
+| `tests/sync_e2e.py` | `test_disconnect_conflict_is_preserved` | Given 断网、双端改同一文件 → 恢复网络 | `a.py` 为云端版本；`a.py.local.conflict` 为本地版本；冲突可查；进程存活 | E2E（网关 + Go daemon + TCP 代理） |
+
+**测试顺序（Red → Green Tracer Bullets）**
+
+1. `test_rejects_invalid_envelope` → 落地 `sync_protocol.json` 与校验器；
+2. `test_accepts_ack_with_needs_full` → 补 `needs_full`；
+3. `test_debounces_rapid_writes` → 实现 watcher 防抖；
+4. `test_ignores_internal_and_build_files` → 补忽略规则与 `.harnessignore`；
+5. `test_overflow_requests_full_reconcile` → 补溢出标记；
+6. `test_reopen_replays_pending_events` → 实现 bbolt WAL；
+7. `test_ack_updates_last_synced_hash` / `test_duplicate_event_is_idempotent` → 实现 ACK 与幂等；
+8. `test_local_only_change_uploads` → 实现 Reconciler 单端上传；
+9. `test_both_changed_creates_conflict` → 实现三方对账与 `.local.conflict`；
+10. `test_gateway_delegates_write_to_engine` → 实现单一写者网关与 ACK；
+11. `test_disconnect_conflict_is_preserved` → 串起 E2E。
 
 `tests/sync_e2e.py` 必须：
 
@@ -1566,6 +1684,11 @@ class BudgetConfig(BaseModel):
 
 
 class BudgetGuard:
+    def __init__(
+        self,
+        config: BudgetConfig,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None: ...
     def check_llm(self, run_id: str, estimated_tokens: int) -> None: ...
     def check_tool(self, run_id: str, tool_name: str, args: dict) -> None: ...
     def record_llm_usage(self, run_id: str, usage: dict) -> None: ...
@@ -1701,18 +1824,35 @@ class ToolResult(BaseModel):
 
 ### 8.8 Phase 3 测试
 
-| 测试 | 场景 | 断言 |
-|---|---|---|
-| `tests/runtime/test_state_machine.py` | 正常 5 步 | 状态迁移与事件序列正确 |
-| `tests/runtime/test_crash_resume.py` | 写事件后重启 Runtime | 从 snapshot + events 恢复，不重复副作用 |
-| `tests/runtime/test_pause_resume_cancel.py` | pause/resume/cancel | 状态、事件、沙箱清理正确 |
-| `tests/runtime/test_idempotency.py` | 非幂等工具重复执行 | 只产生一次副作用，第二次复用结果 |
-| `tests/runtime/test_barge_in.py` | `test_barge_in_rewind`：第 3 步注入 `REWIND_AND_BRANCH` | 当前工具被取消、workspace 回到 step-2、创建 rewind 分支、重新规划 |
-| `tests/runtime/test_barge_in.py` | 注入 `APPEND_CONSTRAINT` | 保留已完成步骤，新指令进入上下文 |
-| `tests/runtime/test_interrupt_contract.py` | `InterruptRequest` 字段/边界/API 一致性 | `extra="forbid"`；`source` 枚举；`transcript_confidence` 0–1；`target_step_id` 生效 |
-| `tests/runtime/test_governance.py` | 相同工具+相似参数 3 次 | `loop_detected`，转 WAITING_APPROVAL，无第 4 次调用 |
-| `tests/runtime/test_governance.py` | token/时间/工具次数超限 | `budget_exceeded`，优雅挂起 |
-| `tests/runtime/test_compaction.py` | 超水位线 | 保留 system+最近 K，原始日志落盘，Token 下降 |
+| 测试文件 | 用例（公开行为） | Given → When | Then（可观察结果） | 层级/边界 |
+|---|---|---|---|---|
+| `tests/runtime/test_state_machine.py` | `test_completes_five_step_task` | Given ScriptedLLM 返回 5 步工具调用 → `start` 到结束 | `status == COMPLETED`；事件序列含 5 次 `TOOL_RESULT` 与 `RUN_FINISHED` | 异步单测（LLM/Tool 边界替身） |
+| `tests/runtime/test_crash_resume.py` | `test_resume_does_not_repeat_side_effect` | Given 完成 step-2 后销毁 Runtime → 用同一 StateStore 重建并 `resume` | FakeTool 副作用计数仍为 1；最终 `COMPLETED` | 异步单测 |
+| `tests/runtime/test_pause_resume_cancel.py` | `test_resume_restores_previous_state` | Given 在 `OBSERVING` 暂停 → `resume` | 状态回到暂停前状态并继续到 `COMPLETED` | 异步单测 |
+| `tests/runtime/test_pause_resume_cancel.py` | `test_cancel_marks_failed_and_releases_sandbox` | Given 运行中 → `cancel` | `status == FAILED`、`error_code == "cancelled"`；Sandbox 边界替身 `alive=False`（或后续 `SandboxManager.get` 抛 `sandbox_not_found`） | 异步单测（Sandbox 边界替身） |
+| `tests/runtime/test_idempotency.py` | `test_non_idempotent_tool_runs_once` | Given 同一 `run_id+step_id+args` 调用两次非幂等工具 → 包装器执行 | FakeTool 只执行 1 次；第二次 `idempotent_reused=True` | 异步单测（Tool 边界替身） |
+| `tests/runtime/test_barge_in.py` | `test_barge_in_rewind` | Given 第 3 步工具阻塞 → 注入 `REWIND_AND_BRANCH(target_step_id="step-2")` | 当前工具被取消；workspace HEAD 等于 step-2 checkpoint；存在 `rewind/...` 分支；最终 `COMPLETED` | 异步单测 + 真实 Docker（进程检查） |
+| `tests/runtime/test_barge_in.py` | `test_barge_in_append_keeps_completed_steps` | Given 已完成 step-1 → 注入 `APPEND_CONSTRAINT` | step-1 结果保留；新 instruction 出现在下一次 LLM messages；最终 `COMPLETED` | 异步单测（ScriptedLLM 记录入参） |
+| `tests/runtime/test_interrupt_contract.py` | `test_rejects_unknown_interrupt_field` | Given 请求体含额外字段 → 构造 `InterruptRequest` / 调 API | Pydantic 抛 `ValidationError`；API 返回 `422` | 单测 + HTTP 契约 |
+| `tests/runtime/test_interrupt_contract.py` | `test_api_matches_interrupt_request_schema` | Given `POST /api/v1/harness/runs/{id}/interrupt` 的 OpenAPI schema → 对比 `InterruptRequest` | 字段名/类型/默认值/约束完全一致 | 契约单测 |
+| `tests/runtime/test_governance.py` | `test_loop_detected_after_three_similar_calls` | Given 连续 3 次同工具、参数相似度 ≥0.90 → 第 4 次前检查 | `loop_detected`；`status == WAITING_APPROVAL`；第 4 次未执行 | 异步单测 |
+| `tests/runtime/test_governance.py` | `test_token_budget_suspends_gracefully` | Given `max_tokens` 耗尽 → 下一次 LLM 前 | `budget_exceeded`；`status == WAITING_APPROVAL`；workspace 未删除 | 异步单测 |
+| `tests/runtime/test_governance.py` | `test_wall_clock_budget_uses_injected_clock` | Given `FakeClock` 超过 `max_wall_time_sec` → 循环检查 | `budget_exceeded`，退出码可诊断；不依赖真实等待 | 异步单测（FakeClock） |
+| `tests/runtime/test_governance.py` | `test_tool_call_budget_blocks_51st_call` | Given 已调用 50 次工具 → 第 51 次 | `budget_exceeded`，工具未执行 | 异步单测 |
+| `tests/runtime/test_compaction.py` | `test_compaction_keeps_system_and_recent_turns` | Given 上下文超过水位线 → `compact` | `tokens_after < tokens_before`；system + 最近 K 轮保留；原始日志文件存在 | 异步单测（FakeClock/固定消息） |
+
+**测试顺序（Red → Green Tracer Bullets）**
+
+1. `test_completes_five_step_task` → 落地状态机与事件表；
+2. `test_resume_does_not_repeat_side_effect` → 落地 snapshot + event 重放；
+3. `test_resume_restores_previous_state` → 落地 pause/resume 的 `previous_state`；
+4. `test_cancel_marks_failed_and_releases_sandbox` → 落地 cancel 直达 `FAILED` 与沙箱清理；
+5. `test_non_idempotent_tool_runs_once` → 落地幂等包装器；
+6. `test_loop_detected_after_three_similar_calls` → 落地 Loop Guard；
+7. `test_token_budget_suspends_gracefully` / `test_wall_clock_budget_uses_injected_clock` / `test_tool_call_budget_blocks_51st_call` → 落地三路预算；
+8. `test_compaction_keeps_system_and_recent_turns` → 落地上下文压缩；
+9. `test_barge_in_rewind` / `test_barge_in_append_keeps_completed_steps` → 最后实现打断与重规划；
+10. `test_rejects_unknown_interrupt_field` / `test_api_matches_interrupt_request_schema` → 接 HTTP 契约。
 
 ### 8.9 Phase 3 验收命令
 
@@ -1931,12 +2071,25 @@ class RegressionReport(BaseModel):
 
 ### 9.5 Phase 4 测试
 
-| 测试 | 内容 |
-|---|---|
-| `tests/eval/test_recorder.py` | Span 树父子关系、commit before/after、JSONL 格式、脱敏、录制器异常不影响主流程 |
-| `tests/eval/test_replayer_mock.py` | 录制后 Mock 回放，工具输出复用，未命中报 `replay_tool_output_missing` |
-| `tests/eval/test_replayer_live.py` | 假沙箱 + 真实工具，checkout 初始 commit，最终 tree hash 对比 |
-| `tests/eval/test_regression.py` | baseline/candidate 指标与 Markdown 报告 |
+| 测试文件 | 用例（公开行为） | Given → When | Then（可观察结果） | 层级/边界 |
+|---|---|---|---|---|
+| `tests/eval/test_recorder.py` | `test_records_span_tree_with_commits` | Given 固定 fixture 运行 → `TraceRecorder.span` 记录 LLM/Tool/State | `spans.jsonl` 父子关系正确；每个 Tool Span 有 `workspace_commit_before/after` | 单测（真实 trace 目录） |
+| `tests/eval/test_recorder.py` | `test_redacts_secrets_in_span_input` | Given input 含 `api_key`/`Bearer ...` → 记录 Span | JSONL 中为 `[REDACTED]`；artifacts 不含明文 | 单测 |
+| `tests/eval/test_recorder.py` | `test_recorder_failure_does_not_block_runtime` | Given 注入失败的 trace sink → 运行 1 步任务 | 任务仍 `COMPLETED`；仅记录 `trace_recorder_error` | 异步单测（sink 边界替身） |
+| `tests/eval/test_replayer_mock.py` | `test_mock_replay_reuses_recorded_tool_outputs` | Given 固定 Trace → `replay(DETERMINISTIC_MOCK)` 两次 | 两次工具序列/输出一致；`ReplayResult.status == "ok"`；无真实副作用 | 单测（fixture Trace） |
+| `tests/eval/test_replayer_mock.py` | `test_missing_recorded_output_fails_loudly` | Given Trace 中不存在对应 `(tool_call_seq, tool_name, args_hash)` → 回放 | 抛 `replay_tool_output_missing`，不伪造输出 | 单测 |
+| `tests/eval/test_replayer_live.py` | `test_live_replay_restores_initial_commit` | Given Trace 的 `initial_commit` → `replay(SANDBOX_LIVE)` | workspace 从该 commit 检出；最终 tree hash 等于录制值；沙箱与 worktree 清理 | 集成（Docker） |
+| `tests/eval/test_regression.py` | `test_regression_report_metrics` | Given baseline/candidate 两组 fixture Trace → `RegressionRunner.run` | 完成率/工具报错率/平均延迟/Token 成本与固定期望一致；Markdown 每 trace 一行 | 单测 |
+
+**测试顺序（Red → Green Tracer Bullets）**
+
+1. `test_records_span_tree_with_commits` → 落地 Span 模型与 JSONL 落盘；
+2. `test_redacts_secrets_in_span_input` → 落地脱敏；
+3. `test_recorder_failure_does_not_block_runtime` → 落地旁路故障隔离；
+4. `test_mock_replay_reuses_recorded_tool_outputs` → 落地 Mock 索引与代理 ToolRegistry；
+5. `test_missing_recorded_output_fails_loudly` → 落地未命中失败；
+6. `test_live_replay_restores_initial_commit` → 落地 Live 回放与清理；
+7. `test_regression_report_metrics` → 最后生成对比报告。
 
 ### 9.6 Phase 4 验收命令
 
@@ -2293,13 +2446,27 @@ curl -fsS -X POST "$TOXIPROXY_URL/proxies/sync" \
 
 ### 10.6 Phase 5 测试与验收
 
-| 测试 | 内容 |
-|---|---|
-| `backend/tests/integration/test_harness_api.py` | 创建/查询/暂停/恢复/取消/打断；租户隔离 |
-| `backend/tests/integration/test_harness_tools.py` | 工具绑定、权限、checkpoint 前置、审计 |
-| `backend/tests/integration/test_harness_workflow.py` | `harness_task` 节点与 approval 节点联动 |
-| `web/tests/test_harness_inspector.spec.ts` | Trace 树、Diff、回滚按钮、回放报告 |
-| `tests/chaos/e2e_showcase.py` | 4 场景全自动验收 |
+| 测试文件 | 用例（公开行为） | Given → When | Then（可观察结果） | 层级/边界 |
+|---|---|---|---|---|
+| `backend/tests/integration/test_harness_api.py` | `test_run_lifecycle_over_http` | Given `HARNESS_ENABLED=true`，创建 run → pause → resume → cancel | 各响应 `status` 与 `RunState` 映射正确；`GET /health` 匿名可用 | 后端集成（真实 SQLite） |
+| `backend/tests/integration/test_harness_api.py` | `test_tenant_cannot_read_other_run` | Given 租户 B 访问租户 A 的 `run_id` → `GET` | `404`，不泄露存在性 | 后端集成 |
+| `backend/tests/integration/test_harness_tools.py` | `test_checkpoint_failure_blocks_tool` | Given Snapshotter 返回 `checkpoint_failed` → 调 `side_effect` 工具 | 工具未执行（Fake Sandbox 无命令）；审计含失败；`checkpoint_failed` 返回 | 后端集成（Sandbox 边界替身） |
+| `backend/tests/integration/test_harness_tools.py` | `test_failed_tool_rolls_back_to_pre_call_checkpoint` | Given 工具执行失败 → 调用结束 | `rollback_to_step(tool_call_id)` 生效；workspace HEAD 等于 pre-call | 后端集成 |
+| `backend/tests/integration/test_harness_workflow.py` | `test_approval_reject_rolls_back` | Given 进入 approval 前有 checkpoint → 人工拒绝 | 回滚到审批 checkpoint；审批结果写入；工具未执行 | 后端集成 |
+| `web/tests/test_harness_inspector.spec.ts` | `test_inspector_renders_trace_and_diff` | Given 固定 Trace JSON → 打开 `/harness/runs/:id` | Span 树/类型筛选/commit 前后可见；Diff 面板渲染 unified diff | 前端组件（HTTP stub） |
+| `web/tests/test_harness_inspector.spec.ts` | `test_rollback_requires_confirmation` | Given 点击“一键回滚” → 取消/确认 | 取消不发请求；确认后调用 API 并刷新 checkpoint 列表 | 前端组件（HTTP stub） |
+| `tests/chaos/e2e_showcase.py` | `test_four_scenarios_pass` | Given Compose 环境 → 运行 4 场景 | 全部 PASS，退出码 0；`artifacts/<ts>/` 含 Trace/Diff/冲突/回放报告 | E2E（真实 Compose） |
+
+**测试顺序（Red → Green Tracer Bullets）**
+
+1. `test_run_lifecycle_over_http` → 落地后端路由与 `RunState` 映射；
+2. `test_tenant_cannot_read_other_run` → 落地租户过滤；
+3. `test_checkpoint_failure_blocks_tool` → 落地工具门禁 fail-closed；
+4. `test_failed_tool_rolls_back_to_pre_call_checkpoint` → 落地失败回滚；
+5. `test_approval_reject_rolls_back` → 落地审批节点联动；
+6. `test_inspector_renders_trace_and_diff` → 落地 Inspector 只读视图；
+7. `test_rollback_requires_confirmation` → 落地写操作确认；
+8. `test_four_scenarios_pass` → 最后串 Compose 全链路。
 
 ```bash
 # 1. 静态检查
@@ -2359,6 +2526,8 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4 → Phase 5
 
 ### 11.2 每阶段命令
 
+下表命令用于**最终验收**；实现过程必须按 §5.11.5 的垂直切片红→绿推进，不得先把整张测试表写完后一次性跑。
+
 | Phase | 命令 | 必须全绿 |
 |---|---|---|
 | P1 | `cd OmniHarness && python -m pytest tests/workspace -q`；`python -m pytest tests/workspace -q -m docker` | 是 |
@@ -2368,6 +2537,8 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4 → Phase 5
 | P5 | 见 §10.6；`docker compose ... config -q`；`python tests/chaos/e2e_showcase.py` | 是 |
 
 ### 11.3 Phase Definition of Done
+
+所有 Phase 的 DoD 都包含 §5.11：只测公开 Seam、按 §5.11.5 垂直切片红→绿推进、无 §5.11.4 反模式；否则测试全绿也不算完成。
 
 | Phase | DoD |
 |---|---|
@@ -2393,7 +2564,7 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4 → Phase 5
 
 1. **上下文精确切片**：只注入 `§3（锁定决策）+ §5（全局契约）+ 对应 Phase 章节 + §12 对应矩阵行`；禁止把全量 spec 灌入上下文，避免长上下文退化、遗漏锁定决策或改错相邻 Phase。
 2. **契约先行（Contract-First）**：每个 Phase 先落地 `models.py`、`protocols.py` 与全部函数签名，逐项确认字段、类型、默认值、错误码与 §5/§6.8 对齐后，再写业务逻辑；禁止先写实现再补契约。
-3. **测试驱动验收**：必须运行 §11.2 的真实命令（含 `-m docker` 与 `sync_e2e.py`），把真实终端报错贴回并修复；严禁跳过 Docker/集成/E2E 测试，严禁用 mock 结果冒充真实通过。
+3. **测试驱动验收**：按 §5.11.5 垂直切片推进——先让当前切片的唯一测试失败，再写最小实现转绿；禁止先写全部测试再写实现。必须运行 §11.2 的真实命令（含 `-m docker` 与 `sync_e2e.py`），把真实终端报错贴回并修复；严禁跳过 Docker/集成/E2E 测试，严禁用 mock 结果冒充真实通过。
 4. **文档与矩阵同步**：每阶段全绿后，同步更新 `docs/architecture.md` 的 Mermaid 图与 §12 矩阵状态（`P/T` → `T/A`）；未更新文档视为该 Phase 未收口。
 
 ---
@@ -2404,23 +2575,23 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4 → Phase 5
 
 | 需求编号 | 提示词要求 | Spec 落点 | 测试/验收 | 规格状态 | 实施状态 |
 |---|---|---|---|---|---|
-| P1-R1 | Docker SDK 动态创建隔离容器、独立卷/共享卷隔离目录、CPU/内存限制 | §6.2.1–6.2.2 | `test_sandbox.py` | P/T | TODO |
-| P1-R2 | 网络 `none` 或白名单代理 | §5.6、§6.2.1 | `test_sandbox.py` | P/T | TODO |
-| P1-R3 | 进程组级超时，SIGKILL 整组，无孤儿 | §6.2.3 | `test_sandbox_docker.py` | P/T | TODO |
-| P1-R4 | TTL 过期 + 异常退出回收 | §6.2.4 | `test_sandbox.py` | P/T | TODO |
-| P1-R5 | 隐藏 `.harness_git`，不污染用户 `.git` | §6.3.1 | `test_snapshot.py` | P/T | TODO |
-| P1-R6 | 副作用工具前自动 commit checkpoint | §6.3.3 | `test_snapshot.py` | P/T | TODO |
-| P1-R7 | 按 step_id 回滚，输出 unified diff | §6.3.3 | `test_checkpoint_rollback_multi_step` | P/T | TODO |
-| P1-R8 | 空变更幂等、不抛空提交异常 | §6.3.3 | `test_snapshot.py` | P/T | TODO |
-| P1-R9 | git worktree 为每个子 Agent 隔离目录/分支 | §6.4.1 | `test_swarm_merge.py` | P/T | TODO |
-| P1-R10 | Merge Gate 自动合并 + 校验；失败回滚 | §6.4.3 | `test_swarm_merge.py` | P/T | TODO |
-| P1-R11 | 冲突结构化报告，交协调 Agent/人工 | §6.4.2–6.4.3 | `test_two_agents_same_file_conflict` | P/T | TODO |
-| P1-R12 | Pydantic v2、类型注解、结构化日志 | §5.4、§6.2.1 | 静态检查 + 代码评审 | P/A | TODO |
-| P1-R13 | 外部命令/Docker 调用异常处理与重试 | §5.3、§6.2.2 | `test_sandbox.py` | P/T | TODO |
-| P1-R14 | `tests/workspace` 覆盖提示词要求的 3 个场景 | §6.5 | `pytest tests/workspace`（固定函数名见 §6.5） | P/T/A | TODO |
-| P1-R15 | 引擎/控制面/沙箱统一 `/data/workspaces`，worktree 绝对路径一致 | §3 D3/D4、§6.2.1–6.2.2、§6.4.1 | `test_paths.py::test_worktree_path_consistency` | P/T | TODO |
-| P1-R16 | 超时 kill 后显式关闭 Docker exec stream/socket | §6.2.3 | `test_sandbox_docker.py` | P/T | TODO |
-| P1-R17 | `workspace-engine` 9 条内部 HTTP 契约 + Bearer 鉴权 | §6.8 | `test_engine_api.py` | P/T | TODO |
+| P1-R1 | Docker SDK 动态创建隔离容器、独立卷/共享卷隔离目录、CPU/内存限制 | §6.2.1–6.2.2 | `test_sandbox.py` | T/A | DONE |
+| P1-R2 | 网络 `none` 或白名单代理 | §5.6、§6.2.1 | `test_sandbox.py` | T/A | DONE |
+| P1-R3 | 进程组级超时，SIGKILL 整组，无孤儿 | §6.2.3 | `test_sandbox_docker.py` | T/A | DONE |
+| P1-R4 | TTL 过期 + 异常退出回收 | §6.2.4 | `test_sandbox.py` | T/A | DONE |
+| P1-R5 | 隐藏 `.harness_git`，不污染用户 `.git` | §6.3.1 | `test_snapshot.py` | T/A | DONE |
+| P1-R6 | 副作用工具前自动 commit checkpoint | §6.3.3 | `test_snapshot.py` | T/A | DONE |
+| P1-R7 | 按 step_id 回滚，输出 unified diff | §6.3.3 | `test_checkpoint_rollback_multi_step` | T/A | DONE |
+| P1-R8 | 空变更幂等、不抛空提交异常 | §6.3.3 | `test_snapshot.py` | T/A | DONE |
+| P1-R9 | git worktree 为每个子 Agent 隔离目录/分支 | §6.4.1 | `test_swarm_merge.py` | T/A | DONE |
+| P1-R10 | Merge Gate 自动合并 + 校验；失败回滚 | §6.4.3 | `test_swarm_merge.py` | T/A | DONE |
+| P1-R11 | 冲突结构化报告，交协调 Agent/人工 | §6.4.2–6.4.3 | `test_two_agents_same_file_conflict` | T/A | DONE |
+| P1-R12 | Pydantic v2、类型注解、结构化日志 | §5.4、§6.2.1 | 静态检查 + 代码评审 | P/A | DONE |
+| P1-R13 | 外部命令/Docker 调用异常处理与重试 | §5.3、§6.2.2 | `test_sandbox.py` | T/A | DONE |
+| P1-R14 | `tests/workspace` 覆盖提示词要求的 3 个场景 | §6.5 | `pytest tests/workspace`（固定函数名见 §6.5） | P/T/A | DONE |
+| P1-R15 | 引擎/控制面/沙箱统一 `/data/workspaces`，worktree 绝对路径一致 | §3 D3/D4、§6.2.1–6.2.2、§6.4.1 | `test_paths.py::test_worktree_path_consistency` | T/A | DONE |
+| P1-R16 | 超时 kill 后显式关闭 Docker exec stream/socket | §6.2.3 | `test_sandbox_docker.py` | T/A | DONE |
+| P1-R17 | `workspace-engine` 9 条内部 HTTP 契约 + Bearer 鉴权 | §6.8 | `test_engine_api.py` | T/A | DONE |
 | P2-R1 | 协议信封字段完整 | §7.1.1 | `test_protocol.py` | P/T | TODO |
 | P2-R2 | fsnotify 监听 + 200ms 防抖 + 忽略规则 | §7.2.3 | `watcher_test.go` | P/T | TODO |
 | P2-R3 | SHA-256、增量 Diff/二进制块、WebSocket | §7.1.2、§7.2.5 | `test_gateway.py` | P/T | TODO |
@@ -2638,3 +2809,4 @@ Phase 5 完成后，仓库必须能提供以下证据（用于演示/面试）�
 5. 一份回归报告：baseline vs candidate 的 Markdown 表格。
 6. `docs/architecture.md` 中 5 张 Mermaid 图与实际数据流一致。
 7. `HARNESS_ENABLED=false` 时 EdgePilot 原有测试全绿的记录；`true` 时 Harness 集成测试全绿。
+8. 每个 Phase 的红→绿终端摘要，以及 `pytest`/`go test` 连续运行 3 次结果一致的记录。

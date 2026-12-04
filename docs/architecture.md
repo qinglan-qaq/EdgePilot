@@ -205,6 +205,44 @@ flowchart LR
    目录树、演示夹具、校验和与 `LOAD.md`；目标机 `docker load` 后直接启动，
    不需要构建上下文。
 
+### 6.1 Phase 1 工作区执行时序（OmniHarness）
+
+```mermaid
+sequenceDiagram
+    participant R as Runtime
+    participant S as SandboxManager
+    participant D as Docker
+    participant G as Snapshotter
+    participant M as SwarmCoordinator
+
+    R->>S: create(SandboxSpec)
+    S->>D: create volume/container
+    R->>S: start()
+    S->>D: start + exec true
+    R->>G: create_checkpoint("step-1")
+    G->>G: git add/commit
+    R->>S: exec_command(cmd, timeout)
+    S->>D: exec harness-exec (setsid)
+    alt timeout
+        S->>D: kill -KILL -PGID
+        S-->>R: ExecResult(timed_out=true)
+        R->>G: rollback_to(step-1)
+    end
+    R->>M: merge_agent_branch(agent, verify_cmd)
+    M->>M: git merge / conflict / verify
+    M-->>R: MergeResult
+```
+
+`workspace-engine`（端口 `8101`）是唯一持有 Docker socket 与
+`/data/workspaces` 写权限的进程，Runtime 只通过带 Bearer token 的
+`/internal/v1` HTTP 契约操作容器与工作区。所有路径参数统一解析到
+`/data/workspaces/<workspace_id>`，子 Agent 的 worktree 固定位于
+`.harness_worktrees/<workspace_id>/agent-<id>`，因此引擎、控制面与沙箱看到的
+绝对路径一致。副作用工具执行前由 Snapshotter 写入隐藏的 `.harness_git`
+checkpoint；执行超时后按 PGID 整组 SIGKILL 并回滚到最近 checkpoint。
+子 Agent 完成后由 SwarmCoordinator 执行 Merge Gate：合并、worktree 绑定校验、
+可选沙箱内 verify，失败则回滚主工作区并返回结构化冲突报告。
+
 ## 7. 明确的非目标与后续
 
 - 本期不做 Replay 与评测闭环（P8）：实验管理、LLM judge、数据标注不在仓库中。
