@@ -8,6 +8,13 @@ from typing import Any, Callable
 
 from .models import ExecResult, HarnessError, ReclaimReport, SandboxInfo, SandboxSpec
 
+try:  # docker SDK is absent in some unit-test environments; fakes raise KeyError instead
+    from docker.errors import APIError, NotFound
+except ModuleNotFoundError:  # pragma: no cover - only hit when docker SDK is not installed
+    NotFound = KeyError  # type: ignore[assignment,misc]
+    APIError = RuntimeError  # type: ignore[assignment,misc]
+
+
 
 class SandboxManager:
     def __init__(
@@ -38,21 +45,49 @@ class SandboxManager:
             raise HarnessError("sandbox_not_found", f"sandbox {sandbox_id} not found")
         return self._infos[sandbox_id]
 
+    def _validate_workdir(self, spec: SandboxSpec) -> Path:
+        """Return the workspace root, rejecting paths outside the manager root."""
+        root = self._root / spec.workspace_id
+        allowed = (
+            root.as_posix(),
+            (self._root / ".harness_worktrees" / spec.workspace_id).as_posix(),
+        )
+        workdir = spec.workdir.replace("\\", "/").rstrip("/")
+        if not any(workdir == path or workdir.startswith(path + "/") for path in allowed):
+            raise HarnessError(
+                "path_escape",
+                f"workdir {spec.workdir} is outside manager root {self._root}",
+            )
+        return root
+
     async def create(self, spec: SandboxSpec) -> SandboxInfo:
+        root = self._validate_workdir(spec)
         volume = spec.volume_name
         try:
             await asyncio.to_thread(self._client.volumes.get, volume)
-        except KeyError:
+        except (NotFound, KeyError):
             try:
                 await asyncio.to_thread(self._client.volumes.create, volume)
-            except Exception as exc:
-                raise HarnessError("sandbox_create_failed", "volume create failed", retryable=True) from exc
+            except (APIError, KeyError) as exc:
+                raise HarnessError(
+                    "sandbox_create_failed",
+                    "volume create failed",
+                    retryable=True,
+                    detail={"cause": str(exc)},
+                ) from exc
+        except APIError as exc:
+            raise HarnessError(
+                "sandbox_create_failed",
+                "volume lookup failed",
+                retryable=True,
+                detail={"cause": str(exc)},
+            ) from exc
 
-        root = Path(spec.workspaces_root) / spec.workspace_id
         root.mkdir(parents=True, exist_ok=True)
         now = self._now()
         sandbox_id = f"ws-{spec.workspace_id}-{uuid.uuid4().hex[:8]}"
         labels = {
+            **spec.labels,
             "omniharness.managed": "true",
             "omniharness.workspace_id": spec.workspace_id,
             "omniharness.sandbox_id": sandbox_id,
@@ -112,10 +147,21 @@ class SandboxManager:
 
     async def stop(self, sandbox_id: str, *, remove_volume: bool = False) -> None:
         container = self._container(sandbox_id)
-        await asyncio.to_thread(container.stop)
-        await asyncio.to_thread(container.remove, force=True)
+        try:
+            await asyncio.to_thread(container.stop)
+            await asyncio.to_thread(container.remove, force=True)
+        except Exception as exc:
+            raise HarnessError(
+                "sandbox_stop_failed",
+                "container stop failed",
+                retryable=True,
+                detail={"cause": str(exc)},
+            ) from exc
         info = self._info(sandbox_id)
         if remove_volume:
+            # The engine sees the named volume mounted at /data/workspaces, so the
+            # host-side root maps to the same data. Delete only this workspace's
+            # <workspace_id> subtree; never remove the shared named volume itself.
             root = self._root / info.workspace_id
             if root.exists():
                 for child in sorted(root.rglob("*"), reverse=True):
