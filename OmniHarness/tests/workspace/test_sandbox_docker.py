@@ -182,6 +182,20 @@ async def test_container_destroy_and_reclaim(image: str, tmp_path: Path) -> None
         with pytest.raises(docker.errors.NotFound):
             client.containers.get(info.container_id)
         assert not workspace_dir.exists()
+
+        reclaimed_spec = SandboxSpec(
+            workspace_id=f"{workspace_id}r",
+            workspaces_root=str(root),
+            image=image,
+            volume_name=volume,
+        )
+        reclaimed = await manager.create(reclaimed_spec)
+        await manager.start(reclaimed.sandbox_id)
+        await asyncio.sleep(0.05)
+        report = await manager.reclaim_expired(ttl_sec=0, remove_volumes=True)
+        assert reclaimed.sandbox_id in report.removed
+        with pytest.raises(docker.errors.NotFound):
+            client.containers.get(reclaimed.container_id)
         assert volume in {item.name for item in client.volumes.list()}
     finally:
         try:
