@@ -100,42 +100,58 @@ class WorkspaceSnapshotter:
     def create_checkpoint_hash(self, step_id: str, metadata: dict | None = None) -> str:
         return self.create_checkpoint(step_id, metadata).commit_hash
 
+    def _resolve_commit(self, ref: str) -> str:
+        resolved = self._git(
+            "rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}", check=False
+        )
+        if resolved.returncode != 0:
+            raise HarnessError("checkpoint_not_found", f"commit {ref} not found")
+        return resolved.stdout.strip()
+
+    def _rollback_locked(self, commit_hash: str) -> None:
+        resolved = self._resolve_commit(commit_hash)
+        self._git("reset", "--hard", resolved)
+        self._git(
+            "clean",
+            "-fdx",
+            "-e",
+            ".git",
+            "-e",
+            ".harness_git",
+            "-e",
+            ".harness_logs",
+            "-e",
+            ".harness_worktrees",
+            "-e",
+            ".harness_sync.db",
+            "-e",
+            ".harness_sync.db-*",
+        )
+
     def rollback_to(self, commit_hash: str) -> None:
         with self.lock:
-            exists = self._git("cat-file", "-t", commit_hash, check=False)
-            if exists.returncode != 0:
-                raise HarnessError("checkpoint_not_found", f"commit {commit_hash} not found")
-            self._git("reset", "--hard", commit_hash)
-            self._git(
-                "clean",
-                "-fdx",
-                "-e",
-                ".git",
-                "-e",
-                ".harness_git",
-                "-e",
-                ".harness_logs",
-                "-e",
-                ".harness_worktrees",
-                "-e",
-                ".harness_sync.db",
-                "-e",
-                ".harness_sync.db-*",
-            )
+            self._rollback_locked(commit_hash)
 
     def rollback_to_step(self, step_id: str) -> None:
-        for checkpoint in self.list_checkpoints():
-            if checkpoint.step_id == step_id:
-                self.rollback_to(checkpoint.commit_hash)
-                return
+        with self.lock:
+            for checkpoint in self._list_checkpoints_locked():
+                if checkpoint.step_id == step_id:
+                    self._rollback_locked(checkpoint.commit_hash)
+                    return
         raise HarnessError("checkpoint_not_found", f"step {step_id} not found")
 
     def get_diff(self, from_hash: str, to_hash: str) -> str:
+        to_commit = self._resolve_commit(to_hash)
         if from_hash:
-            return self._git("diff", "--unified=3", "--no-color", from_hash, to_hash).stdout
-        return self._git("show", "--format=", "--unified=3", to_hash).stdout
+            from_commit = self._resolve_commit(from_hash)
+            return self._git("diff", "--unified=3", "--no-color", from_commit, to_commit).stdout
+        return self._git("show", "--format=", "--unified=3", to_commit).stdout
 
     def list_checkpoints(self) -> list[Checkpoint]:
+        with self.lock:
+            return self._list_checkpoints_locked()
+
+    def _list_checkpoints_locked(self) -> list[Checkpoint]:
         log = self._git("log", "--format=%H%x00%P%x00%s").stdout.splitlines()
         result: list[Checkpoint] = []
         for line in log:

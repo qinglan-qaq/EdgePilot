@@ -1,6 +1,9 @@
 import subprocess
 from pathlib import Path
 
+import pytest
+
+from workspace.models import HarnessError
 from workspace.snapshot import WorkspaceSnapshotter
 
 
@@ -91,3 +94,62 @@ def test_checkpoint_rollback_multi_step(tmp_path: Path) -> None:
     assert (tmp_path / ".git" / "custom").read_text() == "keep"
     diff = snapshotter.get_diff(step1.commit_hash, snapshotter.current_head())
     assert diff == ""
+
+
+def test_rollback_to_unknown_step_raises_checkpoint_not_found(tmp_path: Path) -> None:
+    snapshotter = WorkspaceSnapshotter(tmp_path)
+    snapshotter.init()
+
+    with pytest.raises(HarnessError) as exc_info:
+        snapshotter.rollback_to_step("missing-step")
+
+    assert exc_info.value.code == "checkpoint_not_found"
+
+
+def test_rollback_rejects_unknown_hash_and_tree_hash(tmp_path: Path) -> None:
+    snapshotter = WorkspaceSnapshotter(tmp_path)
+    snapshotter.init()
+    (tmp_path / "a.py").write_text("one\n", encoding="utf-8")
+    snapshotter.create_checkpoint("step-1")
+    tree_hash = _git(snapshotter, "rev-parse", "HEAD^{tree}").stdout.strip()
+
+    for bad_hash in ("deadbeef" * 5, tree_hash):
+        with pytest.raises(HarnessError) as exc_info:
+            snapshotter.rollback_to(bad_hash)
+        assert exc_info.value.code == "checkpoint_not_found"
+
+
+def test_get_diff_rejects_unknown_hash(tmp_path: Path) -> None:
+    snapshotter = WorkspaceSnapshotter(tmp_path)
+    snapshotter.init()
+
+    with pytest.raises(HarnessError) as exc_info:
+        snapshotter.get_diff("", "deadbeef" * 5)
+
+    assert exc_info.value.code == "checkpoint_not_found"
+
+
+def test_get_diff_with_empty_from_hash_shows_new_file(tmp_path: Path) -> None:
+    snapshotter = WorkspaceSnapshotter(tmp_path)
+    snapshotter.init()
+    (tmp_path / "a.py").write_text("one\n", encoding="utf-8")
+    checkpoint = snapshotter.create_checkpoint("step-1")
+
+    diff = snapshotter.get_diff("", checkpoint.commit_hash)
+
+    assert diff.startswith("diff --git")
+    assert "+one" in diff
+
+
+def test_rollback_to_duplicate_step_uses_newest_checkpoint(tmp_path: Path) -> None:
+    snapshotter = WorkspaceSnapshotter(tmp_path)
+    snapshotter.init()
+    (tmp_path / "a.py").write_text("one\n", encoding="utf-8")
+    snapshotter.create_checkpoint("step-1")
+    (tmp_path / "a.py").write_text("two\n", encoding="utf-8")
+    newest = snapshotter.create_checkpoint("step-1")
+
+    snapshotter.rollback_to_step("step-1")
+
+    assert (tmp_path / "a.py").read_text(encoding="utf-8") == "two\n"
+    assert snapshotter.current_head() == newest.commit_hash
