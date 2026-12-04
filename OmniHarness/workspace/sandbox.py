@@ -2,13 +2,23 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import re
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from .ledger import JsonLedger
 from .models import ExecResult, HarnessError, ReclaimReport, SandboxInfo, SandboxSpec
+from .paths import (
+    assert_real_directory,
+    ensure_workspace_dir,
+    remove_workspace_tree,
+)
+from .retry import call_with_retry, exception_status_code
 
 try:  # docker SDK is absent in some unit-test environments; fakes raise KeyError instead
     from docker.errors import APIError, NotFound
@@ -16,8 +26,46 @@ except ModuleNotFoundError:  # pragma: no cover - only hit when docker SDK is no
     NotFound = KeyError  # type: ignore[assignment,misc]
     APIError = RuntimeError  # type: ignore[assignment,misc]
 
+try:  # Ulimit is part of the docker SDK; tests use an injectable fake
+    from docker.types import Ulimit
+except ModuleNotFoundError:  # pragma: no cover
+    Ulimit = None  # type: ignore[assignment]
+
 
 logger = logging.getLogger(__name__)
+
+_EXEC_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_RESERVED_EXEC_ENV = frozenset({"HARNESS_EXEC_ID"})
+_LABEL_MANAGED = "omniharness.managed"
+_LABEL_WORKSPACE = "omniharness.workspace_id"
+_LABEL_SANDBOX = "omniharness.sandbox_id"
+_LABEL_CREATED = "omniharness.created_at"
+_LABEL_LAST_USED = "omniharness.last_used_at"
+_LABEL_TTL = "omniharness.ttl_sec"
+_LABEL_OWNER_PID = "omniharness.owner_pid"
+_LABEL_WORKDIR = "omniharness.workdir"
+_LABEL_VOLUME = "omniharness.volume_name"
+_LABEL_IMAGE = "omniharness.image"
+_LABEL_POLICY = "omniharness.network_policy"
+_TOUCH_INTERVAL_SEC = 30.0
+_DEFAULT_VOLUME = "workspace_data"
+_TMPFS_OPTS = "rw,noexec,nosuid,size=64m"
+
+
+def _iso(value: datetime) -> str:
+    return value.astimezone(timezone.utc).isoformat()
+
+
+def _parse_iso(value: str | None, fallback: datetime) -> datetime:
+    if not value:
+        return fallback
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return fallback
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
 
 
 class SandboxManager:
@@ -27,35 +75,81 @@ class SandboxManager:
         *,
         workspaces_root: Path = Path("/data/workspaces"),
         now: Callable[[], datetime] | None = None,
+        mounted_volumes: set[str] | None = None,
+        retry_sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._client = client
-        self._root = workspaces_root
+        self._root = Path(workspaces_root)
         self._now = now or (lambda: datetime.now(timezone.utc))
+        self._retry_sleep = retry_sleep
+        self._lock = threading.RLock()
         self._map: dict[str, str] = {}
         self._infos: dict[str, SandboxInfo] = {}
         self._specs: dict[str, SandboxSpec] = {}
+        self._last_label_write: dict[str, datetime] = {}
+        self._mounted_volumes: set[str] = (
+            set(mounted_volumes) if mounted_volumes is not None else {_DEFAULT_VOLUME}
+        )
         self.active_execs: dict[str, list[tuple[str, int | None]]] = {}
 
+    # --------------------------------------------------------------- plumbing
+    def _docker_retry(self, func: Callable[[], Any]) -> Any:
+        return call_with_retry(func, sleep=self._retry_sleep)
+
+    def _map_docker_error(
+        self,
+        exc: BaseException,
+        *,
+        code: str,
+        message: str,
+        retryable: bool = True,
+    ) -> HarnessError:
+        detail = {"cause": str(exc)}
+        status = exception_status_code(exc)
+        if status is not None:
+            detail["status_code"] = status
+        return HarnessError(code, message, retryable=retryable, detail=detail)
+
     def _container(self, sandbox_id: str):
-        container_id = self._map.get(sandbox_id)
+        with self._lock:
+            container_id = self._map.get(sandbox_id)
         if not container_id:
             raise HarnessError("sandbox_not_found", f"sandbox {sandbox_id} not found")
         try:
-            return self._client.containers.get(container_id)
-        except KeyError as exc:
+            return self._docker_retry(lambda: self._client.containers.get(container_id))
+        except (NotFound, KeyError) as exc:
             raise HarnessError("sandbox_not_found", f"sandbox {sandbox_id} not found") from exc
+        except Exception as exc:
+            raise self._map_docker_error(
+                exc, code="docker_unavailable", message="container lookup failed"
+            ) from exc
 
     def _info(self, sandbox_id: str) -> SandboxInfo:
-        if sandbox_id not in self._infos:
-            raise HarnessError("sandbox_not_found", f"sandbox {sandbox_id} not found")
-        return self._infos[sandbox_id]
+        with self._lock:
+            if sandbox_id not in self._infos:
+                raise HarnessError("sandbox_not_found", f"sandbox {sandbox_id} not found")
+            return self._infos[sandbox_id]
+
+    def _spec(self, sandbox_id: str) -> SandboxSpec:
+        with self._lock:
+            if sandbox_id not in self._specs:
+                raise HarnessError("sandbox_not_found", f"sandbox {sandbox_id} not found")
+            return self._specs[sandbox_id]
+
+    def _forget(self, sandbox_id: str) -> None:
+        with self._lock:
+            self._map.pop(sandbox_id, None)
+            self._infos.pop(sandbox_id, None)
+            self._specs.pop(sandbox_id, None)
+            self._last_label_write.pop(sandbox_id, None)
+            self.active_execs.pop(sandbox_id, None)
 
     def _validate_workdir(self, spec: SandboxSpec) -> Path:
         """Return the workspace root, rejecting paths outside the manager root."""
-        root = self._root / spec.workspace_id
+        root = self._root
         allowed = (
-            root.as_posix(),
-            (self._root / ".harness_worktrees" / spec.workspace_id).as_posix(),
+            (root / spec.workspace_id).as_posix(),
+            (root / ".harness_worktrees" / spec.workspace_id).as_posix(),
         )
         workdir = spec.workdir.replace("\\", "/").rstrip("/")
         if not any(workdir == path or workdir.startswith(path + "/") for path in allowed):
@@ -63,60 +157,117 @@ class SandboxManager:
                 "path_escape",
                 f"workdir {spec.workdir} is outside manager root {self._root}",
             )
-        return root
+        workspace_root = root / spec.workspace_id
+        if os.path.lexists(workspace_root):
+            assert_real_directory(Path(os.path.realpath(root)), Path(os.path.realpath(workspace_root)))
+        workdir_path = Path(os.path.abspath(workdir))
+        if os.path.lexists(workdir_path):
+            from .paths import assert_no_symlink_components
 
+            assert_no_symlink_components(Path(os.path.abspath(root)), workdir_path)
+        return workspace_root
+
+    def _append_proxy_env(self, spec: SandboxSpec) -> dict[str, str]:
+        environment = dict(spec.env)
+        if spec.network.mode == "allowlist_proxy":
+            proxy = spec.network.proxy_url
+            if not proxy:  # model validation normally guarantees this
+                raise HarnessError("invalid_argument", "allowlist_proxy requires proxy_url")
+            environment.update(
+                {
+                    "HTTP_PROXY": proxy,
+                    "HTTPS_PROXY": proxy,
+                    "http_proxy": proxy,
+                    "https_proxy": proxy,
+                    "NO_PROXY": "127.0.0.1,localhost",
+                }
+            )
+        return environment
+
+    def _hardened_create_kwargs(self, spec: SandboxSpec, labels: dict[str, str]) -> dict[str, Any]:
+        limits = spec.limits
+        kwargs: dict[str, Any] = {
+            "image": spec.image,
+            "command": ["sleep", "infinity"],
+            "working_dir": spec.workdir,
+            "environment": self._append_proxy_env(spec),
+            "labels": labels,
+            "volumes": {spec.volume_name: {"bind": "/data/workspaces", "mode": "rw"}},
+            "network_disabled": spec.network_disabled,
+            "mem_limit": limits.mem_limit,
+            "memswap_limit": limits.memswap_limit,
+            "pids_limit": limits.pids_limit,
+            "cap_drop": ["ALL"],
+            "security_opt": ["no-new-privileges:true"],
+            "read_only": True,
+            "tmpfs": {"/tmp": _TMPFS_OPTS},
+        }
+        if limits.cpu_quota is not None:
+            kwargs["cpu_quota"] = limits.cpu_quota
+            kwargs["cpu_period"] = limits.cpu_period
+        elif limits.nano_cpus is not None:
+            kwargs["nano_cpus"] = limits.nano_cpus
+        if Ulimit is not None:
+            kwargs["ulimits"] = [Ulimit(name="nofile", soft=limits.nofile, hard=limits.nofile)]
+        return kwargs
+
+    # ------------------------------------------------------------------ lifecycle
     async def create(self, spec: SandboxSpec) -> SandboxInfo:
         root = self._validate_workdir(spec)
+        for key in spec.env:
+            if key in _RESERVED_EXEC_ENV:
+                raise HarnessError("invalid_argument", f"environment key is reserved: {key!r}")
         volume = spec.volume_name
-        try:
-            await asyncio.to_thread(self._client.volumes.get, volume)
-        except (NotFound, KeyError):
-            try:
-                await asyncio.to_thread(self._client.volumes.create, volume)
-            except (APIError, KeyError) as exc:
-                raise HarnessError(
-                    "sandbox_create_failed",
-                    "volume create failed",
-                    retryable=True,
-                    detail={"cause": str(exc)},
-                ) from exc
-        except APIError as exc:
+        if volume not in self._mounted_volumes:
             raise HarnessError(
                 "sandbox_create_failed",
-                "volume lookup failed",
-                retryable=True,
-                detail={"cause": str(exc)},
+                "volume is not mounted by workspace-engine",
+                detail={"reason": "volume_not_mounted", "volume_name": volume},
+            )
+        try:
+            await asyncio.to_thread(
+                self._docker_retry, lambda: self._client.volumes.get(volume)
+            )
+        except (NotFound, KeyError):
+            try:
+                await asyncio.to_thread(
+                    self._docker_retry, lambda: self._client.volumes.create(volume)
+                )
+            except Exception as exc:
+                raise self._map_docker_error(
+                    exc, code="sandbox_create_failed", message="volume create failed"
+                ) from exc
+        except Exception as exc:
+            raise self._map_docker_error(
+                exc, code="sandbox_create_failed", message="volume lookup failed"
             ) from exc
 
-        root.mkdir(parents=True, exist_ok=True)
+        ensure_workspace_dir(root, spec.workspace_id, create=True)
         now = self._now()
         sandbox_id = f"ws-{spec.workspace_id}-{uuid.uuid4().hex[:8]}"
         labels = {
             **spec.labels,
-            "omniharness.managed": "true",
-            "omniharness.workspace_id": spec.workspace_id,
-            "omniharness.sandbox_id": sandbox_id,
-            "omniharness.created_at": now.isoformat(),
-            "omniharness.last_used_at": now.isoformat(),
-            "omniharness.ttl_sec": str(spec.ttl_sec),
+            _LABEL_MANAGED: "true",
+            _LABEL_WORKSPACE: spec.workspace_id,
+            _LABEL_SANDBOX: sandbox_id,
+            _LABEL_CREATED: _iso(now),
+            _LABEL_LAST_USED: _iso(now),
+            _LABEL_TTL: str(spec.ttl_sec),
+            _LABEL_OWNER_PID: str(os.getpid()),
+            _LABEL_WORKDIR: spec.workdir,
+            _LABEL_VOLUME: volume,
+            _LABEL_IMAGE: spec.image,
+            _LABEL_POLICY: spec.network.mode,
         }
+        kwargs = self._hardened_create_kwargs(spec, labels)
         try:
             container = await asyncio.to_thread(
-                self._client.containers.create,
-                image=spec.image,
-                command=["sleep", "infinity"],
-                working_dir=spec.workdir,
-                environment=spec.env,
-                labels=labels,
-                volumes={volume: {"bind": "/data/workspaces", "mode": "rw"}},
-                network_disabled=spec.network_disabled,
-                mem_limit=spec.limits.mem_limit,
-                memswap_limit=spec.limits.memswap_limit,
-                pids_limit=spec.limits.pids_limit,
-                nano_cpus=spec.limits.nano_cpus,
+                self._docker_retry, lambda: self._client.containers.create(**kwargs)
             )
         except Exception as exc:
-            raise HarnessError("sandbox_create_failed", "container create failed", retryable=True) from exc
+            raise self._map_docker_error(
+                exc, code="sandbox_create_failed", message="container create failed"
+            ) from exc
 
         info = SandboxInfo(
             sandbox_id=sandbox_id,
@@ -128,54 +279,138 @@ class SandboxManager:
             created_at=now,
             last_used_at=now,
         )
-        self._map[sandbox_id] = container.id
-        self._infos[sandbox_id] = info
-        self._specs[sandbox_id] = spec
+        with self._lock:
+            self._map[sandbox_id] = container.id
+            self._infos[sandbox_id] = info
+            self._specs[sandbox_id] = spec
+        logger.info(
+            "sandbox created",
+            extra={
+                "event": "sandbox_create",
+                "sandbox_id": sandbox_id,
+                "workspace_id": spec.workspace_id,
+            },
+        )
         return info
 
     async def start(self, sandbox_id: str) -> SandboxInfo:
         container = self._container(sandbox_id)
         try:
-            await asyncio.to_thread(container.start)
+            await asyncio.to_thread(self._docker_retry, container.start)
         except Exception as exc:
-            raise HarnessError("sandbox_start_failed", "container start failed", retryable=True) from exc
-        info = self._info(sandbox_id).model_copy(update={"status": "running"})
-        self._infos[sandbox_id] = info
+            raise self._map_docker_error(
+                exc, code="sandbox_start_failed", message="container start failed"
+            ) from exc
+        try:
+            probe = await asyncio.wait_for(
+                asyncio.to_thread(container.exec_run, ["true"]), timeout=2.0
+            )
+            exit_code = getattr(probe, "exit_code", probe[0] if isinstance(probe, tuple) else 1)
+        except Exception as exc:
+            raise self._map_docker_error(
+                exc,
+                code="sandbox_start_failed",
+                message="container readiness probe failed",
+            ) from exc
+        if exit_code != 0:
+            raise HarnessError(
+                "sandbox_start_failed",
+                "container readiness probe failed",
+                retryable=True,
+                detail={"exit_code": exit_code},
+            )
+        with self._lock:
+            info = self._info(sandbox_id).model_copy(update={"status": "running"})
+            self._infos[sandbox_id] = info
         return info
 
     async def get(self, sandbox_id: str) -> SandboxInfo:
-        self._container(sandbox_id)
-        return self._info(sandbox_id)
+        try:
+            self._container(sandbox_id)
+        except HarnessError as exc:
+            if exc.code == "sandbox_not_found":
+                self._forget(sandbox_id)
+            raise
+        info = self._info(sandbox_id)
+        self._touch(sandbox_id)
+        return info
+
+    def _touch(self, sandbox_id: str) -> None:
+        now = self._now()
+        with self._lock:
+            info = self._infos.get(sandbox_id)
+            if info is None:
+                return
+            self._infos[sandbox_id] = info.model_copy(update={"last_used_at": now})
+            last = self._last_label_write.get(sandbox_id)
+            if last is not None and (now - last).total_seconds() < _TOUCH_INTERVAL_SEC:
+                return
+            self._last_label_write[sandbox_id] = now
+        container = None
+        try:
+            container = self._client.containers.get(info.container_id)
+        except Exception:
+            container = None
+        if container is not None:
+            try:
+                container.labels[_LABEL_LAST_USED] = _iso(now)
+            except Exception:
+                pass
 
     async def list_active(self) -> list[SandboxInfo]:
-        return [i for i in self._infos.values() if i.status in {"created", "running"}]
+        with self._lock:
+            return [
+                info
+                for info in self._infos.values()
+                if info.status in {"created", "running"}
+            ]
 
     async def stop(self, sandbox_id: str, *, remove_volume: bool = False) -> None:
-        container = self._container(sandbox_id)
-        try:
-            await asyncio.to_thread(container.stop)
-            await asyncio.to_thread(container.remove, force=True)
-        except Exception as exc:
-            raise HarnessError(
-                "sandbox_stop_failed",
-                "container stop failed",
-                retryable=True,
-                detail={"cause": str(exc)},
-            ) from exc
         info = self._info(sandbox_id)
-        self._map.pop(sandbox_id, None)
-        self._infos.pop(sandbox_id, None)
-        self._specs.pop(sandbox_id, None)
         if remove_volume:
-            # The engine sees the named volume mounted at /data/workspaces, so the
-            # host-side root maps to the same data. Delete only this workspace's
-            # <workspace_id> subtree; never remove the shared named volume itself.
-            root = self._root / info.workspace_id
+            with self._lock:
+                others = [
+                    other
+                    for other in self._infos.values()
+                    if other.workspace_id == info.workspace_id
+                    and other.sandbox_id != sandbox_id
+                    and other.status in {"created", "running"}
+                ]
+            if others:
+                raise HarnessError(
+                    "workspace_busy",
+                    f"workspace {info.workspace_id} still has active sandboxes",
+                    retryable=True,
+                    detail={"workspace_id": info.workspace_id},
+                )
+        try:
+            container = self._container(sandbox_id)
+        except HarnessError as exc:
+            if exc.code == "sandbox_not_found":
+                self._forget(sandbox_id)
+            raise
+        try:
+            await asyncio.to_thread(self._docker_retry, container.stop)
+            await asyncio.to_thread(
+                self._docker_retry, lambda: container.remove(force=True)
+            )
+        except (NotFound, KeyError) as exc:
+            raise HarnessError("sandbox_not_found", f"sandbox {sandbox_id} not found") from exc
+        except Exception as exc:
+            raise self._map_docker_error(
+                exc, code="sandbox_stop_failed", message="container stop failed"
+            ) from exc
+        with self._lock:
+            self._map.pop(sandbox_id, None)
+            self._infos.pop(sandbox_id, None)
+            self._specs.pop(sandbox_id, None)
+            self._last_label_write.pop(sandbox_id, None)
+            self.active_execs.pop(sandbox_id, None)
+        if remove_volume:
             try:
-                if root.exists():
-                    for child in sorted(root.rglob("*"), reverse=True):
-                        child.unlink() if child.is_file() else child.rmdir()
-                    root.rmdir()
+                remove_workspace_tree(self._root, info.workspace_id)
+            except HarnessError:
+                raise
             except Exception as exc:
                 raise HarnessError(
                     "sandbox_stop_failed",
@@ -185,57 +420,85 @@ class SandboxManager:
                 ) from exc
 
     def _usage_bytes(self, workspace_id: str) -> int:
+        from .paths import is_reparse_point
+
         roots = [self._root / workspace_id, self._root / ".harness_worktrees" / workspace_id]
         total = 0
         for root in roots:
-            if not root.exists():
+            if not root.exists() or root.is_symlink() or is_reparse_point(root):
                 continue
             for path in root.rglob("*"):
-                if path.is_file():
-                    total += path.stat().st_size
+                try:
+                    if path.is_symlink() or is_reparse_point(path):
+                        continue
+                    if path.is_file():
+                        total += path.stat().st_size
+                except OSError:
+                    continue
         return total
 
     def _validate_exec_cwd(self, info: SandboxInfo, cwd: str) -> str:
+        root = self._root
         allowed = (
-            (self._root / info.workspace_id).as_posix(),
-            (self._root / ".harness_worktrees" / info.workspace_id).as_posix(),
+            (root / info.workspace_id).as_posix(),
+            (root / ".harness_worktrees" / info.workspace_id).as_posix(),
         )
         normalized = cwd.replace("\\", "/").rstrip("/") or "/"
-        if not any(normalized == root or normalized.startswith(root + "/") for root in allowed):
+        if not any(normalized == root_path or normalized.startswith(root_path + "/") for root_path in allowed):
             raise HarnessError("path_escape", f"cwd {cwd} is outside workspace roots")
+        candidate = Path(os.path.abspath(normalized))
+        if os.path.lexists(candidate):
+            from .paths import assert_no_symlink_components
+
+            assert_no_symlink_components(Path(os.path.abspath(root)), candidate)
         return normalized
 
+    # ---------------------------------------------------------------- processes
+    def active_pgids(self, sandbox_id: str) -> list[int]:
+        with self._lock:
+            return sorted(
+                {
+                    pgid
+                    for _, pgid in self.active_execs.get(sandbox_id, [])
+                    if pgid is not None
+                }
+            )
+
     def _register_exec(self, sandbox_id: str, exec_id: str) -> None:
-        self.active_execs.setdefault(sandbox_id, []).append((exec_id, None))
+        with self._lock:
+            self.active_execs.setdefault(sandbox_id, []).append((exec_id, None))
 
     def _set_exec_pgid(self, sandbox_id: str, exec_id: str, pgid: int) -> None:
-        entries = self.active_execs.get(sandbox_id)
-        if not entries:
-            return
-        for index, (tracked_id, _) in enumerate(entries):
-            if tracked_id == exec_id:
-                entries[index] = (exec_id, pgid)
+        with self._lock:
+            entries = self.active_execs.get(sandbox_id)
+            if not entries:
                 return
+            for index, (tracked_id, _) in enumerate(entries):
+                if tracked_id == exec_id:
+                    entries[index] = (exec_id, pgid)
+                    return
 
     def _deregister_exec(self, sandbox_id: str, exec_id: str) -> None:
-        entries = self.active_execs.get(sandbox_id)
-        if not entries:
-            return
-        remaining = [entry for entry in entries if entry[0] != exec_id]
-        if remaining:
-            self.active_execs[sandbox_id] = remaining
-        else:
-            self.active_execs.pop(sandbox_id, None)
+        with self._lock:
+            entries = self.active_execs.get(sandbox_id)
+            if not entries:
+                return
+            remaining = [entry for entry in entries if entry[0] != exec_id]
+            if remaining:
+                self.active_execs[sandbox_id] = remaining
+            else:
+                self.active_execs.pop(sandbox_id, None)
 
     def _prune_exec_pgids(self, sandbox_id: str, pgids: set[int]) -> None:
-        entries = self.active_execs.get(sandbox_id)
-        if not entries:
-            return
-        remaining = [entry for entry in entries if entry[1] not in pgids]
-        if remaining:
-            self.active_execs[sandbox_id] = remaining
-        else:
-            self.active_execs.pop(sandbox_id, None)
+        with self._lock:
+            entries = self.active_execs.get(sandbox_id)
+            if not entries:
+                return
+            remaining = [entry for entry in entries if entry[1] not in pgids]
+            if remaining:
+                self.active_execs[sandbox_id] = remaining
+            else:
+                self.active_execs.pop(sandbox_id, None)
 
     async def exec_command(
         self,
@@ -248,31 +511,35 @@ class SandboxManager:
         on_output: Callable[[str, str], None] | None = None,
     ) -> ExecResult:
         info = self._info(sandbox_id)
-        limits = self._specs[sandbox_id].limits
+        limits = self._spec(sandbox_id).limits
         if limits.disk_quota_mb is not None:
             if self._usage_bytes(info.workspace_id) > limits.disk_quota_mb * 1024 * 1024:
                 raise HarnessError("quota_exceeded", "workspace disk quota exceeded")
         workdir = self._validate_exec_cwd(info, cwd or info.workdir)
+        for key in (env or {}):
+            if key in _RESERVED_EXEC_ENV or not key:
+                raise HarnessError("invalid_argument", f"environment key is reserved: {key!r}")
         container = self._container(sandbox_id)
         exec_id = uuid.uuid4().hex
+        if not _EXEC_ID_RE.match(exec_id):  # pragma: no cover - uuid4 hex always matches
+            raise HarnessError("internal_error", "generated exec id is invalid")
         argv = list(cmd) if isinstance(cmd, list) else ["sh", "-lc", cmd]
         wrapped = ["/usr/local/bin/harness-exec", *argv]
-        environment = {"HARNESS_EXEC_ID": exec_id, **(env or {})}
+        environment = {**(env or {}), "HARNESS_EXEC_ID": exec_id}
         started = time.monotonic()
         try:
             exec_obj = await asyncio.to_thread(
-                container.client.api.exec_create,
-                container.id,
-                wrapped,
-                environment=environment,
-                workdir=workdir,
+                self._docker_retry,
+                lambda: container.client.api.exec_create(
+                    container.id,
+                    wrapped,
+                    environment=environment,
+                    workdir=workdir,
+                ),
             )
         except Exception as exc:
-            raise HarnessError(
-                "exec_failed",
-                "exec create failed",
-                retryable=True,
-                detail={"cause": str(exc)},
+            raise self._map_docker_error(
+                exc, code="exec_failed", message="exec create failed"
             ) from exc
 
         self._register_exec(sandbox_id, exec_id)
@@ -322,21 +589,16 @@ class SandboxManager:
         try:
             try:
                 stream = await asyncio.to_thread(
-                    container.client.api.exec_start,
-                    exec_obj["Id"],
-                    stream=True,
-                    demux=True,
+                    self._docker_retry,
+                    lambda: container.client.api.exec_start(
+                        exec_obj["Id"], stream=True, demux=True
+                    ),
                 )
             except Exception as exc:
-                raise HarnessError(
-                    "exec_failed",
-                    "exec start failed",
-                    retryable=True,
-                    detail={"cause": str(exc)},
+                raise self._map_docker_error(
+                    exc, code="exec_failed", message="exec start failed"
                 ) from exc
-            pgid_task = asyncio.create_task(
-                self._track_pgid(sandbox_id, container, exec_id)
-            )
+            pgid_task = asyncio.create_task(self._track_pgid(sandbox_id, container, exec_id))
             reader = asyncio.create_task(asyncio.to_thread(read))
             done, _ = await asyncio.wait({reader}, timeout=timeout_sec)
             if not done:
@@ -399,7 +661,20 @@ class SandboxManager:
                     code = 1
             except Exception:
                 code = 1
-        self._infos[sandbox_id] = info.model_copy(update={"last_used_at": self._now()})
+        with self._lock:
+            self._infos[sandbox_id] = info.model_copy(update={"last_used_at": self._now()})
+        self._touch(sandbox_id)
+        logger.info(
+            "exec finished",
+            extra={
+                "event": "sandbox_exec",
+                "sandbox_id": sandbox_id,
+                "workspace_id": info.workspace_id,
+                "duration_ms": duration_ms,
+                "exit_code": code,
+                "timed_out": timed_out,
+            },
+        )
         return ExecResult(
             exit_code=code,
             stdout=b"".join(stdout).decode("utf-8", "replace"),
@@ -417,12 +692,14 @@ class SandboxManager:
         return pgid
 
     async def _read_pgid(self, container, exec_id: str, timeout_sec: float = 2.0) -> int | None:
+        if not _EXEC_ID_RE.match(exec_id):  # pragma: no cover - defensive
+            return None
         deadline = time.monotonic() + timeout_sec
         while True:
             try:
                 result = await asyncio.to_thread(
                     container.exec_run,
-                    ["sh", "-c", f"cat /tmp/harness/{exec_id}.pgid 2>/dev/null || true"],
+                    ["cat", f"/tmp/harness/{exec_id}.pgid"],
                 )
                 text = result.output.decode("utf-8", "replace").strip()
                 if text.isdigit():
@@ -443,11 +720,11 @@ class SandboxManager:
             pass
 
     async def _pgid_survives(self, container, pgid: int, timeout_sec: float = 2.0) -> bool:
+        if not isinstance(pgid, int) or isinstance(pgid, bool):
+            return False
         deadline = time.monotonic() + timeout_sec
         while True:
-            script = (
-                f"ps -eo pgid=,stat= | awk '$1 == {pgid} && $2 !~ /^Z/ {{print}}'"
-            )
+            script = f"ps -eo pgid=,stat= | awk '$1 == {int(pgid)} && $2 !~ /^Z/ {{print}}'"
             try:
                 result = await asyncio.to_thread(
                     container.exec_run,
@@ -481,7 +758,7 @@ class SandboxManager:
             exec_obj = await asyncio.to_thread(
                 container.client.api.exec_create,
                 container.id,
-                ["kill", "-KILL", "--", f"-{pgid}"],
+                ["kill", "-KILL", "--", f"-{int(pgid)}"],
             )
             await asyncio.to_thread(container.client.api.exec_start, exec_obj["Id"])
         except Exception:
@@ -489,21 +766,22 @@ class SandboxManager:
             pass
 
     async def kill_process_group(self, sandbox_id: str, pgid: int | None = None) -> None:
-        container = self._container(sandbox_id)
+        try:
+            container = self._container(sandbox_id)
+        except HarnessError as exc:
+            if exc.code == "sandbox_not_found":
+                self._forget(sandbox_id)
+            raise
         if pgid is None:
-            targets = sorted(
-                {
-                    tracked_pgid
-                    for _, tracked_pgid in self.active_execs.get(sandbox_id, [])
-                    if tracked_pgid is not None
-                }
-            )
+            targets = self.active_pgids(sandbox_id)
             if not targets:
                 raise HarnessError(
                     "exec_failed",
                     "no active pgid is known; pass pgid explicitly",
                 )
         else:
+            if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid < 1:
+                raise HarnessError("invalid_argument", "pgid must be a positive integer")
             targets = [pgid]
         failure: Exception | None = None
         killed: set[int] = set()
@@ -532,17 +810,93 @@ class SandboxManager:
                 detail={"cause": str(failure)},
             ) from failure
 
-    async def reclaim_expired(self, ttl_sec: int, *, remove_volumes: bool = False) -> ReclaimReport:
+    # ------------------------------------------------------------------ reclaim
+    async def restore(self) -> list[SandboxInfo]:
+        """Rebuild in-memory registries from container labels (restart-safe)."""
+        try:
+            containers = await asyncio.to_thread(
+                self._docker_retry, lambda: self._client.containers.list(all=True)
+            )
+        except Exception as exc:
+            raise self._map_docker_error(
+                exc, code="docker_unavailable", message="cannot list containers"
+            ) from exc
         now = self._now()
-        snapshot = list(self._infos.items())
+        restored: list[SandboxInfo] = []
+        for container in containers:
+            if getattr(container, "status", "") == "removed":
+                continue
+            labels = dict(getattr(container, "labels", {}) or {})
+            if labels.get(_LABEL_MANAGED) != "true":
+                continue
+            sandbox_id = labels.get(_LABEL_SANDBOX)
+            workspace_id = labels.get(_LABEL_WORKSPACE)
+            if not sandbox_id or not workspace_id:
+                continue
+            with self._lock:
+                if sandbox_id in self._infos:
+                    continue
+            status_map = {"running": "running", "created": "created"}
+            created_at = _parse_iso(labels.get(_LABEL_CREATED), now)
+            last_used = _parse_iso(labels.get(_LABEL_LAST_USED), now)
+            workdir = labels.get(_LABEL_WORKDIR) or str(
+                Path(os.path.realpath(self._root)) / workspace_id
+            )
+            try:
+                spec = SandboxSpec(
+                    workspace_id=workspace_id,
+                    image=labels.get(_LABEL_IMAGE) or "omniharness/workspace:local",
+                    workdir=workdir,
+                    workspaces_root=str(self._root),
+                    volume_name=labels.get(_LABEL_VOLUME) or _DEFAULT_VOLUME,
+                    ttl_sec=int(labels.get(_LABEL_TTL) or 3600),
+                )
+            except Exception:
+                logger.warning(
+                    "cannot restore sandbox %s: invalid labels", sandbox_id
+                )
+                continue
+            info = SandboxInfo(
+                sandbox_id=sandbox_id,
+                container_id=container.id,
+                workspace_id=workspace_id,
+                volume_name=spec.volume_name,
+                workdir=spec.workdir,
+                status=status_map.get(getattr(container, "status", ""), "stopped"),
+                created_at=created_at,
+                last_used_at=last_used,
+            )
+            with self._lock:
+                self._map[sandbox_id] = container.id
+                self._infos[sandbox_id] = info
+                self._specs[sandbox_id] = spec
+            restored.append(info)
+        return restored
+
+    async def reclaim_expired(self, ttl_sec: int, *, remove_volumes: bool = False) -> ReclaimReport:
+        await self.restore()
+        now = self._now()
+        with self._lock:
+            snapshot = list(self._infos.items())
         removed: list[str] = []
         errors: list[dict] = []
         for sandbox_id, info in snapshot:
+            spec = self._specs.get(sandbox_id)
+            effective_ttl = min(ttl_sec, spec.ttl_sec) if spec is not None else ttl_sec
             age_sec = (now - info.last_used_at).total_seconds()
-            if age_sec <= ttl_sec:
+            if age_sec <= effective_ttl:
                 continue
+            with self._lock:
+                other_active = any(
+                    other.workspace_id == info.workspace_id
+                    and other.sandbox_id != sandbox_id
+                    and other.status in {"created", "running"}
+                    for other in self._infos.values()
+                )
             try:
-                await self.stop(sandbox_id, remove_volume=remove_volumes)
+                await self.stop(
+                    sandbox_id, remove_volume=remove_volumes and not other_active
+                )
                 removed.append(sandbox_id)
             except Exception as exc:
                 errors.append({"sandbox_id": sandbox_id, "error": str(exc)})
