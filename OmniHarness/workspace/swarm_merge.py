@@ -61,6 +61,12 @@ class SwarmWorkspaceCoordinator:
         self.sandbox_manager = sandbox_manager
         self.worktrees_root = self.workspaces_root / ".harness_worktrees" / self.workspace_dir.name
         self._base_hashes: dict[str, str] = {}
+        expected = (self.workspaces_root / self.workspace_dir.name).resolve()
+        if self.workspace_dir.resolve() != expected:
+            raise HarnessError(
+                "path_escape",
+                f"workspace_dir {self.workspace_dir} must be {self.workspaces_root}/{self.workspace_dir.name}",
+            )
 
     def _git(self, *args: str, check: bool = True, cwd: Path | None = None):
         return self.snapshotter._git(*args, check=check, cwd=cwd)
@@ -140,9 +146,26 @@ class SwarmWorkspaceCoordinator:
         result.sort(key=lambda workspace: workspace.agent_id)
         return result
 
+    def _assert_worktree_binding(self, path: Path) -> None:
+        probe = self._git("rev-parse", "--git-common-dir", cwd=path, check=False)
+        if probe.returncode != 0 or not probe.stdout.strip():
+            raise HarnessError(
+                "path_escape",
+                f"cannot resolve git common dir for worktree {path}: {probe.stderr.strip()}",
+            )
+        common = Path(probe.stdout.strip())
+        if not common.is_absolute():
+            common = path / common
+        if common.resolve() != self.snapshotter.git_dir.resolve():
+            raise HarnessError(
+                "path_escape",
+                f"worktree {path} is not bound to {self.snapshotter.git_dir}",
+            )
+
     def _commit_agent_worktree(self, agent_id: str, path: Path) -> None:
         if not path.is_dir():
             return
+        self._assert_worktree_binding(path)
         self._git("add", "-A", cwd=path)
         diff = self._git("diff", "--cached", "--quiet", cwd=path, check=False)
         if diff.returncode == 0:
@@ -155,17 +178,19 @@ class SwarmWorkspaceCoordinator:
             )
         self._git("commit", "-m", f"agent:{agent_id}: checkpoint", cwd=path)
 
-    def _read_conflict_block(self, name: str) -> str:
+    def _read_conflict_block(self, name: str, limit: int) -> str:
+        if limit <= 0:
+            return ""
         candidate = (self.workspace_dir / name).resolve()
         try:
             candidate.relative_to(self.workspace_dir.resolve())
         except (OSError, ValueError):
             return ""
         try:
-            data = candidate.read_bytes()[:_CONFLICT_BLOCK_LIMIT]
+            data = candidate.read_bytes()[:limit]
         except OSError:
             return ""
-        return data.decode("utf-8", errors="replace")
+        return data.decode("utf-8", errors="replace")[:limit]
 
     def merge_agent_branch(
         self,
@@ -203,7 +228,12 @@ class SwarmWorkspaceCoordinator:
             if merge.returncode != 0:
                 conflicts = self._git("diff", "--name-only", "--diff-filter=U").stdout.splitlines()
                 if conflicts:
-                    blocks = {name: self._read_conflict_block(name) for name in conflicts}
+                    blocks: dict[str, str] = {}
+                    remaining = _CONFLICT_BLOCK_LIMIT
+                    for name in conflicts:
+                        text = self._read_conflict_block(name, remaining)
+                        blocks[name] = text
+                        remaining -= len(text)
                     self._git("merge", "--abort", check=False)
                     self._git("reset", "--hard", pre)
                     return MergeResult(
