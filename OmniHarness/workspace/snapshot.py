@@ -7,6 +7,8 @@ from pathlib import Path
 from filelock import FileLock
 from pydantic import BaseModel, ConfigDict, Field
 
+from .models import HarnessError
+
 _EXCLUDE_PATTERNS = (
     ".harness_git/\n.harness_logs/\n.harness_worktrees/\n"
     "node_modules/\n.venv/\n__pycache__/\n*.pyc\ndist/\nbuild/\n"
@@ -61,7 +63,14 @@ class WorkspaceSnapshotter:
     def create_checkpoint(self, step_id: str, metadata: dict | None = None) -> Checkpoint:
         with self.lock:
             self._git("add", "-A")
-            if self._git("diff", "--cached", "--quiet", check=False).returncode == 0:
+            diff = self._git("diff", "--cached", "--quiet", check=False)
+            if diff.returncode > 1:
+                raise HarnessError(
+                    "checkpoint_failed",
+                    f"git diff 失败: {diff.stderr.strip()}",
+                    detail={"stderr": diff.stderr},
+                )
+            if diff.returncode == 0:
                 return Checkpoint(
                     step_id=step_id,
                     commit_hash=self.current_head(),
@@ -87,3 +96,6 @@ class WorkspaceSnapshotter:
                 created_at=datetime.now(timezone.utc),
                 metadata=metadata or {},
             )
+
+    def create_checkpoint_hash(self, step_id: str, metadata: dict | None = None) -> str:
+        return self.create_checkpoint(step_id, metadata).commit_hash

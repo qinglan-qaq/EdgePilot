@@ -1,6 +1,21 @@
+import subprocess
 from pathlib import Path
 
 from workspace.snapshot import WorkspaceSnapshotter
+
+
+def _git(snapshotter: WorkspaceSnapshotter, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            "git",
+            f"--git-dir={snapshotter.git_dir}",
+            f"--work-tree={snapshotter.workspace_dir}",
+            *args,
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
 
 
 def test_checkpoint_without_changes_is_noop(tmp_path: Path) -> None:
@@ -12,3 +27,48 @@ def test_checkpoint_without_changes_is_noop(tmp_path: Path) -> None:
 
     assert second.noop is True
     assert second.commit_hash == first.commit_hash
+
+
+def test_checkpoint_with_changes_creates_commit(tmp_path: Path) -> None:
+    snapshotter = WorkspaceSnapshotter(tmp_path)
+    baseline = snapshotter.init()
+    (tmp_path / "file.txt").write_text("hello\n", encoding="utf-8")
+
+    checkpoint = snapshotter.create_checkpoint("step-1")
+
+    assert checkpoint.noop is False
+    assert checkpoint.parent_hash == baseline
+    assert checkpoint.commit_hash != baseline
+    assert snapshotter.current_head() == checkpoint.commit_hash
+
+
+def test_init_excludes_harness_dirs_and_preserves_user_git(tmp_path: Path) -> None:
+    marker = tmp_path / ".git" / "HEAD"
+    marker.parent.mkdir()
+    marker.write_text("ref: refs/heads/user\n", encoding="utf-8")
+    logs = tmp_path / ".harness_logs"
+    logs.mkdir()
+    (logs / "run.log").write_text("log\n", encoding="utf-8")
+
+    snapshotter = WorkspaceSnapshotter(tmp_path)
+    baseline = snapshotter.init()
+    (tmp_path / "app.py").write_text("print('hi')\n", encoding="utf-8")
+    checkpoint = snapshotter.create_checkpoint("step-1")
+
+    for commit in (baseline, checkpoint.commit_hash):
+        tree = _git(snapshotter, "ls-tree", "-r", "--name-only", commit).stdout.splitlines()
+        assert not any(path == ".harness_git" or path.startswith(".harness_git/") for path in tree)
+        assert not any(path == ".harness_logs" or path.startswith(".harness_logs/") for path in tree)
+
+    assert "app.py" in _git(snapshotter, "ls-tree", "-r", "--name-only", checkpoint.commit_hash).stdout
+    assert marker.read_text(encoding="utf-8") == "ref: refs/heads/user\n"
+
+
+def test_create_checkpoint_hash_matches_checkpoint(tmp_path: Path) -> None:
+    snapshotter = WorkspaceSnapshotter(tmp_path)
+    snapshotter.init()
+    (tmp_path / "file.txt").write_text("hello\n", encoding="utf-8")
+
+    checkpoint = snapshotter.create_checkpoint("step-1")
+
+    assert snapshotter.create_checkpoint_hash("step-1") == checkpoint.commit_hash
