@@ -43,6 +43,7 @@ _WORKSPACE_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _HASH_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 _DIFF_LIMIT = 256 * 1024
 _CACHE_LIMIT = 1024
+_ROLLBACK_LEASE_TIMEOUT = 5.0
 
 
 def require_token(
@@ -267,6 +268,7 @@ def _safe_path(workspace_id: str, rel_path: str) -> Path:
 
 
 def _workspace_lock(workspace_id: str) -> threading.Lock:
+    _assert_workspace_id(workspace_id)
     with _state_lock:
         lock = _workspace_locks.get(workspace_id)
         if lock is None:
@@ -275,9 +277,14 @@ def _workspace_lock(workspace_id: str) -> threading.Lock:
         return lock
 
 
-def _acquire_workspace(workspace_id: str) -> threading.Lock:
+def _acquire_workspace(workspace_id: str, timeout: float = 0.0) -> threading.Lock:
     lock = _workspace_lock(workspace_id)
-    if not lock.acquire(blocking=False):
+    acquired = (
+        lock.acquire(blocking=False)
+        if timeout <= 0
+        else lock.acquire(timeout=timeout)
+    )
+    if not acquired:
         raise HarnessError(
             "workspace_busy",
             f"workspace {workspace_id} already has an active operation",
@@ -287,8 +294,8 @@ def _acquire_workspace(workspace_id: str) -> threading.Lock:
 
 
 @contextmanager
-def _workspace_lease(workspace_id: str) -> Iterator[None]:
-    lock = _acquire_workspace(workspace_id)
+def _workspace_lease(workspace_id: str, timeout: float = 0.0) -> Iterator[None]:
+    lock = _acquire_workspace(workspace_id, timeout)
     try:
         yield
     finally:
@@ -320,16 +327,29 @@ def _revision_for(workspace_id: str) -> int:
         return _revisions.get(workspace_id, 0)
 
 
+def _invalidate_workspace_caches(workspace_id: str) -> None:
+    with _state_lock:
+        for key in [item for item in _checkpoint_cache if item[0] == workspace_id]:
+            del _checkpoint_cache[key]
+        for key in [item for item in _batch_cache if item[0] == workspace_id]:
+            del _batch_cache[key]
+
+
 async def _kill_active_execs(workspace_id: str) -> None:
     sandbox_manager = manager()
     for info in await sandbox_manager.list_active():
         if info.workspace_id != workspace_id:
             continue
         try:
-            await sandbox_manager.kill_process_group(info.sandbox_id)
+            await sandbox_manager.kill_process_group(info.sandbox_id, None)
         except HarnessError as exc:
+            if exc.code == "exec_failed" and "no active pgid" in exc.message:
+                logger.debug("sandbox %s has no active pgid to kill", info.sandbox_id)
+                continue
             logger.warning(
-                "rollback could not kill execs for sandbox %s: %s", info.sandbox_id, exc.message
+                "rollback could not kill process group for sandbox %s: %s",
+                info.sandbox_id,
+                exc.message,
             )
 
 
@@ -418,7 +438,7 @@ def _validate_exec_env(env: dict[str, str] | None) -> None:
 @app.get("/health")
 def health() -> dict[str, str]:
     try:
-        docker.from_env().ping()
+        docker.from_env(timeout=2).ping()
     except Exception:
         return {"status": "ok", "docker": "degraded"}
     return {"status": "ok", "docker": "ok"}
@@ -497,11 +517,16 @@ def checkpoint(workspace_id: str, body: CheckpointBody) -> dict[str, Any]:
 
 @app.post("/internal/v1/workspaces/{workspace_id}/rollback")
 def rollback(workspace_id: str, body: RollbackBody) -> dict[str, Any]:
-    with _workspace_lease(workspace_id):
-        asyncio.run(_kill_active_execs(workspace_id))
+    _assert_workspace_id(workspace_id)
+    # Signal a running exec before waiting for the lease; the exec keeps the
+    # workspace lease until its process group dies.
+    asyncio.run(_kill_active_execs(workspace_id))
+    with _workspace_lease(workspace_id, timeout=_ROLLBACK_LEASE_TIMEOUT):
         snapshotter = _snapshotter(workspace_id)
         snapshotter.rollback_to_step(body.step_id)
-        return {"rolled_back": True, "commit_hash": snapshotter.current_head()}
+        commit_hash = snapshotter.current_head()
+        _invalidate_workspace_caches(workspace_id)
+        return {"rolled_back": True, "commit_hash": commit_hash}
 
 
 @app.get("/internal/v1/workspaces/{workspace_id}/diff")

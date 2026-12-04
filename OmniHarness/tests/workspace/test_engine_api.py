@@ -1,9 +1,11 @@
 import importlib
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 
 from workspace.engine import app
+from workspace.models import SandboxInfo
 from workspace.snapshot import WorkspaceSnapshotter
 
 TOKEN = "test-token"
@@ -92,3 +94,49 @@ def test_workspace_lease_rejects_busy_workspace(tmp_path, monkeypatch) -> None:
     assert response.status_code == 409
     assert response.json()["code"] == "workspace_busy"
     assert response.json()["retryable"] is True
+
+
+def test_rollback_kills_active_exec_before_reset(tmp_path, monkeypatch) -> None:
+    workspace_root = tmp_path / "ws1"
+    snapshotter = WorkspaceSnapshotter(workspace_root)
+    snapshotter.init()
+    (workspace_root / "a.txt").write_text("one\n", encoding="utf-8")
+    step_one = snapshotter.create_checkpoint("step-1").commit_hash
+    (workspace_root / "b.txt").write_text("two\n", encoding="utf-8")
+    step_two = snapshotter.create_checkpoint("step-2").commit_hash
+    assert step_one != step_two
+
+    events: list[tuple[str, str, int | None, str]] = []
+
+    class FakeManager:
+        async def list_active(self):
+            now = datetime.now(timezone.utc)
+            return [
+                SandboxInfo(
+                    sandbox_id="sb1",
+                    container_id="container-1",
+                    workspace_id="ws1",
+                    volume_name="workspace_data",
+                    workdir=str(workspace_root),
+                    status="running",
+                    created_at=now,
+                    last_used_at=now,
+                )
+            ]
+
+        async def kill_process_group(self, sandbox_id: str, pgid: int | None = None) -> None:
+            events.append(("kill", sandbox_id, pgid, snapshotter.current_head()))
+
+    engine_mod = _reload_engine(monkeypatch, tmp_path)
+    monkeypatch.setattr(engine_mod, "manager", lambda: FakeManager())
+    client = TestClient(engine_mod.app)
+    response = client.post(
+        "/internal/v1/workspaces/ws1/rollback",
+        json={"step_id": "step-1"},
+        headers={"Authorization": f"Bearer {TOKEN}"},
+    )
+
+    assert response.status_code == 200
+    assert events == [("kill", "sb1", None, step_two)]
+    assert response.json()["rolled_back"] is True
+    assert response.json()["commit_hash"] == step_one
