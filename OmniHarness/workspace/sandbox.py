@@ -1,0 +1,126 @@
+from __future__ import annotations
+
+import asyncio
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+from .models import ExecResult, HarnessError, ReclaimReport, SandboxInfo, SandboxSpec
+
+
+class SandboxManager:
+    def __init__(
+        self,
+        client: Any,
+        *,
+        workspaces_root: Path = Path("/data/workspaces"),
+        now: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._client = client
+        self._root = workspaces_root
+        self._now = now or (lambda: datetime.now(timezone.utc))
+        self._map: dict[str, str] = {}
+        self._infos: dict[str, SandboxInfo] = {}
+        self._specs: dict[str, SandboxSpec] = {}
+
+    def _container(self, sandbox_id: str):
+        container_id = self._map.get(sandbox_id)
+        if not container_id:
+            raise HarnessError("sandbox_not_found", f"sandbox {sandbox_id} not found")
+        try:
+            return self._client.containers.get(container_id)
+        except KeyError as exc:
+            raise HarnessError("sandbox_not_found", f"sandbox {sandbox_id} not found") from exc
+
+    def _info(self, sandbox_id: str) -> SandboxInfo:
+        if sandbox_id not in self._infos:
+            raise HarnessError("sandbox_not_found", f"sandbox {sandbox_id} not found")
+        return self._infos[sandbox_id]
+
+    async def create(self, spec: SandboxSpec) -> SandboxInfo:
+        volume = spec.volume_name
+        try:
+            await asyncio.to_thread(self._client.volumes.get, volume)
+        except KeyError:
+            try:
+                await asyncio.to_thread(self._client.volumes.create, volume)
+            except Exception as exc:
+                raise HarnessError("sandbox_create_failed", "volume create failed", retryable=True) from exc
+
+        root = Path(spec.workspaces_root) / spec.workspace_id
+        root.mkdir(parents=True, exist_ok=True)
+        now = self._now()
+        sandbox_id = f"ws-{spec.workspace_id}-{uuid.uuid4().hex[:8]}"
+        labels = {
+            "omniharness.managed": "true",
+            "omniharness.workspace_id": spec.workspace_id,
+            "omniharness.sandbox_id": sandbox_id,
+            "omniharness.created_at": now.isoformat(),
+            "omniharness.last_used_at": now.isoformat(),
+            "omniharness.ttl_sec": str(spec.ttl_sec),
+        }
+        try:
+            container = await asyncio.to_thread(
+                self._client.containers.create,
+                image=spec.image,
+                command=["sleep", "infinity"],
+                working_dir=spec.workdir,
+                environment=spec.env,
+                labels=labels,
+                volumes={volume: {"bind": "/data/workspaces", "mode": "rw"}},
+                network_disabled=spec.network_disabled,
+                mem_limit=spec.limits.mem_limit,
+                memswap_limit=spec.limits.memswap_limit,
+                pids_limit=spec.limits.pids_limit,
+                nano_cpus=spec.limits.nano_cpus,
+            )
+        except Exception as exc:
+            raise HarnessError("sandbox_create_failed", "container create failed", retryable=True) from exc
+
+        info = SandboxInfo(
+            sandbox_id=sandbox_id,
+            container_id=container.id,
+            workspace_id=spec.workspace_id,
+            volume_name=volume,
+            workdir=spec.workdir,
+            status="created",
+            created_at=now,
+            last_used_at=now,
+        )
+        self._map[sandbox_id] = container.id
+        self._infos[sandbox_id] = info
+        self._specs[sandbox_id] = spec
+        return info
+
+    async def start(self, sandbox_id: str) -> SandboxInfo:
+        container = self._container(sandbox_id)
+        try:
+            await asyncio.to_thread(container.start)
+        except Exception as exc:
+            raise HarnessError("sandbox_start_failed", "container start failed", retryable=True) from exc
+        info = self._info(sandbox_id).model_copy(update={"status": "running"})
+        self._infos[sandbox_id] = info
+        return info
+
+    async def get(self, sandbox_id: str) -> SandboxInfo:
+        self._container(sandbox_id)
+        return self._info(sandbox_id)
+
+    async def list_active(self) -> list[SandboxInfo]:
+        return [i for i in self._infos.values() if i.status in {"created", "running"}]
+
+    async def stop(self, sandbox_id: str, *, remove_volume: bool = False) -> None:
+        container = self._container(sandbox_id)
+        await asyncio.to_thread(container.stop)
+        await asyncio.to_thread(container.remove, force=True)
+        info = self._info(sandbox_id)
+        if remove_volume:
+            root = self._root / info.workspace_id
+            if root.exists():
+                for child in sorted(root.rglob("*"), reverse=True):
+                    child.unlink() if child.is_file() else child.rmdir()
+                root.rmdir()
+        self._map.pop(sandbox_id, None)
+        self._infos.pop(sandbox_id, None)
+        self._specs.pop(sandbox_id, None)
