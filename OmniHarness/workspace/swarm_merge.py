@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import shutil
 from pathlib import Path
@@ -9,6 +10,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from .models import ExecResult, HarnessError, SandboxSpec
+from .paths import assert_real_directory
 from .sandbox import SandboxManager
 from .snapshot import WorkspaceSnapshotter
 
@@ -16,6 +18,7 @@ _AGENT_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _AGENT_BRANCH_PREFIX = "agent/"
 _CONFLICT_BLOCK_LIMIT = 16 * 1024
 _VERIFY_OUTPUT_LIMIT = 64 * 1024
+_REPLAY_NAMESPACE = "merge"
 
 
 class AgentWorkspace(BaseModel):
@@ -55,23 +58,27 @@ class SwarmWorkspaceCoordinator:
         workspaces_root: Path = Path("/data/workspaces"),
         target_branch: str = "main",
         sandbox_manager: SandboxManager | None = None,
+        sandbox_spec: SandboxSpec | None = None,
     ) -> None:
         self.snapshotter = snapshotter
         self.workspace_dir = Path(workspace_dir)
         self.workspaces_root = Path(workspaces_root)
         self.target_branch = target_branch
         self.sandbox_manager = sandbox_manager
+        self.sandbox_spec = sandbox_spec
         self.worktrees_root = self.workspaces_root / ".harness_worktrees" / self.workspace_dir.name
         self._base_hashes: dict[str, str] = {}
-        expected = (self.workspaces_root / self.workspace_dir.name).resolve()
-        if self.workspace_dir.resolve() != expected:
+        root_real = Path(os.path.realpath(self.workspaces_root))
+        expected = root_real / self.workspace_dir.name
+        if Path(os.path.realpath(self.workspace_dir)) != expected:
             raise HarnessError(
                 "path_escape",
                 f"workspace_dir {self.workspace_dir} must be {self.workspaces_root}/{self.workspace_dir.name}",
             )
+        assert_real_directory(root_real, self.workspace_dir)
 
     def _git(self, *args: str, check: bool = True, cwd: Path | None = None):
-        return self.snapshotter._git(*args, check=check, cwd=cwd)
+        return self.snapshotter.git(*args, check=check, cwd=cwd, error_code="merge_failed")
 
     def _validate_agent_id(self, agent_id: str) -> None:
         if not _AGENT_ID_RE.match(agent_id):
@@ -82,6 +89,26 @@ class SwarmWorkspaceCoordinator:
 
     def _worktree_path(self, agent_id: str) -> Path:
         return self.worktrees_root / f"agent-{agent_id}"
+
+    def _replay_key(self, agent_id: str, head_hash: str) -> tuple[str, ...]:
+        return (self.workspace_dir.name, agent_id, head_hash)
+
+    def _replay(self, agent_id: str, head_hash: str) -> MergeResult | None:
+        stored = self.snapshotter.replay_get(_REPLAY_NAMESPACE, self._replay_key(agent_id, head_hash))
+        if stored is None:
+            return None
+        try:
+            return MergeResult.model_validate(stored)
+        except Exception:
+            return None
+
+    def _remember(self, result: MergeResult, head_hash: str) -> MergeResult:
+        self.snapshotter.replay_put(
+            _REPLAY_NAMESPACE,
+            self._replay_key(result.agent_id, head_hash),
+            result.model_dump(mode="json"),
+        )
+        return result
 
     def create_agent_workspace(self, agent_id: str, base_branch: str | None = None) -> AgentWorkspace:
         self._validate_agent_id(agent_id)
@@ -97,7 +124,11 @@ class SwarmWorkspaceCoordinator:
                 raise HarnessError("branch_exists", f"branch {branch} already exists")
             if path.exists():
                 raise HarnessError("worktree_exists", f"worktree {path} already exists")
-            path.parent.mkdir(parents=True, exist_ok=True)
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o770)
+            try:
+                os.chmod(path.parent, 0o770)
+            except OSError:
+                pass
             self._git("worktree", "add", "-b", branch, str(path), base)
             self._base_hashes[agent_id] = base
             return AgentWorkspace(
@@ -194,13 +225,28 @@ class SwarmWorkspaceCoordinator:
             return ""
         return data.decode("utf-8", errors="replace")[:limit]
 
+    def _verification_spec(self) -> SandboxSpec:
+        base = self.sandbox_spec
+        if base is None:
+            base = SandboxSpec(
+                workspace_id=self.workspace_dir.name,
+                workdir=str(self.workspace_dir),
+                workspaces_root=str(self.workspaces_root),
+            )
+        raw = base.model_dump(mode="python")
+        raw.update(
+            {
+                "workspace_id": self.workspace_dir.name,
+                "workdir": str(self.workspace_dir),
+                "workspaces_root": str(self.workspaces_root),
+                "env": {**base.env, "CI": "true", "HARNESS_VERIFY": "1"},
+            }
+        )
+        return SandboxSpec.model_validate(raw)
+
     async def _verify_in_sandbox(self, verify_cmd: str, verify_timeout_sec: float) -> ExecResult:
         assert self.sandbox_manager is not None
-        spec = SandboxSpec(
-            workspace_id=self.workspace_dir.name,
-            workdir=str(self.workspace_dir),
-            workspaces_root=str(self.workspaces_root),
-        )
+        spec = self._verification_spec()
         sandbox = await self.sandbox_manager.create(spec)
         try:
             sandbox = await self.sandbox_manager.start(sandbox.sandbox_id)
@@ -209,6 +255,7 @@ class SwarmWorkspaceCoordinator:
                 verify_cmd,
                 timeout_sec=verify_timeout_sec,
                 cwd=str(self.workspace_dir),
+                env={"CI": "true", "HARNESS_VERIFY": "1"},
             )
         finally:
             await self.sandbox_manager.stop(sandbox.sandbox_id)
@@ -253,27 +300,36 @@ class SwarmWorkspaceCoordinator:
             if head.returncode != 0:
                 raise HarnessError("branch_not_found", f"branch {branch} not found")
             head_hash = head.stdout.strip()
+            replayed = self._replay(agent_id, head_hash)
+            if replayed is not None:
+                return replayed
             pre = self.snapshotter.current_head()
 
             if head_hash == pre:
-                return MergeResult(
-                    agent_id=agent_id,
-                    status="noop",
-                    branch=branch,
-                    target_branch=self.target_branch,
-                    pre_merge_hash=pre,
-                    merge_commit=pre,
+                return self._remember(
+                    MergeResult(
+                        agent_id=agent_id,
+                        status="noop",
+                        branch=branch,
+                        target_branch=self.target_branch,
+                        pre_merge_hash=pre,
+                        merge_commit=pre,
+                    ),
+                    head_hash,
                 )
 
             if verify_cmd and self.sandbox_manager is None:
-                return MergeResult(
-                    agent_id=agent_id,
-                    status="error",
-                    branch=branch,
-                    target_branch=self.target_branch,
-                    pre_merge_hash=pre,
-                    message="sandbox_required",
-                    rolled_back=True,
+                return self._remember(
+                    MergeResult(
+                        agent_id=agent_id,
+                        status="error",
+                        branch=branch,
+                        target_branch=self.target_branch,
+                        pre_merge_hash=pre,
+                        message="sandbox_required",
+                        rolled_back=True,
+                    ),
+                    head_hash,
                 )
 
             merge = self._git("merge", "--no-ff", branch, "-m", f"merge:{agent_id}", check=False)
@@ -281,43 +337,51 @@ class SwarmWorkspaceCoordinator:
                 conflicts = self._git("diff", "--name-only", "--diff-filter=U").stdout.splitlines()
                 if conflicts:
                     blocks: dict[str, str] = {}
-                    remaining = _CONFLICT_BLOCK_LIMIT
                     for name in conflicts:
-                        text = self._read_conflict_block(name, remaining)
-                        blocks[name] = text
-                        remaining -= len(text)
+                        blocks[name] = self._read_conflict_block(name, _CONFLICT_BLOCK_LIMIT)
                     self._git("merge", "--abort", check=False)
                     self._git("reset", "--hard", pre)
-                    return MergeResult(
+                    return self._remember(
+                        MergeResult(
+                            agent_id=agent_id,
+                            status="conflict",
+                            branch=branch,
+                            target_branch=self.target_branch,
+                            pre_merge_hash=pre,
+                            conflict_files=conflicts,
+                            conflict_blocks=blocks,
+                            rolled_back=True,
+                            message=f"merge conflict in {len(conflicts)} file(s)",
+                        ),
+                        head_hash,
+                    )
+                self._git("merge", "--abort", check=False)
+                self._git("reset", "--hard", pre)
+                return self._remember(
+                    MergeResult(
                         agent_id=agent_id,
-                        status="conflict",
+                        status="error",
                         branch=branch,
                         target_branch=self.target_branch,
                         pre_merge_hash=pre,
-                        conflict_files=conflicts,
-                        conflict_blocks=blocks,
+                        message=(merge.stderr or merge.stdout).strip(),
                         rolled_back=True,
-                        message=f"merge conflict in {len(conflicts)} file(s)",
-                    )
-                self._git("merge", "--abort", check=False)
-                return MergeResult(
-                    agent_id=agent_id,
-                    status="error",
-                    branch=branch,
-                    target_branch=self.target_branch,
-                    pre_merge_hash=pre,
-                    message=(merge.stderr or merge.stdout).strip(),
+                    ),
+                    head_hash,
                 )
 
             commit = self.snapshotter.current_head()
             if commit == pre:
-                return MergeResult(
-                    agent_id=agent_id,
-                    status="noop",
-                    branch=branch,
-                    target_branch=self.target_branch,
-                    pre_merge_hash=pre,
-                    merge_commit=pre,
+                return self._remember(
+                    MergeResult(
+                        agent_id=agent_id,
+                        status="noop",
+                        branch=branch,
+                        target_branch=self.target_branch,
+                        pre_merge_hash=pre,
+                        merge_commit=pre,
+                    ),
+                    head_hash,
                 )
 
             if verify_cmd:
@@ -327,32 +391,41 @@ class SwarmWorkspaceCoordinator:
                     )
                 except Exception as exc:
                     self._git("reset", "--hard", pre)
-                    return MergeResult(
-                        agent_id=agent_id,
-                        status="error",
-                        branch=branch,
-                        target_branch=self.target_branch,
-                        pre_merge_hash=pre,
-                        message=f"verification_error: {exc}",
-                        rolled_back=True,
+                    return self._remember(
+                        MergeResult(
+                            agent_id=agent_id,
+                            status="error",
+                            branch=branch,
+                            target_branch=self.target_branch,
+                            pre_merge_hash=pre,
+                            message=f"verification_error: {exc}",
+                            rolled_back=True,
+                        ),
+                        head_hash,
                     )
                 if verification.exit_code != 0:
                     self._git("reset", "--hard", pre)
-                    return self._verification_failed(
-                        agent_id,
-                        branch,
-                        pre,
-                        verification,
-                        message=f"verification command exited {verification.exit_code}",
+                    return self._remember(
+                        self._verification_failed(
+                            agent_id,
+                            branch,
+                            pre,
+                            verification,
+                            message=f"verification command exited {verification.exit_code}",
+                        ),
+                        head_hash,
                     )
 
-            return MergeResult(
-                agent_id=agent_id,
-                status="merged",
-                branch=branch,
-                target_branch=self.target_branch,
-                pre_merge_hash=pre,
-                merge_commit=commit,
+            return self._remember(
+                MergeResult(
+                    agent_id=agent_id,
+                    status="merged",
+                    branch=branch,
+                    target_branch=self.target_branch,
+                    pre_merge_hash=pre,
+                    merge_commit=commit,
+                ),
+                head_hash,
             )
 
     def cleanup_agent_workspace(self, agent_id: str) -> None:

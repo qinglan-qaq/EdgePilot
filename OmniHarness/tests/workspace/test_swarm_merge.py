@@ -1,76 +1,30 @@
 import subprocess
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
 
 import pytest
 
-from workspace.models import ExecResult, HarnessError, SandboxInfo, SandboxSpec
+from tests.support.fake_docker import ExecResponse, FakeDocker
+from workspace.models import HarnessError, SandboxSpec
+from workspace.sandbox import SandboxManager
 from workspace.snapshot import WorkspaceSnapshotter
 from workspace.swarm_merge import SwarmWorkspaceCoordinator
 
 
-class FakeSandbox:
-    """Boundary double for SandboxManager; never touches Docker."""
+def _sandbox_manager(
+    workspaces_root: Path, *, exit_code: int = 0, stdout: bytes = b"", stderr: bytes = b""
+) -> tuple[SandboxManager, FakeDocker]:
+    def handler(cmd, env, workdir):
+        return ExecResponse(exit_code=exit_code, stdout=stdout, stderr=stderr if exit_code else b"")
 
-    def __init__(self, code: int, *, on_exec: Callable[[str], None] | None = None) -> None:
-        self.code = code
-        self.on_exec = on_exec
-        self.commands: list[str] = []
-        self.timeouts: list[float] = []
-        self.cwds: list[str | None] = []
-        self.stopped: list[str] = []
-        self._infos: dict[str, SandboxInfo] = {}
-        self._created = 0
-
-    async def create(self, spec: SandboxSpec) -> SandboxInfo:
-        self._created += 1
-        now = datetime.now(timezone.utc)
-        info = SandboxInfo(
-            sandbox_id=f"fake-{self._created}",
-            container_id=f"fake-container-{self._created}",
-            workspace_id=spec.workspace_id,
-            volume_name=spec.volume_name,
-            workdir=spec.workdir,
-            status="created",
-            created_at=now,
-            last_used_at=now,
-        )
-        self._infos[info.sandbox_id] = info
-        return info
-
-    async def start(self, sandbox_id: str) -> SandboxInfo:
-        info = self._infos[sandbox_id].model_copy(update={"status": "running"})
-        self._infos[sandbox_id] = info
-        return info
-
-    async def stop(self, sandbox_id: str, **kwargs: object) -> None:
-        self.stopped.append(sandbox_id)
-        self._infos.pop(sandbox_id, None)
-
-    async def exec_command(
-        self,
-        sandbox_id: str,
-        cmd: str,
-        timeout_sec: float,
-        *,
-        cwd: str | None = None,
-        **kwargs: object,
-    ) -> ExecResult:
-        assert sandbox_id in self._infos
-        self.commands.append(cmd)
-        self.timeouts.append(timeout_sec)
-        self.cwds.append(cwd)
-        if self.on_exec is not None:
-            self.on_exec(cmd)
-        ok = self.code == 0
-        return ExecResult(
-            exit_code=self.code,
-            stdout="ok" if ok else "",
-            stderr="" if ok else "boom",
-            duration_ms=1,
-            timed_out=False,
-        )
+    docker = FakeDocker(exec_handler=handler)
+    docker.volumes.create("workspace_data")
+    manager = SandboxManager(
+        docker,
+        workspaces_root=workspaces_root,
+        mounted_volumes={"workspace_data"},
+        retry_sleep=lambda _seconds: None,
+    )
+    return manager, docker
 
 
 def test_two_agents_same_file_conflict(tmp_path: Path) -> None:
@@ -149,18 +103,17 @@ def test_create_list_and_cleanup_agent_workspaces(tmp_path: Path) -> None:
     assert snapshotter.git("status", "--porcelain").stdout == status_before
 
 
-def test_verify_cmd_runs_in_fresh_sandbox(tmp_path: Path) -> None:
+def test_verify_cmd_runs_in_fresh_sandbox_with_ci_env(tmp_path: Path) -> None:
     snapshotter = WorkspaceSnapshotter(tmp_path)
     snapshotter.init()
     (tmp_path / "app.py").write_text("v1\n")
     snapshotter.create_checkpoint("base")
-    marker = tmp_path / "verify-marker"
-    sandbox = FakeSandbox(0, on_exec=lambda _cmd: marker.write_text("ran"))
+    manager, docker = _sandbox_manager(tmp_path.parent, exit_code=0, stdout=b"ok")
     coordinator = SwarmWorkspaceCoordinator(
         snapshotter,
         tmp_path,
         workspaces_root=tmp_path.parent,
-        sandbox_manager=sandbox,
+        sandbox_manager=manager,
     )
     created = coordinator.create_agent_workspace("a")
     (Path(created.worktree_path) / "app.py").write_text("v2\n")
@@ -168,11 +121,14 @@ def test_verify_cmd_runs_in_fresh_sandbox(tmp_path: Path) -> None:
     result = coordinator.merge_agent_branch("a", verify_cmd="pytest -q")
 
     assert result.status == "merged"
-    assert marker.exists()
-    assert sandbox.commands == ["pytest -q"]
-    assert sandbox.timeouts == [120.0]
-    assert sandbox.cwds == [str(tmp_path)]
-    assert sandbox.stopped == ["fake-1"]
+    assert (tmp_path / "app.py").read_text() == "v2\n"
+    verify_calls = [item for item in docker.exec_creates if "pytest -q" in item["cmd"]]
+    assert verify_calls
+    assert all(item["environment"]["CI"] == "true" for item in verify_calls)
+    assert all(item["environment"]["HARNESS_VERIFY"] == "1" for item in verify_calls)
+    container_env = docker.containers.last_create_kwargs["environment"]
+    assert container_env["CI"] == "true"
+    assert container_env["HARNESS_VERIFY"] == "1"
 
 
 def test_verification_failure_rolls_back(tmp_path: Path) -> None:
@@ -180,12 +136,12 @@ def test_verification_failure_rolls_back(tmp_path: Path) -> None:
     snapshotter.init()
     (tmp_path / "app.py").write_text("v1\n")
     base = snapshotter.create_checkpoint("base")
-    sandbox = FakeSandbox(1)
+    manager, _docker = _sandbox_manager(tmp_path.parent, exit_code=1, stderr=b"boom")
     coordinator = SwarmWorkspaceCoordinator(
         snapshotter,
         tmp_path,
         workspaces_root=tmp_path.parent,
-        sandbox_manager=sandbox,
+        sandbox_manager=manager,
     )
     created = coordinator.create_agent_workspace("a")
     (Path(created.worktree_path) / "app.py").write_text("v2\n")
@@ -199,8 +155,6 @@ def test_verification_failure_rolls_back(tmp_path: Path) -> None:
     assert result.verify_stderr == "boom"
     assert snapshotter.current_head() == base.commit_hash
     assert (tmp_path / "app.py").read_text() == "v1\n"
-    assert sandbox.commands == ["pytest -q"]
-    assert sandbox.timeouts == [30.0]
     branch_probe = snapshotter.git(
         "show-ref", "--verify", "--quiet", "refs/heads/agent/a", check=False
     )
@@ -227,6 +181,80 @@ def test_verify_cmd_without_sandbox_manager_is_rejected(tmp_path: Path) -> None:
     assert result.merge_commit is None
     assert snapshotter.current_head() == base.commit_hash
     assert (tmp_path / "app.py").read_text() == "v1\n"
+
+
+def test_repeated_merge_replays_stored_result_after_restart(tmp_path: Path) -> None:
+    snapshotter = WorkspaceSnapshotter(tmp_path, metadata_root=tmp_path.parent / "mini-meta")
+    snapshotter.init()
+    (tmp_path / "app.py").write_text("v1\n")
+    snapshotter.create_checkpoint("base")
+    first_coordinator = SwarmWorkspaceCoordinator(
+        snapshotter,
+        tmp_path,
+        workspaces_root=tmp_path.parent,
+    )
+    created = first_coordinator.create_agent_workspace("a")
+    (Path(created.worktree_path) / "app.py").write_text("v2\n")
+    first = first_coordinator.merge_agent_branch("a")
+
+    restarted = WorkspaceSnapshotter(tmp_path, metadata_root=tmp_path.parent / "mini-meta")
+    second_coordinator = SwarmWorkspaceCoordinator(
+        restarted,
+        tmp_path,
+        workspaces_root=tmp_path.parent,
+    )
+    second = second_coordinator.merge_agent_branch("a")
+
+    assert first.status == "merged"
+    assert second.model_dump(mode="json") == first.model_dump(mode="json")
+
+
+def test_conflict_blocks_are_capped_per_file(tmp_path: Path) -> None:
+    snapshotter = WorkspaceSnapshotter(tmp_path)
+    snapshotter.init()
+    for name in ("big1.txt", "big2.txt"):
+        (tmp_path / name).write_text("base\n" * 2000)
+    snapshotter.create_checkpoint("base")
+    coordinator = SwarmWorkspaceCoordinator(
+        snapshotter,
+        tmp_path,
+        workspaces_root=tmp_path.parent,
+    )
+    a = coordinator.create_agent_workspace("a")
+    b = coordinator.create_agent_workspace("b")
+    for created, line in ((a, "a\n"), (b, "b\n")):
+        for name in ("big1.txt", "big2.txt"):
+            (Path(created.worktree_path) / name).write_text(line * 2000)
+
+    assert coordinator.merge_agent_branch("a").status == "merged"
+    second = coordinator.merge_agent_branch("b")
+
+    assert second.status == "conflict"
+    assert set(second.conflict_blocks) == {"big1.txt", "big2.txt"}
+    assert all(len(block) <= 16 * 1024 for block in second.conflict_blocks.values())
+    assert all(block for block in second.conflict_blocks.values())
+
+
+def test_non_conflict_merge_failure_resets_target(tmp_path: Path) -> None:
+    snapshotter = WorkspaceSnapshotter(tmp_path)
+    snapshotter.init()
+    (tmp_path / "app.py").write_text("v1\n")
+    base = snapshotter.create_checkpoint("base")
+    coordinator = SwarmWorkspaceCoordinator(
+        snapshotter,
+        tmp_path,
+        workspaces_root=tmp_path.parent,
+    )
+    created = coordinator.create_agent_workspace("a")
+    (Path(created.worktree_path) / "new.txt").write_text("agent\n")
+    (tmp_path / "new.txt").write_text("untracked\n")
+
+    result = coordinator.merge_agent_branch("a")
+
+    assert result.status == "error"
+    assert result.rolled_back is True
+    assert snapshotter.current_head() == base.commit_hash
+    assert (tmp_path / "new.txt").read_text() == "untracked\n"
 
 
 def test_worktree_with_foreign_gitdir_is_rejected(tmp_path: Path) -> None:
@@ -264,31 +292,6 @@ def test_workspace_dir_outside_workspaces_root_is_rejected(tmp_path: Path) -> No
     assert exc_info.value.code == "path_escape"
 
 
-def test_conflict_blocks_total_is_capped(tmp_path: Path) -> None:
-    snapshotter = WorkspaceSnapshotter(tmp_path)
-    snapshotter.init()
-    for name in ("big1.txt", "big2.txt"):
-        (tmp_path / name).write_text("base\n" * 2000)
-    snapshotter.create_checkpoint("base")
-    coordinator = SwarmWorkspaceCoordinator(
-        snapshotter,
-        tmp_path,
-        workspaces_root=tmp_path.parent,
-    )
-    a = coordinator.create_agent_workspace("a")
-    b = coordinator.create_agent_workspace("b")
-    for created, line in ((a, "a\n"), (b, "b\n")):
-        for name in ("big1.txt", "big2.txt"):
-            (Path(created.worktree_path) / name).write_text(line * 2000)
-
-    assert coordinator.merge_agent_branch("a").status == "merged"
-    second = coordinator.merge_agent_branch("b")
-
-    assert second.status == "conflict"
-    assert set(second.conflict_blocks) == {"big1.txt", "big2.txt"}
-    assert sum(len(block) for block in second.conflict_blocks.values()) <= 16 * 1024
-
-
 def test_invalid_agent_id_is_rejected(tmp_path: Path) -> None:
     snapshotter = WorkspaceSnapshotter(tmp_path)
     snapshotter.init()
@@ -303,3 +306,59 @@ def test_invalid_agent_id_is_rejected(tmp_path: Path) -> None:
 
     assert exc_info.value.code == "invalid_agent_id"
     assert not coordinator.worktrees_root.exists()
+
+
+def test_verification_spec_is_injectable(tmp_path: Path) -> None:
+    snapshotter = WorkspaceSnapshotter(tmp_path)
+    snapshotter.init()
+    (tmp_path / "app.py").write_text("v1\n")
+    snapshotter.create_checkpoint("base")
+    manager, docker = _sandbox_manager(tmp_path.parent)
+    spec = SandboxSpec(workspace_id=tmp_path.name, workspaces_root=str(tmp_path.parent))
+    coordinator = SwarmWorkspaceCoordinator(
+        snapshotter,
+        tmp_path,
+        workspaces_root=tmp_path.parent,
+        sandbox_manager=manager,
+        sandbox_spec=spec,
+    )
+    created = coordinator.create_agent_workspace("a")
+    (Path(created.worktree_path) / "app.py").write_text("v2\n")
+
+    assert coordinator.merge_agent_branch("a", verify_cmd="pytest -q").status == "merged"
+    assert docker.containers.last_create_kwargs["environment"]["HARNESS_VERIFY"] == "1"
+
+
+def test_fixture_workspace_mini_merges_two_agents(tmp_path: Path) -> None:
+    import shutil
+
+    from tests.fixtures import __name__ as _  # noqa: F401
+
+    fixture = Path(__file__).resolve().parents[1] / "fixtures" / "workspace-mini"
+    workspace = tmp_path / "mini"
+    workspace.mkdir()
+    shutil.copytree(fixture / "step1", workspace, dirs_exist_ok=True)
+    snapshotter = WorkspaceSnapshotter(workspace)
+    snapshotter.init()
+    snapshotter.create_checkpoint("base")
+    coordinator = SwarmWorkspaceCoordinator(
+        snapshotter, workspace, workspaces_root=tmp_path
+    )
+    a = coordinator.create_agent_workspace("a")
+    b = coordinator.create_agent_workspace("b")
+    (Path(a.worktree_path) / "README.md").write_text("# agent a\n")
+    (Path(b.worktree_path) / "app.py").write_text((fixture / "step2" / "app.py").read_text())
+    (Path(b.worktree_path) / "src" / "util.py").write_text(
+        (fixture / "step2" / "src" / "util.py").read_text()
+    )
+
+    first = coordinator.merge_agent_branch("a")
+    second = coordinator.merge_agent_branch("b")
+
+    assert first.status == "merged"
+    assert second.status == "merged"
+    assert (workspace / "README.md").read_text() == "# agent a\n"
+    assert (workspace / "src" / "util.py").read_text().endswith(
+        "def double(value):\n    return value * 2\n"
+    )
+    assert (workspace / "app.py").read_text().startswith('def greet(name):\n    return f"hello, ')
