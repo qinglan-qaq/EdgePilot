@@ -75,7 +75,8 @@ class SandboxSpec(BaseModel):
         worktrees_root = f"{base}/.harness_worktrees/{self.workspace_id}"
         if not self.workdir:
             self.workdir = root
-        workdir = _posix(self.workdir)
+        self.workdir = _posix(self.workdir)
+        workdir = self.workdir
         if "/../" in f"{workdir}/" or workdir.startswith("/../"):
             raise ValueError("workdir 不能包含 ..")
         allowed = (root, worktrees_root)
@@ -95,6 +96,8 @@ class SandboxSpec(BaseModel):
 
 
 class SandboxInfo(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     sandbox_id: str
     container_id: str
     workspace_id: str
@@ -106,6 +109,8 @@ class SandboxInfo(BaseModel):
 
 
 class ExecResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     exit_code: int
     stdout: str
     stderr: str
@@ -115,6 +120,8 @@ class ExecResult(BaseModel):
 
 
 class ReclaimReport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     scanned: int
     removed: list[str]
     errors: list[dict]
