@@ -1,0 +1,89 @@
+from __future__ import annotations
+
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+
+from filelock import FileLock
+from pydantic import BaseModel, ConfigDict, Field
+
+_EXCLUDE_PATTERNS = (
+    ".harness_git/\n.harness_logs/\n.harness_worktrees/\n"
+    "node_modules/\n.venv/\n__pycache__/\n*.pyc\ndist/\nbuild/\n"
+    ".pytest_cache/\n.mypy_cache/\n.ruff_cache/\n*.log\n.harness_sync.db*\n"
+)
+
+
+class Checkpoint(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    step_id: str
+    commit_hash: str
+    parent_hash: str | None
+    noop: bool
+    files_changed: int
+    insertions: int
+    deletions: int
+    created_at: datetime
+    metadata: dict = Field(default_factory=dict)
+
+
+class WorkspaceSnapshotter:
+    def __init__(self, workspace_dir: Path) -> None:
+        self.workspace_dir = Path(workspace_dir)
+        self.git_dir = self.workspace_dir / ".harness_git"
+        self.lock = FileLock(str(self.git_dir / "harness.lock"))
+
+    def _git(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", f"--git-dir={self.git_dir}", f"--work-tree={self.workspace_dir}", *args],
+            check=check,
+            capture_output=True,
+            text=True,
+        )
+
+    def init(self) -> str:
+        self.git_dir.mkdir(parents=True, exist_ok=True)
+        (self.git_dir / "info").mkdir(parents=True, exist_ok=True)
+        (self.git_dir / "info" / "exclude").write_text(_EXCLUDE_PATTERNS, encoding="utf-8")
+        with self.lock:
+            if not (self.git_dir / "HEAD").exists():
+                self._git("init")
+                self._git("config", "user.email", "harness@local")
+                self._git("config", "user.name", "OmniHarness")
+                self._git("add", "-A")
+                self._git("commit", "-m", "baseline", "--allow-empty")
+            return self.current_head()
+
+    def current_head(self) -> str:
+        return self._git("rev-parse", "HEAD").stdout.strip()
+
+    def create_checkpoint(self, step_id: str, metadata: dict | None = None) -> Checkpoint:
+        with self.lock:
+            self._git("add", "-A")
+            if self._git("diff", "--cached", "--quiet", check=False).returncode == 0:
+                return Checkpoint(
+                    step_id=step_id,
+                    commit_hash=self.current_head(),
+                    parent_hash=None,
+                    noop=True,
+                    files_changed=0,
+                    insertions=0,
+                    deletions=0,
+                    created_at=datetime.now(timezone.utc),
+                    metadata=metadata or {},
+                )
+            parent = self.current_head()
+            self._git("commit", "-m", f"checkpoint:{step_id}")
+            commit = self.current_head()
+            return Checkpoint(
+                step_id=step_id,
+                commit_hash=commit,
+                parent_hash=parent,
+                noop=False,
+                files_changed=0,
+                insertions=0,
+                deletions=0,
+                created_at=datetime.now(timezone.utc),
+                metadata=metadata or {},
+            )
