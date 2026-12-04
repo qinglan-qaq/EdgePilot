@@ -158,18 +158,26 @@ class SandboxManager:
                 detail={"cause": str(exc)},
             ) from exc
         info = self._info(sandbox_id)
+        self._map.pop(sandbox_id, None)
+        self._infos.pop(sandbox_id, None)
+        self._specs.pop(sandbox_id, None)
         if remove_volume:
             # The engine sees the named volume mounted at /data/workspaces, so the
             # host-side root maps to the same data. Delete only this workspace's
             # <workspace_id> subtree; never remove the shared named volume itself.
             root = self._root / info.workspace_id
-            if root.exists():
-                for child in sorted(root.rglob("*"), reverse=True):
-                    child.unlink() if child.is_file() else child.rmdir()
-                root.rmdir()
-        self._map.pop(sandbox_id, None)
-        self._infos.pop(sandbox_id, None)
-        self._specs.pop(sandbox_id, None)
+            try:
+                if root.exists():
+                    for child in sorted(root.rglob("*"), reverse=True):
+                        child.unlink() if child.is_file() else child.rmdir()
+                    root.rmdir()
+            except Exception as exc:
+                raise HarnessError(
+                    "sandbox_stop_failed",
+                    "workspace cleanup failed",
+                    retryable=True,
+                    detail={"cause": str(exc), "workspace_id": info.workspace_id},
+                ) from exc
 
     def _usage_bytes(self, workspace_id: str) -> int:
         roots = [self._root / workspace_id, self._root / ".harness_worktrees" / workspace_id]

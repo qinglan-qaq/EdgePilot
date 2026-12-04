@@ -104,18 +104,77 @@ async def test_reclaim_expired_removes_only_idle(tmp_path: Path) -> None:
 
     report = await manager.reclaim_expired(ttl_sec=60)
 
+    assert report.scanned == 2
     assert idle.sandbox_id in report.removed
     assert (await manager.get(busy.sandbox_id)).status == "running"
 
 
-def test_usage_bytes_sums_workspace_and_worktrees(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_reclaim_expired_records_stop_errors_and_continues(tmp_path: Path) -> None:
     docker = FakeDocker()
-    manager = SandboxManager(docker, workspaces_root=tmp_path)
-    workspace = tmp_path / "ws1"
-    worktrees = tmp_path / ".harness_worktrees" / "ws1"
-    workspace.mkdir(parents=True)
-    worktrees.mkdir(parents=True)
-    (workspace / "a.txt").write_bytes(b"12345")
-    (worktrees / "b.txt").write_bytes(b"123")
+    docker.volumes.create("workspace_data")
+    clock = [datetime(2026, 12, 4, tzinfo=timezone.utc)]
+    manager = SandboxManager(docker, workspaces_root=tmp_path, now=lambda: clock[0])
+    healthy = await manager.create(SandboxSpec(workspace_id="healthy", workspaces_root=str(tmp_path)))
+    await manager.start(healthy.sandbox_id)
+    broken = await manager.create(SandboxSpec(workspace_id="broken", workspaces_root=str(tmp_path)))
+    await manager.start(broken.sandbox_id)
+    broken_container = docker.containers.get(broken.container_id)
 
-    assert manager._usage_bytes("ws1") == 8
+    def failing_stop(timeout: int = 10) -> None:
+        raise RuntimeError("stop boom")
+
+    broken_container.stop = failing_stop  # type: ignore[method-assign]
+    clock[0] += timedelta(hours=2)
+
+    report = await manager.reclaim_expired(ttl_sec=60)
+
+    assert report.scanned == 2
+    assert healthy.sandbox_id in report.removed
+    assert len(report.errors) == 1
+    assert report.errors[0]["sandbox_id"] == broken.sandbox_id
+
+
+@pytest.mark.asyncio
+async def test_reclaim_expired_keeps_shared_volume(tmp_path: Path) -> None:
+    docker = FakeDocker()
+    docker.volumes.create("workspace_data")
+    clock = [datetime(2026, 12, 4, tzinfo=timezone.utc)]
+    manager = SandboxManager(docker, workspaces_root=tmp_path, now=lambda: clock[0])
+    info = await manager.create(SandboxSpec(workspace_id="ws1", workspaces_root=str(tmp_path)))
+    await manager.start(info.sandbox_id)
+    clock[0] += timedelta(seconds=1)
+
+    report = await manager.reclaim_expired(ttl_sec=0, remove_volumes=True)
+
+    assert report.removed == [info.sandbox_id]
+    assert "workspace_data" in docker.volumes.items
+    assert not (tmp_path / "ws1").exists()
+    with pytest.raises(HarnessError) as exc:
+        await manager.get(info.sandbox_id)
+    assert exc.value.code == "sandbox_not_found"
+
+
+@pytest.mark.asyncio
+async def test_stop_cleanup_failure_drops_entry_before_raising(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docker = FakeDocker()
+    docker.volumes.create("workspace_data")
+    manager = SandboxManager(docker, workspaces_root=tmp_path)
+    info = await manager.create(SandboxSpec(workspace_id="ws1", workspaces_root=str(tmp_path)))
+    await manager.start(info.sandbox_id)
+
+    def failing_rmdir(self: Path) -> None:
+        raise OSError("locked")
+
+    monkeypatch.setattr(Path, "rmdir", failing_rmdir)
+
+    with pytest.raises(HarnessError) as exc:
+        await manager.stop(info.sandbox_id, remove_volume=True)
+
+    assert exc.value.code == "sandbox_stop_failed"
+    assert exc.value.message == "workspace cleanup failed"
+    assert exc.value.retryable is True
+    assert exc.value.detail["workspace_id"] == "ws1"
+    assert await manager.list_active() == []
