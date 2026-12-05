@@ -3194,17 +3194,82 @@ class HarnessRuntime:
         if self.tracer is None:
             yield None
             return
-        manager = self.tracer.span(
-            trace_id,
-            span_type,
-            name,
-            parent_span_id=parent_span_id,
-            input=input,
-        )
-        if inspect.isawaitable(manager):
-            manager = await manager
-        async with manager as handle:
+        has_trace = getattr(self.tracer, "has_trace", None)
+        if callable(has_trace):
+            try:
+                trace_open = bool(has_trace(trace_id))
+            except Exception as exc:
+                logger.warning(
+                    "trace_recorder_error: has_trace failed for trace %s: %s",
+                    trace_id,
+                    exc,
+                )
+                trace_open = False
+            if not trace_open:
+                logger.warning(
+                    "trace_recorder_error: trace %s is not open; span %s skipped",
+                    trace_id,
+                    name,
+                )
+                yield None
+                return
+
+        try:
+            manager = self.tracer.span(
+                trace_id,
+                span_type,
+                name,
+                parent_span_id=parent_span_id,
+                input=input,
+            )
+            if inspect.isawaitable(manager):
+                manager = await manager
+            handle = await manager.__aenter__()
+        except (KeyError, RuntimeError) as exc:
+            logger.warning(
+                "trace_recorder_error: recorder rejected span %s for trace %s: %s",
+                name,
+                trace_id,
+                exc,
+            )
+            yield None
+            return
+        except Exception as exc:
+            logger.warning(
+                "trace_recorder_error: recorder span entry failed for %s: %s",
+                trace_id,
+                exc,
+            )
+            yield None
+            return
+
+        body_error: BaseException | None = None
+        try:
             yield handle
+        except BaseException as exc:
+            body_error = exc
+            raise
+        finally:
+            try:
+                if body_error is None:
+                    await manager.__aexit__(None, None, None)
+                else:
+                    await manager.__aexit__(
+                        type(body_error),
+                        body_error,
+                        body_error.__traceback__,
+                    )
+            except asyncio.CancelledError:
+                # Preserve the caller's original cancellation.  A recorder
+                # exit cancellation must not replace a body error.
+                if body_error is None:
+                    raise
+            except Exception as exc:
+                logger.warning(
+                    "trace_recorder_error: recorder span exit failed for %s: %s",
+                    trace_id,
+                    exc,
+                )
 
     def _result(
         self,

@@ -627,7 +627,11 @@ async def test_redacts_secrets_in_span_input(tmp_path: Path) -> None:
     bearer = "Bearer bearer-SECRET-token"
     large = (
         f'context {secret} then {bearer} password=hunter2 '
-        f'{{"api_key": "plainsecret"}} ' + "z" * 200
+        f'{{"api_key": "plainsecret"}} x_api_key=ARTIFACT_ALPHA '
+        f"myapikey=ARTIFACT_BRAVO tokenValue=ARTIFACT_CHARLIE "
+        f"secretValue=ARTIFACT_DELTA refreshToken=ARTIFACT_ECHO "
+        f"idToken=ARTIFACT_FOXTROT authorizationHeader=ARTIFACT_GOLF "
+        f"max_tokens=100 " + "z" * 200
     )
 
     async with recorder.span(
@@ -667,6 +671,17 @@ async def test_redacts_secrets_in_span_input(tmp_path: Path) -> None:
     assert "bearer" not in artifact_text.lower()
     assert "hunter2" not in artifact_text
     assert "plainsecret" not in artifact_text
+    for value in (
+        "ARTIFACT_ALPHA",
+        "ARTIFACT_BRAVO",
+        "ARTIFACT_CHARLIE",
+        "ARTIFACT_DELTA",
+        "ARTIFACT_ECHO",
+        "ARTIFACT_FOXTROT",
+        "ARTIFACT_GOLF",
+    ):
+        assert value not in artifact_text
+    assert "max_tokens=100" in artifact_text
 
 
 async def test_record_event_payload_is_redacted(tmp_path: Path) -> None:
@@ -810,6 +825,312 @@ async def test_recorder_failure_does_not_block_runtime(
                 await recorder.close(trace_id, "COMPLETED", None)
             except TraceRecorderError:
                 pass
+
+        assert result.status == RunState.COMPLETED
+        assert "trace_recorder_error" in caplog.text
+    finally:
+        store.close()
+
+
+# -- Review fix wave: camelCase keys, async artifacts, drops, flush ----------
+
+
+def test_redact_camel_case_and_plural_sensitive_keys() -> None:
+    source = {
+        "accessToken": "a",
+        "refreshToken": "b",
+        "idToken": "c",
+        "clientSecret": "d",
+        "apiSecret": "e",
+        "userPassword": "f",
+        "sessionCookie": "g",
+        "tokenValue": "h",
+        "tokens": "i",
+        "accessTokens": "j",
+        "max_tokens": 1,
+        "prompt_tokens": 2,
+        "completion_tokens": 3,
+        "total_tokens": 4,
+        "token_usage": 5,
+    }
+
+    result = redact(source)
+
+    for key in (
+        "accessToken",
+        "refreshToken",
+        "idToken",
+        "clientSecret",
+        "apiSecret",
+        "userPassword",
+        "sessionCookie",
+        "tokenValue",
+        "tokens",
+        "accessTokens",
+    ):
+        assert result[key] == "[REDACTED]"
+    for key in (
+        "max_tokens",
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "token_usage",
+    ):
+        assert result[key] == source[key]
+
+
+def test_redacts_embedded_identifier_key_values() -> None:
+    text = (
+        "x_api_key=ALPHA myapikey=BRAVO tokenValue=CHARLIE "
+        "secretValue=DELTA refreshToken=ECHO idToken=FOXTROT "
+        "authorizationHeader=GOLF accessToken=HOTEL clientSecret=INDIA "
+        'api_key="quoted secret" max_tokens=100'
+    )
+
+    result = redact(text)
+
+    for value in (
+        "ALPHA",
+        "BRAVO",
+        "CHARLIE",
+        "DELTA",
+        "ECHO",
+        "FOXTROT",
+        "GOLF",
+        "HOTEL",
+        "INDIA",
+        "quoted secret",
+    ):
+        assert value not in result
+    assert "max_tokens=100" in result
+    assert 'api_key="[REDACTED]"' in result
+
+
+async def test_span_attributes_are_redacted_and_artifacted(
+    tmp_path: Path,
+) -> None:
+    recorder = TraceRecorder(tmp_path, artifact_threshold_bytes=64)
+    trace_id = await recorder.start_trace("run-1", "ws", "base")
+    secret = "sk-live-ATTRSECRET"
+    large = f"attributes {secret} " + "a" * 300
+
+    async with recorder.span(trace_id, "TOOL_EXEC", "attrs") as span:
+        span.attributes = {
+            "api_key": secret,
+            "large": large,
+            "phase": "tool",
+        }
+
+    await recorder.close(trace_id, "COMPLETED", "base")
+
+    attributes = _read_spans(tmp_path, trace_id)[0]["attributes"]
+    assert attributes["api_key"] == "[REDACTED]"
+    assert attributes["phase"] == "tool"
+    marker = attributes["large"]
+    assert marker["artifact"].startswith("artifacts/")
+    artifact_text = (
+        tmp_path / trace_id / marker["artifact"]
+    ).read_text(encoding="utf-8")
+    assert secret not in artifact_text
+
+
+async def test_large_artifact_processing_does_not_block_event_loop(
+    tmp_path: Path,
+) -> None:
+    recorder = TraceRecorder(tmp_path, artifact_threshold_bytes=32)
+    trace_id = await recorder.start_trace("run-1", "ws", "base")
+    span_exited = [False]
+    observed: list[bool] = []
+
+    async def ticker() -> None:
+        observed.append(span_exited[0])
+
+    async def run_span() -> None:
+        async with recorder.span(
+            trace_id,
+            "TOOL_EXEC",
+            "big",
+            input={"large": "x" * 200_000},
+        ):
+            ticker_task = asyncio.create_task(ticker())
+        span_exited[0] = True
+        await ticker_task
+
+    await run_span()
+    await recorder.close(trace_id, "COMPLETED", "base")
+
+    # The ticker must have run while the span was still finishing its
+    # artifact write, not only after the context manager returned.
+    assert observed == [False]
+
+
+async def test_pending_budget_drop_fails_close_and_reports_manifest(
+    tmp_path: Path,
+) -> None:
+    recorder = TraceRecorder(tmp_path, max_pending_bytes=10)
+    trace_id = await recorder.start_trace("run-1", "ws", "base")
+
+    async with recorder.span(trace_id, "TOOL_EXEC", "dropped"):
+        pass
+
+    with pytest.raises(TraceRecorderError, match="dropped"):
+        await recorder.close(trace_id, "COMPLETED", "base")
+
+    manifest = _read_manifest(tmp_path, trace_id)
+    assert manifest["dropped_spans"] == 1
+
+
+async def test_serialization_drop_fails_close_and_reports_manifest(
+    tmp_path: Path,
+) -> None:
+    recorder = TraceRecorder(tmp_path)
+    trace_id = await recorder.start_trace("run-1", "ws", "base")
+
+    async with recorder.span(
+        trace_id, "TOOL_EXEC", "unserializable", input={"obj": object()}
+    ):
+        pass
+
+    with pytest.raises(TraceRecorderError, match="dropped"):
+        await recorder.close(trace_id, "COMPLETED", "base")
+
+    manifest = _read_manifest(tmp_path, trace_id)
+    assert manifest["dropped_spans"] == 1
+
+
+async def test_backpressure_guards_non_dict_attributes(
+    tmp_path: Path,
+) -> None:
+    recorder = TraceRecorder(tmp_path, max_pending_bytes=10)
+    trace_id = await recorder.start_trace("run-1", "ws", "base")
+
+    async with recorder.span(trace_id, "TOOL_EXEC", "attrs") as span:
+        span.attributes = ["not-a-dict"]  # type: ignore[assignment]
+
+    with pytest.raises(TraceRecorderError):
+        await recorder.close(trace_id, "COMPLETED", "base")
+
+
+async def test_transient_flush_failure_does_not_duplicate_spans(
+    tmp_path: Path,
+) -> None:
+    class _TransientFlushStream:
+        def __init__(self, raw) -> None:
+            self._raw = raw
+            self._fail_next = True
+
+        def write(self, data: str) -> int:
+            return self._raw.write(data)
+
+        def flush(self) -> None:
+            if self._fail_next:
+                self._fail_next = False
+                raise OSError("injected transient flush failure")
+            self._raw.flush()
+
+        def close(self) -> None:
+            self._raw.close()
+
+    def file_factory(path: Path) -> _TransientFlushStream:
+        return _TransientFlushStream(path.open("a", encoding="utf-8"))
+
+    recorder = TraceRecorder(
+        tmp_path,
+        batch_size=1,
+        flush_interval_ms=60_000,
+        file_factory=file_factory,
+    )
+    trace_id = await recorder.start_trace("run-1", "ws", "base")
+
+    async with recorder.span(trace_id, "STATE_TRANSITION", "one"):
+        pass
+    with pytest.raises(TraceRecorderError):
+        await asyncio.wait_for(recorder.flush(), timeout=2)
+
+    async with recorder.span(trace_id, "STATE_TRANSITION", "two"):
+        pass
+    with pytest.raises(TraceRecorderError, match="dropped") as excinfo:
+        await asyncio.wait_for(
+            recorder.close(trace_id, "COMPLETED", "base"), timeout=2
+        )
+
+    names = [span["name"] for span in _read_spans(tmp_path, trace_id)]
+    assert "one" in names
+    assert len(names) == len(set(names))
+    assert _read_manifest(tmp_path, trace_id)["dropped_spans"] >= 1
+    assert "spans dropped" in str(excinfo.value)
+
+
+async def test_start_trace_wraps_filesystem_failures(tmp_path: Path) -> None:
+    root = tmp_path / "not-a-directory"
+    root.write_text("x", encoding="utf-8")
+    recorder = TraceRecorder(root)
+
+    with pytest.raises(TraceRecorderError):
+        await recorder.start_trace("run-1", "ws", "base")
+
+
+def test_eval_package_exports_redact_and_has_trace() -> None:
+    import eval as eval_package
+
+    assert eval_package.redact is redact
+    assert hasattr(eval_package.TraceRecorder, "has_trace")
+
+
+async def test_runtime_survives_unknown_trace_id(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    recorder = TraceRecorder(tmp_path)
+    store = SQLiteStateStore(tmp_path / "state.db")
+    try:
+        runtime = HarnessRuntime(
+            store=store,
+            llm=ScriptedLLM([LLMResponse(content="done")]),
+            tools=FakeTools(),
+            workspace=object(),
+            sandbox=object(),
+            tracer=recorder,
+        )
+
+        with caplog.at_level(logging.WARNING):
+            result = await runtime.start(
+                {"goal": "no trace"}, trace_id="missing-trace"
+            )
+
+        assert result.status == RunState.COMPLETED
+        assert "trace_recorder_error" in caplog.text
+        with pytest.raises(KeyError):
+            async with recorder.span(
+                "missing-trace", "TOOL_EXEC", "direct"
+            ):
+                pass
+    finally:
+        store.close()
+
+
+async def test_runtime_survives_closed_trace_id(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    recorder = TraceRecorder(tmp_path)
+    trace_id = await recorder.start_trace("run-1", "ws", "base")
+    await recorder.close(trace_id, "COMPLETED", "base")
+    store = SQLiteStateStore(tmp_path / "state.db")
+    try:
+        runtime = HarnessRuntime(
+            store=store,
+            llm=ScriptedLLM([LLMResponse(content="done")]),
+            tools=FakeTools(),
+            workspace=object(),
+            sandbox=object(),
+            tracer=recorder,
+        )
+
+        with caplog.at_level(logging.WARNING):
+            result = await runtime.start(
+                {"goal": "closed trace"},
+                run_id="run-closed",
+                trace_id=trace_id,
+            )
 
         assert result.status == RunState.COMPLETED
         assert "trace_recorder_error" in caplog.text
