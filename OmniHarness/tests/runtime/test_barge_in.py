@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import suppress
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -23,7 +24,8 @@ from runtime.barge_in import (
 from runtime.engine import HarnessRuntime
 from runtime.models import LLMResponse, RunState, ToolResult, ToolSpec
 from runtime.state_store import SQLiteStateStore
-from tests.runtime.support import FakeTools, ScriptedLLM
+from tests.runtime.support import FakeTracer, FakeTools, ScriptedLLM
+from workspace.snapshot import WorkspaceSnapshotter
 
 
 @pytest.fixture
@@ -60,8 +62,11 @@ class FakeWorkspace:
         self.checkpoints: list[str] = []
         self.branch_created: str | None = None
         self.branch_commit: str | None = None
+        self.branches: list[tuple[str, str]] = []
         self.rolled_back_to: str | None = None
         self.rollback_head: str | None = None
+        self.rollback_calls: list[str] = []
+        self.fail_branch = False
 
     def current_head(self) -> str:
         return self.head
@@ -75,12 +80,16 @@ class FakeWorkspace:
         return step_id in self.checkpoints
 
     def create_branch(self, name: str, commit: str) -> str:
+        if self.fail_branch:
+            raise RuntimeError("branch backend unavailable")
         self.branch_created = name
         self.branch_commit = commit
+        self.branches.append((name, commit))
         return commit
 
     def rollback_to_step(self, step_id: str) -> None:
         self.rolled_back_to = step_id
+        self.rollback_calls.append(step_id)
         self.head = f"checkpoint-{step_id}"
         self.rollback_head = self.head
 
@@ -132,13 +141,14 @@ class BlockingTools(FakeTools):
         self.calls = 0
         self.cancelled = 0
         self.blocked = asyncio.Event()
+        self.gate = asyncio.Event()
 
     async def execute(self, name: str, args: dict, ctx):
         self.calls += 1
         if self.calls == self.block_at:
             self.blocked.set()
             try:
-                await asyncio.sleep(3600)
+                await self.gate.wait()
             except asyncio.CancelledError:
                 self.cancelled += 1
                 raise
@@ -169,7 +179,9 @@ SIDE_EFFECT_SPECS = [
 ]
 
 
-def make_runtime(store, llm, tools, workspace, sandbox) -> HarnessRuntime:
+def make_runtime(
+    store, llm, tools, workspace, sandbox, **kwargs
+) -> HarnessRuntime:
     return HarnessRuntime(
         store=store,
         llm=llm,
@@ -177,6 +189,7 @@ def make_runtime(store, llm, tools, workspace, sandbox) -> HarnessRuntime:
         workspace=workspace,
         sandbox=sandbox,
         tool_specs=SIDE_EFFECT_SPECS,
+        **kwargs,
     )
 
 
@@ -223,7 +236,7 @@ async def test_barge_in_rewind(store: SQLiteStateStore) -> None:
     assert len(requested) == 1
     assert len(applied) == 1
     assert applied[0]["payload"]["mode"] == InterruptMode.REWIND_AND_BRANCH.value
-    assert applied[0]["payload"]["stale_tool_results"] == 0
+    assert applied[0]["payload"]["stale_tool_results"] == 1
     assert applied[0]["payload"]["ignored_target_step_id"] is False
     assert not events_of(store, run_id, "INTERRUPT_REJECTED")
     # The cancelled third tool never produced a settled (non-stale) result.
@@ -322,7 +335,10 @@ async def test_stale_tool_result_is_discarded(store: SQLiteStateStore) -> None:
     ]
     assert len(stale) == 1
     assert stale[0]["payload"]["step_id"] == "step-1"
-    assert stale[0]["payload"]["result"] == {"late": "discard-me"}
+    assert stale[0]["payload"]["ok"] is False
+    assert stale[0]["payload"]["error_code"] == "interrupted"
+    assert stale[0]["payload"]["discarded"] is True
+    assert stale[0]["payload"]["late_result"] == {"late": "discard-me"}
 
     applied = events_of(store, run_id, "INTERRUPT_APPLIED")[0]["payload"]
     assert applied["stale_tool_results"] >= 1
@@ -360,17 +376,30 @@ async def test_rewind_rejects_missing_checkpoint(store: SQLiteStateStore) -> Non
     )
     result = await task
 
-    assert result.status == RunState.COMPLETED
+    # A rejected rewind is not silently turned into APPEND: the run is parked
+    # for a human and the approximately-queued LLM response is never consumed.
+    assert result.status == RunState.WAITING_APPROVAL
+    assert await runtime.status(run_id) == RunState.WAITING_APPROVAL
     rejected = events_of(store, run_id, "INTERRUPT_REJECTED")
     assert len(rejected) == 1
     assert rejected[0]["payload"]["reason"] == "checkpoint_not_found"
     assert rejected[0]["payload"]["target_step_id"] == "step-404"
     assert workspace.branch_created is None
     assert workspace.rolled_back_to is None
+    assert llm.calls == 1
+    snapshot = store.load_latest_snapshot(run_id)
+    assert snapshot is not None
+    assert not any(
+        message.get("role") == "user"
+        and "从第 9 步重来" in str(message.get("content"))
+        for message in snapshot["messages"]
+    )
 
     applied = events_of(store, run_id, "INTERRUPT_APPLIED")[0]["payload"]
     assert applied["rejected"] is True
-    assert applied["fallback"] == InterruptMode.APPEND_CONSTRAINT.value
+    assert applied["waiting_approval"] is True
+    assert applied["rejection_reason"] == "checkpoint_not_found"
+    assert "fallback" not in applied
 
 
 @pytest.mark.asyncio
@@ -496,3 +525,523 @@ async def test_interrupt_while_planning_skips_tool_rollback(
     applied = events_of(store, run_id, "INTERRUPT_APPLIED")[0]["payload"]
     assert applied["interrupted_kind"] == "llm"
     assert applied["stale_tool_results"] == 0
+
+
+def assert_balanced_tool_history(messages: list[dict]) -> None:
+    """Every assistant tool_call id has exactly one matching tool message."""
+    call_ids: list[str] = []
+    for message in messages:
+        if message.get("role") == "assistant":
+            for call in message.get("tool_calls") or []:
+                call_ids.append(call["id"])
+    tool_ids = [
+        message.get("tool_call_id")
+        for message in messages
+        if message.get("role") == "tool"
+    ]
+    assert sorted(call_ids) == sorted(tool_id for tool_id in tool_ids if tool_id)
+    assert len(call_ids) == len(set(call_ids)) == len(tool_ids)
+
+
+@pytest.mark.asyncio
+async def test_interrupt_after_completed_is_rejected_without_events(
+    store: SQLiteStateStore,
+) -> None:
+    """An already-terminal run returns a structured rejection and writes nothing."""
+    runtime = make_runtime(
+        store,
+        ScriptedLLM([LLMResponse(content="done")]),
+        FakeTools(),
+        FakeWorkspace(),
+        FakeSandbox(),
+    )
+    completed = await runtime.start({"goal": "already done"}, run_id="run-done")
+    assert completed.status == RunState.COMPLETED
+    before = store.load_events("run-done")
+    controller = DuplexInterruptController(runtime)
+
+    outcome = await controller.interrupt(
+        "run-done",
+        InterruptRequest(instruction="too late", mode=InterruptMode.APPEND_CONSTRAINT),
+    )
+
+    assert outcome["status"] == "rejected"
+    assert outcome["reason"] == "run_terminal"
+    assert outcome["appended"] is False
+    assert store.load_events("run-done") == before
+    assert not events_of(store, "run-done", "INTERRUPT_REQUESTED")
+    assert not events_of(store, "run-done", "INTERRUPT_REJECTED")
+
+
+@pytest.mark.asyncio
+async def test_interrupt_after_concurrent_finish_is_rejected(
+    store: SQLiteStateStore,
+) -> None:
+    """A run finished by another task yields rejected(run_terminal), not run_terminal error."""
+    workspace = FakeWorkspace()
+    sandbox = FakeSandbox()
+    tools = BlockingTools(block_at=1)
+    llm = ScriptedLLM([tool_response("step-1")])
+    runtime = make_runtime(store, llm, tools, workspace, sandbox)
+    controller = DuplexInterruptController(runtime)
+    run_id = "run-concurrent-finish"
+
+    task = asyncio.create_task(
+        runtime.start({"goal": "finish", "sandbox_id": "sb-cf"}, run_id=run_id)
+    )
+    await wait_for(tools.blocked.is_set)
+    await runtime.cancel(run_id)
+    tools.gate.set()
+    result = await task
+    assert result.status == RunState.FAILED
+    before = store.load_events(run_id)
+
+    outcome = await controller.interrupt(
+        run_id,
+        InterruptRequest(instruction="after finish", mode=InterruptMode.APPEND_CONSTRAINT),
+    )
+
+    assert outcome["status"] == "rejected"
+    assert outcome["reason"] == "run_terminal"
+    assert store.load_events(run_id) == before
+    assert store.load_events(run_id)[-1]["type"] == "RUN_FINISHED"
+
+
+@pytest.mark.asyncio
+async def test_interrupt_running_tool_balances_tool_history(
+    store: SQLiteStateStore,
+) -> None:
+    """Interrupting a tool settles it with one synthetic tool message."""
+    workspace = FakeWorkspace()
+    sandbox = FakeSandbox()
+    tools = BlockingTools(block_at=1)
+    llm = ScriptedLLM([tool_response("step-1"), LLMResponse(content="done")])
+    runtime = make_runtime(store, llm, tools, workspace, sandbox)
+    controller = DuplexInterruptController(runtime)
+    run_id = "run-balanced"
+
+    task = asyncio.create_task(
+        runtime.start({"goal": "balance", "sandbox_id": "sb-b"}, run_id=run_id)
+    )
+    await wait_for(tools.blocked.is_set)
+
+    await controller.interrupt(
+        run_id,
+        InterruptRequest(instruction="keep going", mode=InterruptMode.APPEND_CONSTRAINT),
+    )
+    result = await task
+
+    assert result.status == RunState.COMPLETED
+    assert result.tool_calls == 0
+    snapshot = store.load_latest_snapshot(run_id)
+    assert snapshot is not None
+    assert snapshot["tool_calls"] == 0
+    assert_balanced_tool_history(snapshot["messages"])
+    tool_messages = [
+        message for message in snapshot["messages"] if message.get("role") == "tool"
+    ]
+    assert tool_messages[0]["content"] == "interrupted"
+    assert snapshot["messages"][-1]["role"] == "tool" or any(
+        message.get("role") == "user" and "keep going" in message.get("content", "")
+        for message in snapshot["messages"]
+    )
+    stale = [
+        event["payload"]
+        for event in events_of(store, run_id, "TOOL_RESULT")
+        if event["payload"].get("stale")
+    ]
+    assert len(stale) == 1
+    assert stale[0]["error_code"] == "interrupted"
+    transitions = [
+        event["payload"]
+        for event in events_of(store, run_id, "STATE_CHANGED")
+    ]
+    assert {
+        "from": RunState.EXECUTING_TOOL.value,
+        "to": RunState.INTERRUPTED.value,
+    } in transitions
+    assert {
+        "from": RunState.INTERRUPTED.value,
+        "to": RunState.PLANNING.value,
+    } in transitions
+
+
+@pytest.mark.asyncio
+async def test_interrupt_settles_every_call_in_assistant_turn(
+    store: SQLiteStateStore,
+) -> None:
+    """All tool_calls in the interrupted assistant turn get one tool message each."""
+    workspace = FakeWorkspace()
+    tools = BlockingTools(block_at=1)
+    llm = ScriptedLLM(
+        [
+            LLMResponse(
+                tool_calls=[
+                    {"id": "step-1", "name": "write", "arguments": {"i": 1}},
+                    {"id": "step-2", "name": "write", "arguments": {"i": 2}},
+                ]
+            ),
+            LLMResponse(content="done"),
+        ]
+    )
+    runtime = make_runtime(store, llm, tools, workspace, FakeSandbox())
+    controller = DuplexInterruptController(runtime)
+    run_id = "run-multi-call"
+    task = asyncio.create_task(
+        runtime.start({"goal": "multi", "sandbox_id": "sb-m"}, run_id=run_id)
+    )
+    await wait_for(tools.blocked.is_set)
+    await controller.interrupt(
+        run_id,
+        InterruptRequest(instruction="stop here", mode=InterruptMode.APPEND_CONSTRAINT),
+    )
+    result = await task
+
+    assert result.status == RunState.COMPLETED
+    assert result.tool_calls == 0
+    snapshot = store.load_latest_snapshot(run_id)
+    assert snapshot is not None
+    assert_balanced_tool_history(snapshot["messages"])
+    tool_ids = [
+        message["tool_call_id"]
+        for message in snapshot["messages"]
+        if message.get("role") == "tool"
+    ]
+    assert sorted(tool_ids) == ["step-1", "step-2"]
+    stale = [
+        event["payload"]
+        for event in events_of(store, run_id, "TOOL_RESULT")
+        if event["payload"].get("stale")
+    ]
+    assert sorted(payload["step_id"] for payload in stale) == [
+        "step-1",
+        "step-2",
+    ]
+    applied = events_of(store, run_id, "INTERRUPT_APPLIED")[0]["payload"]
+    assert applied["stale_tool_results"] == 2
+
+
+@pytest.mark.asyncio
+async def test_rewind_is_event_sourced_and_resumes_after_restart(
+    store: SQLiteStateStore,
+) -> None:
+    """REWIND persists restored state; a fresh runtime resumes from the checkpoint."""
+    workspace = FakeWorkspace()
+    sandbox = FakeSandbox()
+    tools = BlockingTools(block_at=3)
+    llm = GatedLLM(
+        [
+            tool_response("step-1"),
+            tool_response("step-2"),
+            tool_response("step-3"),
+            LLMResponse(content="first-final"),
+        ],
+        gate_on_call=4,
+    )
+    runtime = make_runtime(store, llm, tools, workspace, sandbox)
+    controller = DuplexInterruptController(runtime)
+    run_id = "run-rewind-restart"
+
+    task = asyncio.create_task(
+        runtime.start({"goal": "restart", "sandbox_id": "sb-r"}, run_id=run_id)
+    )
+    await wait_for(tools.blocked.is_set)
+    await controller.interrupt(
+        run_id,
+        InterruptRequest(
+            instruction="重来",
+            mode=InterruptMode.REWIND_AND_BRANCH,
+            target_step_id="step-2",
+        ),
+    )
+    # The loop is now replanning from the checkpoint; kill the process here.
+    await wait_for(llm.entered.is_set)
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
+
+    rewind_events = events_of(store, run_id, "REWIND")
+    assert len(rewind_events) == 1
+    rewind_payload = rewind_events[0]["payload"]
+    assert rewind_payload["target_step_id"] == "step-2"
+    assert rewind_payload["step"] == 1
+    assert rewind_payload["checkpoint_order"] == ["step-1", "step-2"]
+    restored = json.dumps(rewind_payload["messages"], ensure_ascii=False)
+    assert "step-1" in restored
+    assert "step-2" not in restored
+    assert "step-3" not in restored
+
+    fresh_llm = GatedLLM([LLMResponse(content="resumed")], gate_on_call=99)
+    fresh = make_runtime(
+        store, fresh_llm, FakeTools(), workspace, FakeSandbox()
+    )
+    resumed = await fresh.resume(run_id)
+
+    assert resumed.status == RunState.COMPLETED
+    assert resumed.final_output == "resumed"
+    assert await fresh.status(run_id) == RunState.COMPLETED
+    first_messages = json.dumps(fresh_llm.seen_messages[0], ensure_ascii=False)
+    assert "step-1" in first_messages
+    assert "step-2" not in first_messages
+    assert "step-3" not in first_messages
+
+
+@pytest.mark.asyncio
+async def test_rewind_apply_error_is_rejected_and_parked(
+    store: SQLiteStateStore,
+) -> None:
+    """A branch backend error rejects the interrupt and resolves the loop."""
+    workspace = FakeWorkspace()
+    workspace.fail_branch = True
+    sandbox = FakeSandbox()
+    tools = BlockingTools(block_at=1)
+    llm = ScriptedLLM([tool_response("step-1"), LLMResponse(content="done")])
+    runtime = make_runtime(store, llm, tools, workspace, sandbox)
+    controller = DuplexInterruptController(runtime)
+    run_id = "run-apply-error"
+
+    task = asyncio.create_task(
+        runtime.start({"goal": "error", "sandbox_id": "sb-e"}, run_id=run_id)
+    )
+    await wait_for(tools.blocked.is_set)
+    outcome = await controller.interrupt(
+        run_id,
+        InterruptRequest(
+            instruction="重来",
+            mode=InterruptMode.REWIND_AND_BRANCH,
+            target_step_id="step-1",
+        ),
+    )
+    result = await task
+
+    assert outcome["status"] == "rejected"
+    assert outcome["reason"] == "interrupt_failed"
+    assert result.status == RunState.WAITING_APPROVAL
+    assert await runtime.status(run_id) == RunState.WAITING_APPROVAL
+    rejected = events_of(store, run_id, "INTERRUPT_REJECTED")
+    assert len(rejected) == 1
+    assert rejected[0]["payload"]["reason"] == "interrupt_failed"
+    applied = events_of(store, run_id, "INTERRUPT_APPLIED")[0]["payload"]
+    assert applied["rejected"] is True
+    assert applied["waiting_approval"] is True
+    assert workspace.branch_created is None
+
+
+@pytest.mark.asyncio
+async def test_rewind_branching_unavailable_fails_loudly(
+    store: SQLiteStateStore,
+) -> None:
+    """A workspace without create_branch is rejected, never silently skipped."""
+    class NoBranchWorkspace(FakeWorkspace):
+        create_branch = None  # type: ignore[assignment]
+
+    workspace = NoBranchWorkspace()
+    runtime = make_runtime(
+        store,
+        ScriptedLLM([tool_response("step-1"), LLMResponse(content="done")]),
+        BlockingTools(block_at=1),
+        workspace,
+        FakeSandbox(),
+    )
+    controller = DuplexInterruptController(runtime)
+    run_id = "run-no-branch"
+    task = asyncio.create_task(
+        runtime.start({"goal": "no branch", "sandbox_id": "sb-n"}, run_id=run_id)
+    )
+    tools = runtime.tools
+    await wait_for(tools.blocked.is_set)
+    outcome = await controller.interrupt(
+        run_id,
+        InterruptRequest(
+            instruction="回滚",
+            mode=InterruptMode.REWIND_AND_BRANCH,
+            target_step_id="step-1",
+        ),
+    )
+    result = await task
+
+    assert outcome["status"] == "rejected"
+    assert outcome["reason"] == "branching_unavailable"
+    assert result.status == RunState.WAITING_APPROVAL
+    assert workspace.branch_created is None
+    assert events_of(store, run_id, "INTERRUPT_REJECTED")[0]["payload"][
+        "reason"
+    ] == "branching_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_two_controllers_serialize_interrupts(
+    store: SQLiteStateStore,
+) -> None:
+    """Two controller instances share the runtime per-run interrupt lock."""
+    workspace = FakeWorkspace()
+    sandbox = FakeSandbox()
+    tools = BlockingTools(block_at=1)
+    llm = ScriptedLLM(
+        [tool_response("step-1"), LLMResponse(content="one")]
+    )
+    runtime = make_runtime(store, llm, tools, workspace, sandbox)
+    controller_a = DuplexInterruptController(runtime)
+    controller_b = DuplexInterruptController(runtime)
+    run_id = "run-two-controllers"
+
+    task = asyncio.create_task(
+        runtime.start({"goal": "controllers", "sandbox_id": "sb-tc"}, run_id=run_id)
+    )
+    await wait_for(tools.blocked.is_set)
+
+    outcomes = await asyncio.gather(
+        controller_a.interrupt(
+            run_id,
+            InterruptRequest(
+                instruction="first", mode=InterruptMode.APPEND_CONSTRAINT
+            ),
+        ),
+        controller_b.interrupt(
+            run_id,
+            InterruptRequest(
+                instruction="second", mode=InterruptMode.APPEND_CONSTRAINT
+            ),
+        ),
+    )
+    result = await asyncio.wait_for(task, timeout=10)
+
+    assert all(isinstance(outcome, dict) for outcome in outcomes)
+    assert all(outcome.get("status") in {"applied", "rejected"} for outcome in outcomes)
+    assert result.status in {
+        RunState.COMPLETED,
+        RunState.WAITING_APPROVAL,
+        RunState.FAILED,
+    }
+    events = store.load_events(run_id)
+    finished_at = next(
+        (index for index, event in enumerate(events) if event["type"] == "RUN_FINISHED"),
+        None,
+    )
+    if finished_at is not None:
+        assert all(
+            event["type"] == "RUN_FINISHED" for event in events[finished_at:]
+        )
+
+
+@pytest.mark.parametrize("instruction", ["重来", "回滚", "撤销", "从第 3 步开始"])
+def test_classifier_rewind_keywords(instruction: str) -> None:
+    mode, rule, confidence = DuplexInterruptController.classify(instruction)
+    assert mode == InterruptMode.REWIND_AND_BRANCH
+    assert rule in instruction
+    assert confidence > 0
+
+
+@pytest.mark.parametrize("instruction", ["加一行日志", "继续执行", ""])
+def test_classifier_defaults_to_append(instruction: str) -> None:
+    mode, rule, confidence = DuplexInterruptController.classify(instruction)
+    assert mode == InterruptMode.APPEND_CONSTRAINT
+    assert rule == "default_append"
+    assert confidence == 0.0
+
+
+@pytest.mark.asyncio
+async def test_interrupt_rejection_is_traced(store: SQLiteStateStore) -> None:
+    """INTERRUPT_REJECTED emits an interrupt trace span."""
+    tracer = FakeTracer()
+    workspace = FakeWorkspace()
+    llm = GatedLLM([LLMResponse(content="done")], gate_on_call=1)
+    runtime = make_runtime(
+        store, llm, FakeTools(), workspace, FakeSandbox(), tracer=tracer
+    )
+    controller = DuplexInterruptController(runtime)
+    run_id = "run-trace"
+    task = asyncio.create_task(
+        runtime.start({"goal": "trace", "sandbox_id": "sb-tr"}, run_id=run_id)
+    )
+    await wait_for(llm.entered.is_set)
+    outcome = await controller.interrupt(
+        run_id,
+        InterruptRequest(
+            instruction="重来",
+            mode=InterruptMode.REWIND_AND_BRANCH,
+            target_step_id="step-404",
+        ),
+    )
+    assert outcome["status"] == "rejected"
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
+    names = [span["name"] for span in tracer.spans]
+    assert "barge_in_rejected" in names
+    interrupt_spans = [
+        span
+        for span in tracer.spans
+        if span["name"] in {"barge_in", "barge_in_rejected"}
+    ]
+    assert interrupt_spans
+    assert all(span["type"] == "interrupt" for span in interrupt_spans)
+
+
+@pytest.mark.asyncio
+async def test_rewind_to_interrupted_tool_rolls_back_once(
+    store: SQLiteStateStore,
+) -> None:
+    """Rewinding to the interrupted tool's own checkpoint does not roll back twice."""
+    workspace = FakeWorkspace()
+    tools = BlockingTools(block_at=2)
+    llm = ScriptedLLM(
+        [tool_response("step-1"), tool_response("step-2"), LLMResponse(content="done")]
+    )
+    runtime = make_runtime(store, llm, tools, workspace, FakeSandbox())
+    controller = DuplexInterruptController(runtime)
+    run_id = "run-single-rollback"
+    task = asyncio.create_task(
+        runtime.start({"goal": "rollback once", "sandbox_id": "sb-ro"}, run_id=run_id)
+    )
+    await wait_for(tools.blocked.is_set)
+    await controller.interrupt(
+        run_id,
+        InterruptRequest(
+            instruction="重来",
+            mode=InterruptMode.REWIND_AND_BRANCH,
+            target_step_id="step-2",
+        ),
+    )
+    result = await task
+
+    assert result.status == RunState.COMPLETED
+    assert workspace.rollback_calls == ["step-2"]
+
+
+@pytest.mark.asyncio
+async def test_interrupt_with_real_snapshotter_creates_branch(
+    store: SQLiteStateStore, tmp_path
+) -> None:
+    """The production WorkspaceSnapshotter supports has_checkpoint/create_branch."""
+    workspace = WorkspaceSnapshotter(tmp_path / "workspace")
+    workspace.init()
+    tools = BlockingTools(block_at=2)
+    llm = ScriptedLLM(
+        [tool_response("step-1"), tool_response("step-2"), LLMResponse(content="done")]
+    )
+    runtime = make_runtime(store, llm, tools, workspace, FakeSandbox())
+    controller = DuplexInterruptController(runtime)
+    run_id = "run-real-snapshot"
+    task = asyncio.create_task(
+        runtime.start({"goal": "real", "sandbox_id": "sb-real"}, run_id=run_id)
+    )
+    await wait_for(tools.blocked.is_set)
+    await controller.interrupt(
+        run_id,
+        InterruptRequest(
+            instruction="重来",
+            mode=InterruptMode.REWIND_AND_BRANCH,
+            target_step_id="step-1",
+        ),
+    )
+    result = await task
+
+    assert result.status == RunState.COMPLETED
+    assert workspace.has_checkpoint("step-1")
+    branch_ref = f"rewind/{run_id}/1"
+    resolved = workspace.git(
+        "rev-parse", "--verify", f"refs/heads/{branch_ref}", check=False
+    )
+    assert resolved.returncode == 0
+    assert resolved.stdout.strip()

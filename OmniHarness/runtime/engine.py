@@ -270,6 +270,9 @@ class HarnessRuntime:
         # ``HarnessRuntime.interrupt``.
         self._current_tasks: dict[str, dict[str, Any]] = {}
         self.interrupt_controller = None
+        # Runtime-level per-run interrupt serialization: every controller for a
+        # run shares this lock, so two controller instances cannot interleave.
+        self._interrupt_locks: dict[str, asyncio.Lock] = {}
 
     # -- public API --------------------------------------------------------
 
@@ -421,27 +424,47 @@ class HarnessRuntime:
             "task_cancelled": False,
         }
         run["interrupt"] = interrupt
-        await self._append(
-            run_id,
-            "INTERRUPT_REQUESTED",
-            {
-                "instruction": request.instruction,
-                "source": request.source,
-                "mode": (
-                    request.mode.value
-                    if getattr(request, "mode", None) is not None
-                    else None
-                ),
-                "target_step_id": request.target_step_id,
-                "transcript_confidence": request.transcript_confidence,
-            },
-        )
+        try:
+            await self._append(
+                run_id,
+                "INTERRUPT_REQUESTED",
+                {
+                    "instruction": request.instruction,
+                    "source": request.source,
+                    "mode": (
+                        request.mode.value
+                        if getattr(request, "mode", None) is not None
+                        else None
+                    ),
+                    "target_step_id": request.target_step_id,
+                    "transcript_confidence": request.transcript_confidence,
+                },
+            )
+        except HarnessError as exc:
+            run["interrupt"] = None
+            if exc.code != "run_terminal":
+                raise
+            # RUN_FINISHED won the race before INTERRUPT_REQUESTED.  Events
+            # after RUN_FINISHED are forbidden, so no event is written.
+            return {
+                "terminal": True,
+                "raced": True,
+                "kind": "none",
+                "run_status": run["status"].value,
+                "step": int(run.get("step") or 0),
+            }
         info = await self.cancel_current_task(run_id)
         info["run_status"] = run["status"].value
         info["step"] = int(run.get("step") or 0)
         info["previous_step_id"] = self._previous_checkpoint_step(
             run, info.get("step_id")
         )
+        if run.get("finished") or run["status"] in _TERMINAL_STATES:
+            # An active run lost the terminal race after cancelling.  The
+            # controller records the rejection only if the append guard allows
+            # it; no INTERRUPT_APPLIED may follow RUN_FINISHED.
+            info["terminal"] = True
+            info["raced"] = True
         return info
 
     async def cancel_current_task(self, run_id: str) -> dict[str, Any]:
@@ -491,13 +514,16 @@ class HarnessRuntime:
             returned = False
         result["cancelled"] = True
 
-        if returned and info.get("kind") == "tool":
-            info["stale_count"] = 1
-            if self._claim_stale(info):
-                await self._record_stale_tool_result(
-                    run_id, info.get("step_id"), info.get("tool"), value
-                )
-        result["stale_count"] = int(info.get("stale_count") or 0)
+        if info.get("kind") == "tool" and info.get("step_id"):
+            await self._settle_interrupted_tool(
+                run_id,
+                run,
+                info,
+                late_result=value if returned else None,
+            )
+            result["stale_count"] = int(info.get("stale_count") or 0)
+        else:
+            result["stale_count"] = int(info.get("stale_count") or 0)
 
         await self._release_sandbox(run_id, run)
 
@@ -506,6 +532,7 @@ class HarnessRuntime:
             if callable(rollback):
                 try:
                     await self._call(rollback, info["step_id"])
+                    run["interrupted_rollback_step"] = info["step_id"]
                 except Exception as exc:
                     logger.warning(
                         "barge-in rollback failed for run %s step %s: %s",
@@ -536,15 +563,27 @@ class HarnessRuntime:
                 "reason": "checkpoint_not_found",
                 "target_step_id": target_step_id,
             }
-        n = int(run.get("rewind_count") or 0) + 1
-        run["rewind_count"] = n
-        branch = f"rewind/{run_id}/{n}"
         creator = getattr(self.workspace, "create_branch", None)
-        if callable(creator):
-            await self._call(creator, branch, record["commit"])
-        rollback = getattr(self.workspace, "rollback_to_step", None)
-        if callable(rollback):
-            await self._call(rollback, target_step_id)
+        if not callable(creator):
+            # REWIND must never pretend to have branched.  The controller turns
+            # this into INTERRUPT_REJECTED and parks the run for a human.
+            return {
+                "ok": False,
+                "reason": "branching_unavailable",
+                "target_step_id": target_step_id,
+            }
+        n = int(run.get("rewind_count") or 0) + 1
+        branch = f"rewind/{run_id}/{n}"
+        await self._call(creator, branch, record["commit"])
+        # Numbering is consumed only after the branch actually exists.
+        run["rewind_count"] = n
+
+        # A tool interrupt already rolled back to its own pre-call checkpoint;
+        # do not roll the same target back twice.
+        if run.get("interrupted_rollback_step") != target_step_id:
+            rollback = getattr(self.workspace, "rollback_to_step", None)
+            if callable(rollback):
+                await self._call(rollback, target_step_id)
 
         # Restore the in-memory conversation and counters to the checkpoint.
         messages = record.get("messages")
@@ -570,10 +609,31 @@ class HarnessRuntime:
         if target_step_id in order:
             index = order.index(target_step_id)
             later = set(order[index + 1 :])
-            run["checkpoint_order"] = order[: index + 1]
+            order = order[: index + 1]
             used = run.get("used_step_ids")
             if isinstance(used, set):
                 used.difference_update(later)
+        run["checkpoint_order"] = order
+        run.pop("interrupted_rollback_step", None)
+
+        # Event-sourced rewind: a restart must apply this event instead of
+        # inferring the checkpoint from stale in-memory state.
+        used_step_ids = run.get("used_step_ids")
+        rewind_payload = {
+            "target_step_id": target_step_id,
+            "branch": branch,
+            "workspace_commit": record["commit"],
+            "messages": _json_safe(run.get("messages") or []),
+            "checkpoint_order": list(order),
+            "step": int(run.get("step") or 0),
+            "tool_calls": int(run.get("tool_calls") or 0),
+            "used_step_ids": sorted(used_step_ids)
+            if isinstance(used_step_ids, set)
+            else [],
+            "n": n,
+        }
+        await self._append(run_id, "REWIND", rewind_payload)
+        run["last_rewind"] = rewind_payload
         return {
             "ok": True,
             "branch": branch,
@@ -589,8 +649,47 @@ class HarnessRuntime:
 
     async def record_interrupt_rejected(
         self, run_id: str, payload: dict[str, Any]
-    ) -> None:
-        await self._append(run_id, "INTERRUPT_REJECTED", _json_safe(payload))
+    ) -> bool:
+        """Persist INTERRUPT_REJECTED unless RUN_FINISHED already closed the run.
+
+        Returns ``True`` when the event was appended.  A terminal race is not an
+        exception: events after ``RUN_FINISHED`` are forbidden, so the caller
+        gets a structured ``False`` and must not retry.
+        """
+        safe = _json_safe(payload)
+        try:
+            await self._append(run_id, "INTERRUPT_REJECTED", safe)
+        except HarnessError as exc:
+            if exc.code == "run_terminal":
+                return False
+            raise
+        run = self._runs.get(run_id) or {}
+        trace_id = run.get("trace_id")
+        if trace_id and self.tracer is not None:
+            try:
+                async with self._span(
+                    trace_id, "interrupt", "barge_in_rejected", input=safe
+                ):
+                    pass
+            except Exception as exc:
+                logger.warning(
+                    "interrupt rejection span failed for run %s: %s",
+                    run_id,
+                    exc,
+                )
+            recorder = getattr(self.tracer, "record_event", None)
+            if callable(recorder):
+                try:
+                    await self._call(
+                        recorder, trace_id, "INTERRUPT_REJECTED", safe
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "interrupt rejection trace event failed for run %s: %s",
+                        run_id,
+                        exc,
+                    )
+        return True
 
     async def record_interrupt_applied(
         self, run_id: str, payload: dict[str, Any]
@@ -649,10 +748,37 @@ class HarnessRuntime:
             run = self._runs.get(run_id)
             if run is None or run.get("finished"):
                 return
-            run["status"] = RunState.WAITING_APPROVAL
-            self._statuses[run_id] = RunState.WAITING_APPROVAL
+            status = run["status"]
+            # Prefer the legal table where possible: EXECUTING_TOOL and
+            # PLANNING both reach WAITING_APPROVAL through INTERRUPTED/PLANNING.
+            if status == RunState.EXECUTING_TOOL:
+                await self._transition_locked(run_id, RunState.INTERRUPTED)
+                status = RunState.INTERRUPTED
+            if status in (RunState.PLANNING, RunState.INTERRUPTED):
+                await self._transition_locked(run_id, RunState.WAITING_APPROVAL)
+            else:
+                # OBSERVING/WAITING_APPROVAL have no direct legal edge; mirror
+                # the budget suspension pattern: the event is the reason.
+                run["status"] = RunState.WAITING_APPROVAL
+                self._statuses[run_id] = RunState.WAITING_APPROVAL
+                await self._save_snapshot(run_id)
             run["interrupt_waiting_approval"] = True
-            await self._save_snapshot(run_id)
+
+    async def park_interrupt_for_approval(self, run_id: str) -> None:
+        """Public error-path helper: never leave an interrupt active."""
+        await self._park_waiting_approval(run_id)
+
+    def abandon_interrupt(self, run_id: str) -> None:
+        """Last-resort cleanup when outcome delivery itself failed."""
+        run = self._runs.get(run_id)
+        if run is None:
+            return
+        interrupt = run.get("interrupt")
+        run["interrupt"] = None
+        if interrupt is not None:
+            interrupt["outcome"] = {"action": "waiting_approval"}
+            interrupt["event"].set()
+            interrupt["consumed"].set()
 
     async def _interrupt_pending(self, run_id: str) -> bool:
         run = self._runs.get(run_id)
@@ -694,7 +820,9 @@ class HarnessRuntime:
         try:
             status = run["status"]
             if status == RunState.EXECUTING_TOOL:
-                await self._transition(run_id, RunState.OBSERVING)
+                # An interrupted tool goes through INTERRUPTED (spec §8.1
+                # legal edge), never OBSERVING: it produced no observation.
+                await self._transition(run_id, RunState.INTERRUPTED)
                 await self._transition(run_id, RunState.PLANNING)
             elif status in (RunState.OBSERVING, RunState.INTERRUPTED):
                 await self._transition(run_id, RunState.PLANNING)
@@ -745,49 +873,96 @@ class HarnessRuntime:
             if self._current_tasks.get(run_id) is info:
                 self._current_tasks.pop(run_id, None)
         if info.get("interrupt_cancelled"):
-            if kind == "tool":
-                info["stale_count"] = 1
-                if self._claim_stale(info):
-                    await self._record_stale_tool_result(
-                        run_id, step_id, tool, result
+            if kind == "tool" and info.get("step_id"):
+                run = self._runs.get(run_id)
+                if run is not None:
+                    await self._settle_interrupted_tool(
+                        run_id, run, info, late_result=result
                     )
             return _CALL_INTERRUPTED
         return result
 
     @staticmethod
-    def _claim_stale(info: dict[str, Any]) -> bool:
-        if info.get("stale_recorded"):
+    def _claim_interrupted(info: dict[str, Any]) -> bool:
+        if info.get("interrupted_settled"):
             return False
         # Set the claim synchronously so the controller and the loop cannot
-        # both persist the same stale result.
-        info["stale_recorded"] = True
+        # both settle the same interrupted tool call.
+        info["interrupted_settled"] = True
         return True
 
-    async def _record_stale_tool_result(
-        self, run_id: str, step_id: str, tool: str | None, result: Any
+    async def _settle_interrupted_tool(
+        self,
+        run_id: str,
+        run: dict[str, Any],
+        info: dict[str, Any],
+        *,
+        late_result: Any = None,
     ) -> None:
-        run = self._runs.get(run_id)
-        await self._append(
-            run_id,
-            "TOOL_RESULT",
-            {
+        """Settle every unanswered tool call in the interrupted assistant turn.
+
+        The assistant already emitted a ``tool_calls`` block.  A barge-in must
+        leave exactly one matching ``role=tool`` message per call or the next
+        LLM request is invalid.  Each result is marked
+        ``stale``/``discarded`` and never counted as a completed tool call or
+        replayed into ``completed_results``.  The executing call may still
+        return late data; it is preserved only as ``late_result`` metadata.
+        """
+        if not self._claim_interrupted(info):
+            return
+        current_id = info.get("step_id")
+        messages = run.setdefault("messages", [])
+        settled = {
+            message.get("tool_call_id")
+            for message in messages
+            if isinstance(message, dict) and message.get("role") == "tool"
+        }
+        targets: list[tuple[str, str | None]] = []
+        for call in self._current_assistant_tool_calls(messages):
+            if not isinstance(call, dict):
+                continue
+            step_id = call.get("id")
+            if not isinstance(step_id, str) or not step_id:
+                continue
+            if step_id in settled:
+                continue
+            function = call.get("function") or {}
+            name = function.get("name") if isinstance(function, dict) else None
+            targets.append((step_id, name))
+        if current_id and all(
+            step_id != current_id for step_id, _ in targets
+        ):
+            targets.append((current_id, info.get("tool")))
+
+        count = 0
+        info["stale_count"] = len(targets)
+        for step_id, name in targets:
+            payload: dict[str, Any] = {
                 "step_id": step_id,
-                "name": tool,
-                "ok": bool(_get(result, "ok", False)),
-                "result": _get(result, "data"),
-                "error": _get(result, "error"),
-                "error_code": _get(result, "error_code"),
-                "attempts": int(_get(result, "attempts", 1) or 1),
-                "idempotent_reused": bool(
-                    _get(result, "idempotent_reused", False)
-                ),
-                "forced": bool(_get(result, "forced", False)),
+                "name": name,
+                "ok": False,
+                "result": None,
+                "error": None,
+                "error_code": "interrupted",
+                "attempts": 0,
+                "idempotent_reused": False,
+                "forced": False,
                 "stale": True,
                 "discarded": True,
-            },
-        )
-        if run is not None:
-            run["stale_results"] = int(run.get("stale_results") or 0) + 1
+            }
+            if step_id == current_id and late_result is not None:
+                payload["late_result"] = _get(late_result, "data")
+            await self._append(run_id, "TOOL_RESULT", payload)
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": step_id,
+                    "content": self._tool_content_from_payload(payload),
+                }
+            )
+            count += 1
+        info["stale_count"] = count
+        run["stale_results"] = int(run.get("stale_results") or 0) + count
 
     async def _find_checkpoint(
         self, run_id: str, step_id: str
@@ -824,7 +999,12 @@ class HarnessRuntime:
                 run["checkpoint_order"] = order
                 return {
                     "commit": payload["workspace_commit"],
-                    "step": int(run.get("step") or 0),
+                    "step": int(
+                        payload.get("step")
+                        if payload.get("step") is not None
+                        else len(order) - 1
+                    ),
+                    "tool_calls": int(payload.get("tool_calls") or 0),
                     "messages": None,
                 }
         return None
@@ -1322,6 +1502,20 @@ class HarnessRuntime:
             self._locks[run_id] = lock
         return lock
 
+    def interrupt_lock(self, run_id: str) -> asyncio.Lock:
+        """Per-run lock shared by every ``DuplexInterruptController``.
+
+        Barge-in application spans several awaits (requested event, cancel,
+        rollback, applied event, resolve).  The lock must live on the runtime,
+        not on one controller instance, so a second controller cannot overwrite
+        ``run["interrupt"]`` mid-application.
+        """
+        lock = self._interrupt_locks.get(run_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._interrupt_locks[run_id] = lock
+        return lock
+
     def _raise_if_stopped(self, run_id: str) -> None:
         """Cooperative stop check at every loop await boundary."""
         control = self._controls.get(run_id)
@@ -1724,6 +1918,7 @@ class HarnessRuntime:
         previous_state: RunState | None = None
         last_budget_error_code: str | None = None
         tool_progress_since_budget = False
+        next_step = 0
         for event in events:
             event_type = event["type"]
             payload = event.get("payload") or {}
@@ -1739,12 +1934,39 @@ class HarnessRuntime:
                     and step_id not in checkpoint_order
                 ):
                     checkpoint_order.append(step_id)
+            if event_type == "REWIND":
+                # A rewind truncates the replayed history: later checkpoints,
+                # settled results and plan steps no longer belong to the run.
+                checkpoint_order = [
+                    str(value)
+                    for value in (payload.get("checkpoint_order") or [])
+                    if isinstance(value, str) and value
+                ]
+                keep = set(checkpoint_order)
+                completed_results = {
+                    key: value
+                    for key, value in completed_results.items()
+                    if key in keep
+                }
+                restored_used = payload.get("used_step_ids") or []
+                used_step_ids = {
+                    str(value)
+                    for value in restored_used
+                    if isinstance(value, str) and value
+                }
+                next_step = int(payload.get("step") or 0)
+                rewind_count = max(rewind_count, int(payload.get("n") or 0))
+                tool_progress_since_budget = True
+            elif event_type == "LLM_RESPONSE":
+                next_step += 1
             if event_type == "TOOL_RESULT":
                 step_id = payload.get("step_id")
-                # Stale interrupt results never entered state (Task 8 owns the
-                # full barge-in cleanup path).  Suspended results are a
-                # synthetic settlement for human approval, not a completed
-                # execution that a resumed LLM should reuse.
+                # Stale interrupt results never enter ``completed_results``;
+                # the synthetic tool message is reconstructed from the event so
+                # a resumed LLM still has a balanced tool_calls history.
+                # Suspended results are a synthetic settlement for human
+                # approval, not a completed execution that a resumed LLM should
+                # reuse.
                 if (
                     isinstance(step_id, str)
                     and step_id
@@ -1778,10 +2000,9 @@ class HarnessRuntime:
             for event in tail
             if event["type"] == "TOOL_RESULT"
             and (event.get("payload") or {}).get("step_id")
-            # A stale result never entered state, so it does not settle the
-            # request.  The request still needs an interrupted result to keep
-            # the assistant tool_calls block valid.
-            and not (event.get("payload") or {}).get("stale")
+            # Stale results settle the assistant tool_calls block (their tool
+            # message is reconstructed below) but are excluded from
+            # ``completed_results`` and the tool-call count.
         }
 
         for event in tail:
@@ -1805,8 +2026,33 @@ class HarnessRuntime:
                 # fabricating an illegal STATE_CHANGED edge.
                 if payload.get("waiting_approval"):
                     status = RunState.WAITING_APPROVAL
-                if payload.get("branch"):
-                    rewind_count += 1
+            elif event_type == "REWIND":
+                # Event-sourced rewind: restore exactly the state recorded at
+                # the checkpoint instead of deriving it from earlier events.
+                restored_messages = payload.get("messages")
+                if isinstance(restored_messages, list):
+                    messages = _json_safe(restored_messages)
+                checkpoint_order = [
+                    str(value)
+                    for value in (payload.get("checkpoint_order") or [])
+                    if isinstance(value, str) and value
+                ]
+                restored_used = payload.get("used_step_ids") or []
+                used_step_ids = {
+                    str(value)
+                    for value in restored_used
+                    if isinstance(value, str) and value
+                }
+                step = int(payload.get("step") or 0)
+                tool_calls = int(payload.get("tool_calls") or 0)
+                commit = payload.get("workspace_commit")
+                if isinstance(commit, str) and commit:
+                    workspace_commit = commit
+                rewind_count = max(
+                    rewind_count, int(payload.get("n") or 0)
+                )
+                interrupted_results.clear()
+                last_final_output = None
             elif event_type == "CANCEL":
                 status = RunState.FAILED
                 finished = True
@@ -1860,8 +2106,29 @@ class HarnessRuntime:
             elif event_type == "TOOL_RESULT":
                 step_id = payload.get("step_id")
                 if payload.get("stale"):
-                    # Do not reconstruct discarded interrupt results; Task 8
-                    # handles the full stale-result semantics.
+                    # Reconstruct one synthetic tool message so a resumed LLM
+                    # has a balanced history.  The original stale payload may
+                    # carry late output; it must not enter state.
+                    if step_id:
+                        synthetic = {
+                            "step_id": step_id,
+                            "name": payload.get("name"),
+                            "ok": False,
+                            "result": None,
+                            "error": None,
+                            "error_code": "interrupted",
+                            "stale": True,
+                            "discarded": True,
+                        }
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": step_id,
+                                "content": self._tool_content_from_payload(
+                                    synthetic
+                                ),
+                            }
+                        )
                     continue
                 suspended = bool(payload.get("suspended"))
                 if step_id and not payload.get("replayed") and not suspended:
@@ -1890,7 +2157,6 @@ class HarnessRuntime:
                     }
                     break
 
-        next_step = sum(1 for event in events if event["type"] == "LLM_RESPONSE")
         started = _parse_datetime(created.get("started_at")) or _utc_now()
         run: dict[str, Any] = {
             "status": status,
@@ -2234,6 +2500,8 @@ class HarnessRuntime:
                 "step_id": call["id"],
                 "tool": call["name"],
                 "workspace_commit": commit,
+                "step": int(run.get("step") or 0),
+                "tool_calls": int(run.get("tool_calls") or 0),
             },
         )
 

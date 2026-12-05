@@ -269,3 +269,52 @@ def test_metadata_hooks_dir_is_engine_owned(tmp_path: Path) -> None:
     tree = snapshotter.git("ls-tree", "-r", "--name-only", checkpoint.commit_hash).stdout
     assert "app.py" in tree
     assert not any(line.startswith(".harness_git") for line in tree.splitlines())
+
+
+def test_has_checkpoint_reflects_ledger_and_git(tmp_path: Path) -> None:
+    snapshotter = WorkspaceSnapshotter(tmp_path)
+    snapshotter.init()
+    (tmp_path / "a.py").write_text("one\n", encoding="utf-8")
+    checkpoint = snapshotter.create_checkpoint("step-1")
+
+    assert snapshotter.has_checkpoint("step-1") is True
+    assert snapshotter.has_checkpoint("missing") is False
+    assert (
+        _git(snapshotter, "rev-parse", checkpoint.commit_hash).returncode == 0
+    )
+
+
+def test_create_branch_points_at_checkpoint_and_preserves_history(
+    tmp_path: Path,
+) -> None:
+    snapshotter = WorkspaceSnapshotter(tmp_path)
+    snapshotter.init()
+    (tmp_path / "a.py").write_text("one\n", encoding="utf-8")
+    step1 = snapshotter.create_checkpoint("step-1")
+    (tmp_path / "a.py").write_text("two\n", encoding="utf-8")
+    snapshotter.create_checkpoint("step-2")
+
+    resolved = snapshotter.create_branch("rewind/run-1/1", step1.commit_hash)
+
+    assert resolved == step1.commit_hash
+    branch = _git(snapshotter, "rev-parse", "refs/heads/rewind/run-1/1")
+    assert branch.returncode == 0
+    assert branch.stdout.strip() == step1.commit_hash
+    # The old branch/history is untouched; rollback still works by step.
+    snapshotter.rollback_to_step("step-1")
+    assert (tmp_path / "a.py").read_text(encoding="utf-8") == "one\n"
+
+
+def test_create_branch_rejects_invalid_name_and_unknown_commit(
+    tmp_path: Path,
+) -> None:
+    snapshotter = WorkspaceSnapshotter(tmp_path)
+    snapshotter.init()
+
+    with pytest.raises(HarnessError) as bad_name:
+        snapshotter.create_branch("bad name", snapshotter.current_head())
+    assert bad_name.value.code == "branch_failed"
+
+    with pytest.raises(HarnessError) as bad_commit:
+        snapshotter.create_branch("rewind/run/1", "deadbeef" * 5)
+    assert bad_commit.value.code == "checkpoint_not_found"

@@ -264,6 +264,41 @@ class WorkspaceSnapshotter:
     def create_checkpoint_hash(self, step_id: str, metadata: dict | None = None) -> str:
         return self.create_checkpoint(step_id, metadata).commit_hash
 
+    # -------------------------------------------------------------- branches
+    def has_checkpoint(self, step_id: str) -> bool:
+        """Return whether ``step_id`` has a resolvable checkpoint commit."""
+        with self.lock:
+            record = self._ledger_first().get(step_id)
+            if record is not None:
+                return True
+            return any(
+                checkpoint.step_id == step_id
+                for checkpoint in self._list_checkpoints_locked()
+            )
+
+    def create_branch(self, name: str, commit: str) -> str:
+        """Create (or force-update) ``name`` at ``commit`` in the shadow repo.
+
+        The branch points at the checkpoint commit, so the old branch history
+        is preserved for later comparison.  Invalid refs and unknown commits
+        raise ``HarnessError`` instead of silently creating a wrong branch.
+        """
+        if not name or not commit:
+            raise HarnessError(
+                "branch_failed", "branch name and commit are required"
+            )
+        checked = self._git("check-ref-format", "--branch", name, check=False)
+        if checked.returncode != 0:
+            raise HarnessError(
+                "branch_failed",
+                f"invalid branch name: {name}",
+                detail={"stderr": checked.stderr.strip()},
+            )
+        resolved = self._resolve_commit(commit)
+        with self.lock:
+            self._git("branch", "--force", name, resolved)
+        return resolved
+
     def resolve_step_commit(self, step_id: str) -> str:
         """Read-only lookup of the first commit recorded for ``step_id``."""
         with self.lock:

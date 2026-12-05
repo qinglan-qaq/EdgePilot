@@ -50,25 +50,26 @@ class DuplexInterruptController:
         self.runtime = runtime
         self.queue_size = int(queue_size)
         self._queues: dict[str, asyncio.Queue] = {}
-        self._locks: dict[str, asyncio.Lock] = {}
 
     # -- public seam -------------------------------------------------------
 
-    async def interrupt(self, run_id: str, request: InterruptRequest) -> None:
+    async def interrupt(
+        self, run_id: str, request: InterruptRequest
+    ) -> dict[str, object]:
         """Enqueue and apply one interrupt for ``run_id``.
 
+        Always returns a structured outcome (never raises for a terminal run).
         Enqueueing happens first so concurrent interrupts are observable as
-        queue pressure; a per-run lock then serializes application.  A second
-        interrupt can therefore never interleave its cancellation and rollback
-        with the first one.
+        queue pressure; the runtime-wide per-run lock then serializes
+        application across all controller instances.
         """
         if not isinstance(request, InterruptRequest):
             request = InterruptRequest.model_validate(request)
         queue = self._queue_for(run_id)
         await queue.put(request)
         try:
-            async with self._lock_for(run_id):
-                await self._apply(run_id, request)
+            async with self.runtime.interrupt_lock(run_id):
+                return await self._apply(run_id, request)
         finally:
             # The queue is a high-priority signal.  Each caller applies its own
             # request, so draining one entry keeps the bounded queue from
@@ -77,6 +78,8 @@ class DuplexInterruptController:
                 queue.get_nowait()
             except asyncio.QueueEmpty:
                 pass
+            if queue.empty():
+                self._queues.pop(run_id, None)
 
     # -- routing -----------------------------------------------------------
 
@@ -110,34 +113,16 @@ class DuplexInterruptController:
 
     # -- application -------------------------------------------------------
 
-    async def _apply(self, run_id: str, request: InterruptRequest) -> None:
+    async def _apply(
+        self, run_id: str, request: InterruptRequest
+    ) -> dict[str, object]:
         mode, routing = self._route(request)
-        info = await self.runtime.begin_interrupt(run_id, request)
-        if info.get("terminal"):
-            await self.runtime.record_interrupt_rejected(
-                run_id,
-                {
-                    "reason": "run_terminal",
-                    "instruction": request.instruction,
-                    "source": request.source,
-                    "mode": mode.value,
-                },
-            )
-            return
-
         low_confidence = bool(
             request.source == "voice_barge_in"
             and request.transcript_confidence is not None
             and request.transcript_confidence < 0.6
         )
-        status = info.get("run_status")
-        run_step = int(info.get("step") or 0)
-        if status in ("EXECUTING_TOOL", "OBSERVING"):
-            planning_from = run_step + 1
-        else:
-            planning_from = run_step
-        restart: int = planning_from
-
+        info: dict[str, object] = {}
         applied: dict[str, object] = {
             "instruction": request.instruction,
             "source": request.source,
@@ -146,67 +131,230 @@ class DuplexInterruptController:
             "transcript_confidence": request.transcript_confidence,
             "low_confidence": low_confidence,
             "ignored_target_step_id": False,
-            "stale_tool_results": int(info.get("stale_count") or 0),
-            "interrupted_kind": info.get("kind") or "none",
-            "interrupted_step_id": info.get("step_id"),
-            "previous_step_id": info.get("previous_step_id"),
+            "stale_tool_results": 0,
             **routing,
         }
+        restart = 0
+        outcome: dict[str, object] | None = None
+        result: dict[str, object] | None = None
+        try:
+            info = await self.runtime.begin_interrupt(run_id, request)
+            if info.get("terminal"):
+                rejection = {
+                    "reason": "run_terminal",
+                    "instruction": request.instruction,
+                    "source": request.source,
+                    "mode": mode.value,
+                    "raced": bool(info.get("raced")),
+                }
+                appended = await self.runtime.record_interrupt_rejected(
+                    run_id, rejection
+                )
+                if info.get("raced"):
+                    # No loop can consume the outcome after RUN_FINISHED.
+                    self.runtime.abandon_interrupt(run_id)
+                result = {
+                    "status": "rejected",
+                    "reason": "run_terminal",
+                    "mode": mode.value,
+                    "appended": bool(appended),
+                    "raced": bool(info.get("raced")),
+                    "run_status": info.get("run_status"),
+                }
+                outcome = {
+                    "action": "terminal",
+                    "mode": mode.value,
+                    "interrupt_info": info,
+                }
+                return result
 
-        if low_confidence:
-            # Safety first: the current work is already cancelled and rolled
-            # back, but a low-confidence transcript must not auto-replan.
-            applied["waiting_approval"] = True
-            applied["action"] = "waiting_approval"
-        elif mode == InterruptMode.REWIND_AND_BRANCH:
-            target = request.target_step_id or info.get("previous_step_id")
-            rewind = await self.runtime.rewind(run_id, target)
-            if rewind.get("ok"):
-                applied["branch"] = rewind.get("branch")
-                applied["workspace_commit"] = rewind.get("commit")
-                applied["rewound_to_step_id"] = rewind.get("target_step_id")
-                applied["action"] = "rewind_and_branch"
-                if rewind.get("restart_step") is not None:
-                    restart = int(rewind["restart_step"])
+            applied["stale_tool_results"] = int(
+                info.get("stale_count") or 0
+            )
+            applied["interrupted_kind"] = info.get("kind") or "none"
+            applied["interrupted_step_id"] = info.get("step_id")
+            applied["previous_step_id"] = info.get("previous_step_id")
+            status = info.get("run_status")
+            run_step = int(info.get("step") or 0)
+            if status in ("EXECUTING_TOOL", "OBSERVING"):
+                restart = run_step + 1
             else:
-                # Do not guess.  Record the rejection and fall back to the
-                # conservative APPEND path so the run stays alive.
-                await self.runtime.record_interrupt_rejected(
-                    run_id,
-                    {
-                        "reason": rewind.get("reason") or "checkpoint_not_found",
-                        "target_step_id": target,
-                        "instruction": request.instruction,
+                restart = run_step
+
+            if low_confidence:
+                # Safety first: the work is cancelled/cleaned up, but a
+                # low-confidence transcript must not auto-replan.
+                applied["waiting_approval"] = True
+                applied["action"] = "waiting_approval"
+                await self.runtime.record_interrupt_applied(run_id, applied)
+                result = {
+                    "status": "applied",
+                    "mode": mode.value,
+                    "action": "waiting_approval",
+                    "appended": True,
+                }
+                outcome = {
+                    "action": "waiting_approval",
+                    "mode": mode.value,
+                    "restart_step": restart,
+                    "interrupt_info": info,
+                    "applied": applied,
+                }
+            elif mode == InterruptMode.REWIND_AND_BRANCH:
+                target = request.target_step_id or info.get(
+                    "previous_step_id"
+                )
+                rewind = await self.runtime.rewind(run_id, target)
+                if rewind.get("ok"):
+                    applied["branch"] = rewind.get("branch")
+                    applied["workspace_commit"] = rewind.get("commit")
+                    applied["rewound_to_step_id"] = rewind.get(
+                        "target_step_id"
+                    )
+                    applied["action"] = "rewind_and_branch"
+                    if rewind.get("restart_step") is not None:
+                        restart = int(rewind["restart_step"])
+                    await self.runtime.record_interrupt_applied(
+                        run_id, applied
+                    )
+                    result = {
+                        "status": "applied",
                         "mode": mode.value,
-                    },
+                        "action": "rewind_and_branch",
+                        "branch": rewind.get("branch"),
+                        "appended": True,
+                    }
+                    outcome = {
+                        "action": "resume",
+                        "mode": mode.value,
+                        "restart_step": restart,
+                        "interrupt_info": info,
+                        "applied": applied,
+                    }
+                else:
+                    # Do not guess and do not silently degrade to APPEND.  The
+                    # run is parked for a human, with the instruction recorded
+                    # only in the rejection/applied events.
+                    reason = (
+                        rewind.get("reason") or "checkpoint_not_found"
+                    )
+                    rejected_appended = (
+                        await self.runtime.record_interrupt_rejected(
+                            run_id,
+                            {
+                                "reason": reason,
+                                "target_step_id": target,
+                                "instruction": request.instruction,
+                                "mode": mode.value,
+                            },
+                        )
+                    )
+                    applied["rejected"] = True
+                    applied["rejection_reason"] = reason
+                    applied["action"] = "rejected"
+                    applied["waiting_approval"] = True
+                    await self.runtime.record_interrupt_applied(
+                        run_id, applied
+                    )
+                    result = {
+                        "status": "rejected",
+                        "reason": reason,
+                        "mode": mode.value,
+                        "appended": bool(rejected_appended),
+                    }
+                    outcome = {
+                        "action": "waiting_approval",
+                        "mode": mode.value,
+                        "restart_step": restart,
+                        "interrupt_info": info,
+                        "applied": applied,
+                    }
+            else:
+                applied["ignored_target_step_id"] = (
+                    request.target_step_id is not None
                 )
-                applied["rejected"] = True
-                applied["rejection_reason"] = (
-                    rewind.get("reason") or "checkpoint_not_found"
-                )
-                applied["fallback"] = InterruptMode.APPEND_CONSTRAINT.value
                 applied["action"] = "append_constraint"
                 await self.runtime.append_instruction(
                     run_id, request.instruction
                 )
-        else:
-            applied["ignored_target_step_id"] = (
-                request.target_step_id is not None
-            )
-            applied["action"] = "append_constraint"
-            await self.runtime.append_instruction(run_id, request.instruction)
-
-        await self.runtime.record_interrupt_applied(run_id, applied)
-        outcome = {
-            "action": (
-                "waiting_approval" if low_confidence else "resume"
-            ),
-            "mode": mode.value,
-            "restart_step": restart,
-            "interrupt_info": info,
-            "applied": applied,
-        }
-        await self.runtime.resolve_interrupt(run_id, outcome)
+                await self.runtime.record_interrupt_applied(run_id, applied)
+                result = {
+                    "status": "applied",
+                    "mode": mode.value,
+                    "action": "append_constraint",
+                    "appended": True,
+                }
+                outcome = {
+                    "action": "resume",
+                    "mode": mode.value,
+                    "restart_step": restart,
+                    "interrupt_info": info,
+                    "applied": applied,
+                }
+            return result
+        except Exception as exc:  # noqa: BLE001 - application must resolve
+            code = getattr(exc, "code", None) or "interrupt_failed"
+            message = getattr(exc, "message", None) or str(exc)
+            rejection = {
+                "reason": code,
+                "error": message,
+                "instruction": request.instruction,
+                "target_step_id": request.target_step_id,
+                "mode": mode.value,
+            }
+            append_ok = False
+            try:
+                append_ok = await self.runtime.record_interrupt_rejected(
+                    run_id, rejection
+                )
+            except Exception:  # pragma: no cover - best effort only
+                append_ok = False
+            try:
+                await self.runtime.record_interrupt_applied(
+                    run_id,
+                    {
+                        **applied,
+                        "rejected": True,
+                        "rejection_reason": code,
+                        "action": "interrupt_failed",
+                        "waiting_approval": True,
+                        "error": message,
+                    },
+                )
+            except Exception:  # pragma: no cover - best effort only
+                pass
+            try:
+                await self.runtime.park_interrupt_for_approval(run_id)
+            except Exception:  # pragma: no cover - best effort only
+                pass
+            outcome = {
+                "action": "waiting_approval",
+                "mode": mode.value,
+                "restart_step": restart,
+                "interrupt_info": info,
+                "applied": applied,
+            }
+            return {
+                "status": "rejected",
+                "reason": code,
+                "mode": mode.value,
+                "appended": bool(append_ok),
+                "error": message,
+            }
+        finally:
+            # Never leave the loop waiting for an outcome that will not come.
+            if outcome is None:
+                outcome = {
+                    "action": "waiting_approval",
+                    "mode": mode.value,
+                    "restart_step": restart,
+                    "interrupt_info": info,
+                    "applied": applied,
+                }
+            try:
+                await self.runtime.resolve_interrupt(run_id, outcome)
+            except Exception:  # pragma: no cover - last resort cleanup
+                self.runtime.abandon_interrupt(run_id)
 
     # -- per-run bookkeeping ----------------------------------------------
 
@@ -216,13 +364,6 @@ class DuplexInterruptController:
             queue = asyncio.Queue(maxsize=self.queue_size)
             self._queues[run_id] = queue
         return queue
-
-    def _lock_for(self, run_id: str) -> asyncio.Lock:
-        lock = self._locks.get(run_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._locks[run_id] = lock
-        return lock
 
 
 __all__ = [

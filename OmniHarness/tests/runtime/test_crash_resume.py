@@ -1024,10 +1024,11 @@ async def test_stale_tool_result_is_not_reconstructed(
     result = await runtime.resume(run_id)
 
     assert result.status == RunState.COMPLETED
-    # The stale result is not counted; the synthesized interrupted result is.
-    assert result.tool_calls == 1
+    # The stale result is not counted as a completed tool call, but it still
+    # settles the assistant tool_calls block so the LLM history stays valid.
+    assert result.tool_calls == 0
     snapshot = store.load_latest_snapshot(run_id)
-    assert snapshot["tool_calls"] == 1
+    assert snapshot["tool_calls"] == 0
     assert [message["role"] for message in snapshot["messages"]] == [
         "user",
         "assistant",
@@ -1040,15 +1041,14 @@ async def test_stale_tool_result_is_not_reconstructed(
         "late" not in str(message.get("content"))
         for message in snapshot["messages"]
     )
-    interrupted = [
+    stale = [
         event["payload"]
         for event in events_of(store, run_id, "TOOL_RESULT")
-        if not event["payload"].get("stale")
+        if event["payload"].get("stale")
     ]
-    assert len(interrupted) == 1
-    assert interrupted[0]["ok"] is False
-    assert interrupted[0]["error_code"] == "interrupted"
-    assert "data" not in interrupted[0]
+    assert len(stale) == 1
+    assert stale[0]["ok"] is True
+    assert stale[0]["error_code"] is None
 
 
 @pytest.mark.asyncio
