@@ -17,7 +17,7 @@ import pytest
 
 from eval.replayer import ReplayMode, TrajectoryReplayer
 from runtime.engine import HarnessRuntime
-from runtime.models import HarnessError, ToolResult
+from runtime.models import HarnessError, LLMResponse, ToolResult
 from runtime.state_store import SQLiteStateStore
 from tests.runtime.support import ScriptedLLM
 from workspace.snapshot import WorkspaceSnapshotter
@@ -53,9 +53,9 @@ def _expected_tree_hash(root: Path, files: dict[str, str]) -> str:
 
 
 def _prepare_source(
-    tmp_path: Path,
+    tmp_path: Path, *, second_files: dict[str, str] | None = None
 ) -> tuple[WorkspaceSnapshotter, Path, str, str]:
-    """Create a real shadow repo with two commits and a dirty-ish source."""
+    """Create a real shadow repo with two commits."""
     workspace = tmp_path / "source"
     workspace.mkdir()
     (workspace / "state.txt").write_text("initial\n", encoding="utf-8")
@@ -63,9 +63,13 @@ def _prepare_source(
         workspace, metadata_root=tmp_path / "meta"
     )
     initial_commit = snapshotter.init()
-    (workspace / "state.txt").write_text(
-        "checkpoint-2\n", encoding="utf-8"
-    )
+    if second_files is None:
+        (workspace / "state.txt").write_text(
+            "checkpoint-2\n", encoding="utf-8"
+        )
+    else:
+        for name, content in second_files.items():
+            (workspace / name).write_text(content, encoding="utf-8")
     second = snapshotter.create_checkpoint("cp2")
     assert second.commit_hash != initial_commit
     return (
@@ -80,7 +84,8 @@ def _prepare_trace(
     tmp_path: Path,
     initial_commit: str,
     *,
-    final_tree_hash: str | None,
+    final_tree_hash: str | None = None,
+    final_commit: str | None = None,
 ) -> Path:
     trace_root = tmp_path / "traces"
     shutil.copytree(_FIXTURE, trace_root / "trace-mini")
@@ -88,14 +93,14 @@ def _prepare_trace(
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest["initial_commit"] = initial_commit
     manifest["workspace_id"] = "live-workspace"
-    if final_tree_hash is not None:
-        manifest["final_tree_hash"] = final_tree_hash
+    manifest["final_commit"] = final_commit
+    manifest["final_tree_hash"] = final_tree_hash
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     return trace_root
 
 
 class _LiveFileTools:
-    """Real tool registry bound to the deterministic worktree path."""
+    """Real tool registry that writes into the worktree it is bound to."""
 
     def __init__(self, target: Path) -> None:
         self.target = target
@@ -131,12 +136,28 @@ class _RaisingTools:
         raise HarnessError("tool_boom", "live tool failed")
 
 
+class _FalseTools:
+    def __init__(self) -> None:
+        self.executions: list[str] = []
+
+    async def list_tools(self, agent_tools=None):
+        return []
+
+    async def execute(self, name: str, args: dict, ctx) -> ToolResult:
+        self.executions.append(name)
+        return ToolResult(
+            ok=False, error_code="tool_failed", error={"message": "nope"}
+        )
+
+
 def _build_live_replayer(
     trace_root: Path,
     snapshotter: WorkspaceSnapshotter,
-    registry,
     store: SQLiteStateStore,
-    worktree_root: Path,
+    worktree_root: Path | None,
+    *,
+    registry_factory=None,
+    llm_factory=None,
 ) -> TrajectoryReplayer:
     def runtime_factory(*, tools, llm, workspace=None):
         return HarnessRuntime(
@@ -153,11 +174,12 @@ def _build_live_replayer(
     return TrajectoryReplayer(
         trace_root=trace_root,
         runtime_factory=runtime_factory,
-        tool_registry=registry,
+        tool_registry=object(),
         sandbox_manager=object(),
         snapshotter_factory=snapshotter_factory,
-        llm_factory=lambda: ScriptedLLM([]),
+        llm_factory=llm_factory or (lambda: ScriptedLLM([])),
         worktree_root=worktree_root,
+        live_tool_registry_factory=registry_factory,
     )
 
 
@@ -170,15 +192,28 @@ async def test_live_replay_restores_initial_commit(tmp_path: Path) -> None:
         tmp_path, {"state.txt": "initial\n", "notes.txt": "recorded"}
     )
     trace_root = _prepare_trace(
-        tmp_path, initial_commit, final_tree_hash=expected_tree
+        tmp_path,
+        initial_commit,
+        final_tree_hash=expected_tree,
+        final_commit=None,
     )
     worktree_root = tmp_path / "worktrees"
-    target = worktree_root / "trace-mini"
-    registry = _LiveFileTools(target)
+    holder: dict = {}
+
+    def factory(target: Path):
+        registry = _LiveFileTools(target)
+        holder["registry"] = registry
+        holder["target"] = target
+        return registry
+
     store = SQLiteStateStore(tmp_path / "state.db")
     try:
         replayer = _build_live_replayer(
-            trace_root, snapshotter, registry, store, worktree_root
+            trace_root,
+            snapshotter,
+            store,
+            worktree_root,
+            registry_factory=factory,
         )
         result = await replayer.replay(
             "trace-mini", ReplayMode.SANDBOX_LIVE, llm_mode="recorded"
@@ -195,30 +230,39 @@ async def test_live_replay_restores_initial_commit(tmp_path: Path) -> None:
     assert result.tool_calls == 2
     assert result.tool_errors == 0
 
-    assert registry.executions == ["echo", "write"]
+    registry = holder["registry"]
+    assert set(registry.executions) == {"echo", "write"}
+    assert len(registry.executions) == 2
     assert registry.seen_state == "initial\n"
-    assert not target.exists()
+    assert not holder["target"].exists()
     assert snapshotter.current_head() == source_head
     assert (workspace / "state.txt").read_text(encoding="utf-8") == (
         source_content
     )
 
 
-async def test_live_failure_cleans_up_worktree(tmp_path: Path) -> None:
+async def test_live_failure_cleans_up_temp_worktree(tmp_path: Path) -> None:
     snapshotter, workspace, initial_commit, source_head = _prepare_source(
         tmp_path
     )
     source_content = (workspace / "state.txt").read_text(encoding="utf-8")
     trace_root = _prepare_trace(
-        tmp_path, initial_commit, final_tree_hash=None
+        tmp_path, initial_commit, final_tree_hash=None, final_commit=None
     )
-    worktree_root = tmp_path / "worktrees"
-    target = worktree_root / "trace-mini"
-    registry = _RaisingTools()
+    holder: dict = {}
+
+    def factory(target: Path):
+        holder["target"] = target
+        return _RaisingTools()
+
     store = SQLiteStateStore(tmp_path / "state.db")
     try:
         replayer = _build_live_replayer(
-            trace_root, snapshotter, registry, store, worktree_root
+            trace_root,
+            snapshotter,
+            store,
+            None,
+            registry_factory=factory,
         )
         result = await replayer.replay(
             "trace-mini", ReplayMode.SANDBOX_LIVE, llm_mode="recorded"
@@ -228,7 +272,7 @@ async def test_live_failure_cleans_up_worktree(tmp_path: Path) -> None:
 
     assert result.status == "error"
     assert result.final_state == "FAILED"
-    assert not target.exists()
+    assert not holder["target"].exists()
     assert snapshotter.current_head() == source_head
     assert (workspace / "state.txt").read_text(encoding="utf-8") == (
         source_content
@@ -241,15 +285,27 @@ async def test_live_rejects_missing_initial_commit(tmp_path: Path) -> None:
     )
     source_content = (workspace / "state.txt").read_text(encoding="utf-8")
     trace_root = _prepare_trace(
-        tmp_path, "deadbeef" * 5, final_tree_hash=None
+        tmp_path,
+        "deadbeef" * 5,
+        final_tree_hash=None,
+        final_commit=None,
     )
     worktree_root = tmp_path / "worktrees"
     target = worktree_root / "trace-mini"
-    registry = _LiveFileTools(target)
+    holder: dict = {}
+
+    def factory(path: Path):
+        holder["target"] = path
+        return _LiveFileTools(path)
+
     store = SQLiteStateStore(tmp_path / "state.db")
     try:
         replayer = _build_live_replayer(
-            trace_root, snapshotter, registry, store, worktree_root
+            trace_root,
+            snapshotter,
+            store,
+            worktree_root,
+            registry_factory=factory,
         )
         with pytest.raises(HarnessError) as excinfo:
             await replayer.replay(
@@ -260,6 +316,380 @@ async def test_live_rejects_missing_initial_commit(tmp_path: Path) -> None:
 
     assert excinfo.value.code == "replay_worktree_failed"
     assert not target.exists()
+    assert snapshotter.current_head() == source_head
+    assert (workspace / "state.txt").read_text(encoding="utf-8") == (
+        source_content
+    )
+
+
+async def test_live_resolves_final_commit_tree(tmp_path: Path) -> None:
+    snapshotter, workspace, initial_commit, final_commit = _prepare_source(
+        tmp_path, second_files={"notes.txt": "recorded"}
+    )
+    trace_root = _prepare_trace(
+        tmp_path,
+        initial_commit,
+        final_tree_hash=None,
+        final_commit=final_commit,
+    )
+    worktree_root = tmp_path / "worktrees"
+    holder: dict = {}
+
+    def factory(target: Path):
+        registry = _LiveFileTools(target)
+        holder["registry"] = registry
+        return registry
+
+    store = SQLiteStateStore(tmp_path / "state.db")
+    try:
+        replayer = _build_live_replayer(
+            trace_root,
+            snapshotter,
+            store,
+            worktree_root,
+            registry_factory=factory,
+        )
+        result = await replayer.replay(
+            "trace-mini", ReplayMode.SANDBOX_LIVE, llm_mode="recorded"
+        )
+    finally:
+        store.close()
+
+    assert result.status == "ok", result.mismatches
+    assert result.mismatches == []
+    assert result.final_workspace_commit != initial_commit
+    assert snapshotter.current_head() == final_commit
+    assert (workspace / "state.txt").read_text(encoding="utf-8") == (
+        "initial\n"
+    )
+
+
+async def test_live_tool_errors_are_compared(tmp_path: Path) -> None:
+    snapshotter, workspace, initial_commit, source_head = _prepare_source(
+        tmp_path
+    )
+    source_content = (workspace / "state.txt").read_text(encoding="utf-8")
+    trace_root = _prepare_trace(
+        tmp_path, initial_commit, final_tree_hash=None, final_commit=None
+    )
+    worktree_root = tmp_path / "worktrees"
+    holder: dict = {}
+
+    def factory(target: Path):
+        holder["target"] = target
+        return _FalseTools()
+
+    store = SQLiteStateStore(tmp_path / "state.db")
+    try:
+        replayer = _build_live_replayer(
+            trace_root,
+            snapshotter,
+            store,
+            worktree_root,
+            registry_factory=factory,
+        )
+        result = await replayer.replay(
+            "trace-mini", ReplayMode.SANDBOX_LIVE, llm_mode="recorded"
+        )
+    finally:
+        store.close()
+
+    assert result.status == "mismatch"
+    assert result.tool_errors == 2
+    fields = {mismatch["field"] for mismatch in result.mismatches}
+    assert "tool_errors" in fields
+    assert not holder["target"].exists()
+    assert snapshotter.current_head() == source_head
+    assert (workspace / "state.txt").read_text(encoding="utf-8") == (
+        source_content
+    )
+
+
+async def test_live_llm_mode_uses_live_cost_and_skips_output_comparison(
+    tmp_path: Path,
+) -> None:
+    snapshotter, _workspace, initial_commit, _source_head = _prepare_source(
+        tmp_path
+    )
+    expected_tree = _expected_tree_hash(
+        tmp_path, {"state.txt": "initial\n", "notes.txt": "recorded"}
+    )
+    trace_root = _prepare_trace(
+        tmp_path,
+        initial_commit,
+        final_tree_hash=expected_tree,
+        final_commit=None,
+    )
+    worktree_root = tmp_path / "worktrees"
+
+    def llm_factory():
+        return ScriptedLLM(
+            [
+                LLMResponse(
+                    tool_calls=[
+                        {
+                            "id": "l1",
+                            "name": "echo",
+                            "arguments": {"text": "hello"},
+                        }
+                    ],
+                    usage={"total_tokens": 7, "cost": 0.5},
+                ),
+                LLMResponse(
+                    tool_calls=[
+                        {
+                            "id": "l2",
+                            "name": "write",
+                            "arguments": {
+                                "path": "notes.txt",
+                                "content": "recorded",
+                            },
+                        }
+                    ],
+                    usage={"total_tokens": 9, "cost": 0.25},
+                ),
+                LLMResponse(
+                    content="live-done",
+                    usage={"total_tokens": 11, "cost": 0.125},
+                ),
+            ]
+        )
+
+    def factory(target: Path):
+        return _LiveFileTools(target)
+
+    store = SQLiteStateStore(tmp_path / "state.db")
+    try:
+        replayer = _build_live_replayer(
+            trace_root,
+            snapshotter,
+            store,
+            worktree_root,
+            registry_factory=factory,
+            llm_factory=llm_factory,
+        )
+        result = await replayer.replay(
+            "trace-mini", ReplayMode.SANDBOX_LIVE, llm_mode="live"
+        )
+    finally:
+        store.close()
+
+    assert result.status == "ok", result.mismatches
+    assert result.total_tokens == 27
+    assert result.total_cost == pytest.approx(0.875)
+    assert result.final_state == "COMPLETED"
+
+
+async def test_live_llm_cost_is_none_when_partial(tmp_path: Path) -> None:
+    snapshotter, _workspace, initial_commit, _source_head = _prepare_source(
+        tmp_path
+    )
+    expected_tree = _expected_tree_hash(
+        tmp_path, {"state.txt": "initial\n", "notes.txt": "recorded"}
+    )
+    trace_root = _prepare_trace(
+        tmp_path,
+        initial_commit,
+        final_tree_hash=expected_tree,
+        final_commit=None,
+    )
+    worktree_root = tmp_path / "worktrees"
+
+    def llm_factory():
+        return ScriptedLLM(
+            [
+                LLMResponse(
+                    tool_calls=[
+                        {
+                            "id": "l1",
+                            "name": "echo",
+                            "arguments": {"text": "hello"},
+                        }
+                    ],
+                    usage={"total_tokens": 7, "cost": 0.5},
+                ),
+                LLMResponse(
+                    tool_calls=[
+                        {
+                            "id": "l2",
+                            "name": "write",
+                            "arguments": {
+                                "path": "notes.txt",
+                                "content": "recorded",
+                            },
+                        }
+                    ],
+                    usage={"total_tokens": 9},
+                ),
+                LLMResponse(
+                    content="live-done",
+                    usage={"total_tokens": 11, "cost": 0.125},
+                ),
+            ]
+        )
+
+    def factory(target: Path):
+        return _LiveFileTools(target)
+
+    store = SQLiteStateStore(tmp_path / "state.db")
+    try:
+        replayer = _build_live_replayer(
+            trace_root,
+            snapshotter,
+            store,
+            worktree_root,
+            registry_factory=factory,
+            llm_factory=llm_factory,
+        )
+        result = await replayer.replay(
+            "trace-mini", ReplayMode.SANDBOX_LIVE, llm_mode="live"
+        )
+    finally:
+        store.close()
+
+    assert result.status == "ok", result.mismatches
+    assert result.total_cost is None
+
+
+async def test_live_refuses_to_delete_unregistered_target(
+    tmp_path: Path,
+) -> None:
+    snapshotter, workspace, initial_commit, source_head = _prepare_source(
+        tmp_path
+    )
+    source_content = (workspace / "state.txt").read_text(encoding="utf-8")
+    trace_root = _prepare_trace(
+        tmp_path, initial_commit, final_tree_hash=None, final_commit=None
+    )
+    worktree_root = tmp_path / "worktrees"
+    target = worktree_root / "trace-mini"
+    target.mkdir(parents=True)
+    sentinel = target / "keep.txt"
+    sentinel.write_text("do-not-delete", encoding="utf-8")
+
+    store = SQLiteStateStore(tmp_path / "state.db")
+    try:
+        replayer = _build_live_replayer(
+            trace_root, snapshotter, store, worktree_root
+        )
+        with pytest.raises(HarnessError) as excinfo:
+            await replayer.replay(
+                "trace-mini", ReplayMode.SANDBOX_LIVE, llm_mode="recorded"
+            )
+    finally:
+        store.close()
+
+    assert excinfo.value.code == "replay_worktree_target_exists"
+    assert sentinel.read_text(encoding="utf-8") == "do-not-delete"
+    assert snapshotter.current_head() == source_head
+    assert (workspace / "state.txt").read_text(encoding="utf-8") == (
+        source_content
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    ["../victim", "../../victim", "a/b", "..", ".", "__ABS__"],
+)
+async def test_live_rejects_unsafe_trace_id(
+    tmp_path: Path, bad_id: str
+) -> None:
+    snapshotter, workspace, initial_commit, source_head = _prepare_source(
+        tmp_path
+    )
+    source_content = (workspace / "state.txt").read_text(encoding="utf-8")
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    sentinel = victim / "keep.txt"
+    sentinel.write_text("victim", encoding="utf-8")
+    trace_root = tmp_path / "traces"
+    worktree_root = tmp_path / "worktrees"
+    trace_id = str((tmp_path / "absolute").resolve()) if bad_id == "__ABS__" else bad_id
+
+    store = SQLiteStateStore(tmp_path / "state.db")
+    try:
+        replayer = _build_live_replayer(
+            trace_root, snapshotter, store, worktree_root
+        )
+        with pytest.raises(HarnessError) as excinfo:
+            await replayer.replay(
+                trace_id, ReplayMode.SANDBOX_LIVE, llm_mode="recorded"
+            )
+    finally:
+        store.close()
+
+    assert excinfo.value.code == "replay_trace_invalid"
+    assert sentinel.read_text(encoding="utf-8") == "victim"
+    assert not worktree_root.exists()
+    assert snapshotter.current_head() == source_head
+    assert (workspace / "state.txt").read_text(encoding="utf-8") == (
+        source_content
+    )
+
+
+async def test_live_rejects_target_inside_source_workspace(
+    tmp_path: Path,
+) -> None:
+    snapshotter, workspace, initial_commit, source_head = _prepare_source(
+        tmp_path
+    )
+    source_content = (workspace / "state.txt").read_text(encoding="utf-8")
+    trace_root = _prepare_trace(
+        tmp_path, initial_commit, final_tree_hash=None, final_commit=None
+    )
+
+    store = SQLiteStateStore(tmp_path / "state.db")
+    try:
+        replayer = _build_live_replayer(
+            trace_root, snapshotter, store, workspace
+        )
+        with pytest.raises(HarnessError) as excinfo:
+            await replayer.replay(
+                "trace-mini", ReplayMode.SANDBOX_LIVE, llm_mode="recorded"
+            )
+    finally:
+        store.close()
+
+    assert excinfo.value.code == "replay_worktree_failed"
+    assert not (workspace / "trace-mini").exists()
+    assert snapshotter.current_head() == source_head
+    assert (workspace / "state.txt").read_text(encoding="utf-8") == (
+        source_content
+    )
+
+
+async def test_live_rejects_corrupt_trace(tmp_path: Path) -> None:
+    snapshotter, workspace, initial_commit, source_head = _prepare_source(
+        tmp_path
+    )
+    source_content = (workspace / "state.txt").read_text(encoding="utf-8")
+    trace_root = _prepare_trace(
+        tmp_path, initial_commit, final_tree_hash=None, final_commit=None
+    )
+    spans_path = trace_root / "trace-mini" / "spans.jsonl"
+    lines = []
+    for line in spans_path.read_text(encoding="utf-8").splitlines():
+        span = json.loads(line)
+        if span["type"] == "TOOL_EXEC" and span["status"] == "ok":
+            span["attributes"].pop("tool_call_seq", None)
+        lines.append(json.dumps(span))
+    spans_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    worktree_root = tmp_path / "worktrees"
+    store = SQLiteStateStore(tmp_path / "state.db")
+    try:
+        replayer = _build_live_replayer(
+            trace_root, snapshotter, store, worktree_root
+        )
+        with pytest.raises(HarnessError) as excinfo:
+            await replayer.replay(
+                "trace-mini", ReplayMode.SANDBOX_LIVE, llm_mode="recorded"
+            )
+    finally:
+        store.close()
+
+    assert excinfo.value.code == "replay_span_invalid"
+    assert not worktree_root.exists()
     assert snapshotter.current_head() == source_head
     assert (workspace / "state.txt").read_text(encoding="utf-8") == (
         source_content

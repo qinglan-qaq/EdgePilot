@@ -33,11 +33,15 @@ Runtime factory contract::
 The replayer always passes keyword arguments.  In mock mode ``workspace`` is
 the restored real snapshotter so the runtime's ``current_head`` /
 checkpoint seam keeps working; a factory that ignores it must still accept the
-keyword.
+keyword.  In live mode ``workspace`` is the isolated worktree adapter.  When
+``live_tool_registry_factory`` is supplied it receives the actual worktree path
+and is used for live tools; otherwise ``tool_registry`` must already be bound to
+that target by the caller.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import inspect
 import json
@@ -133,6 +137,22 @@ def _usage_cost(usage: Any) -> float | None:
     return None
 
 
+def _usages_cost(usages: list[dict]) -> float | None:
+    """Sum live usage costs; any token-bearing usage without cost -> None."""
+    total = 0.0
+    saw_token_usage = False
+    for usage in usages:
+        cost = _usage_cost(usage)
+        if _usage_total(usage) > 0:
+            saw_token_usage = True
+            if cost is None:
+                return None
+            total += cost
+        elif cost is not None:
+            total += cost
+    return total if saw_token_usage else None
+
+
 async def _invoke(fn: Callable[..., Any], *args: Any) -> Any:
     """Call a sync or async seam without knowing which one it is."""
     if inspect.iscoroutinefunction(fn):
@@ -143,10 +163,49 @@ async def _invoke(fn: Callable[..., Any], *args: Any) -> Any:
     return value
 
 
+def _validate_trace_id(trace_id: str) -> str:
+    """Require ``trace_id`` to be exactly one safe path component."""
+    if not isinstance(trace_id, str) or not trace_id:
+        raise HarnessError(
+            "replay_trace_invalid", "trace_id must be a non-empty string"
+        )
+    if trace_id in (".", ".."):
+        raise HarnessError(
+            "replay_trace_invalid", f"invalid trace_id: {trace_id!r}"
+        )
+    if "/" in trace_id or "\\" in trace_id:
+        raise HarnessError(
+            "replay_trace_invalid",
+            f"trace_id must not contain path separators: {trace_id!r}",
+        )
+    if Path(trace_id).is_absolute() or Path(trace_id).name != trace_id:
+        raise HarnessError(
+            "replay_trace_invalid",
+            f"trace_id must be one relative path component: {trace_id!r}",
+        )
+    return trace_id
+
+
 def _load_trace(
     trace_root: Path, trace_id: str
 ) -> tuple[_TraceManifest, list[SpanRecord]]:
-    directory = trace_root / trace_id
+    _validate_trace_id(trace_id)
+    root = Path(trace_root).resolve()
+    directory = Path(trace_root) / trace_id
+    try:
+        resolved = directory.resolve()
+    except OSError as exc:
+        raise HarnessError(
+            "replay_trace_invalid",
+            f"trace directory cannot be resolved: {exc}",
+        ) from exc
+    if resolved.parent != root:
+        raise HarnessError(
+            "replay_trace_invalid",
+            f"trace directory escapes trace_root: {resolved}",
+            detail={"trace_root": str(root), "trace_dir": str(resolved)},
+        )
+    directory = resolved
     try:
         raw_manifest = json.loads(
             (directory / "manifest.json").read_text(encoding="utf-8")
@@ -334,23 +393,12 @@ def _recorded_final_output(spans: list[SpanRecord]) -> Any:
     return final
 
 
-def _recorded_tool_sequence(
-    spans: list[SpanRecord],
-) -> list[tuple[int, str, str]]:
-    sequence: list[tuple[int, str, str]] = []
-    for span in spans:
-        if span.type != "TOOL_EXEC" or span.status != "ok":
-            continue
-        attributes = span.attributes or {}
-        sequence.append(
-            (
-                attributes.get("tool_call_seq"),
-                span.name,
-                attributes.get("args_hash"),
-            )
-        )
-    sequence.sort(key=lambda item: item[0])
-    return sequence
+def _recorded_tool_errors(index: dict[tuple[int, str, str], dict]) -> int:
+    return sum(
+        1
+        for output in index.values()
+        if not ToolResult.model_validate(output).ok
+    )
 
 
 class RecordedTools:
@@ -439,14 +487,37 @@ class _LiveTools:
         self.seq += 1
         digest = _args_hash(normalize_artifacts(redact(args)))
         self.calls.append((self.seq, name, digest))
-        # Real side effect: never fabricate a result here.
-        result = await _invoke(self.registry.execute, name, args, ctx)
+        # Real side effect: never fabricate a result here.  A raised tool is
+        # still a tool error for replay comparison purposes.
+        try:
+            result = await _invoke(self.registry.execute, name, args, ctx)
+        except BaseException:
+            self.tool_errors += 1
+            raise
         if isinstance(result, dict):
             ok = bool(result.get("ok", True))
         else:
             ok = bool(getattr(result, "ok", True))
         if not ok:
             self.tool_errors += 1
+        return result
+
+
+class _MeteredLLM:
+    """Wrap a live LLM and collect the actual usage returned per call."""
+
+    def __init__(self, llm: Any) -> None:
+        self.llm = llm
+        self.usages: list[dict] = []
+
+    async def complete(self, messages, tools, *, run_id: str, step_id: str):
+        result = self.llm.complete(
+            messages, tools, run_id=run_id, step_id=step_id
+        )
+        if inspect.isawaitable(result):
+            result = await result
+        usage = getattr(result, "usage", None)
+        self.usages.append(usage if isinstance(usage, dict) else {})
         return result
 
 
@@ -471,6 +542,7 @@ class _LiveWorktreeWorkspace:
                 return SimpleNamespace(
                     step_id=step_id,
                     commit_hash=self.current_head(),
+                    metadata=metadata or {},
                     noop=True,
                 )
             self.snapshotter.git("add", "-A", cwd=self.target)
@@ -483,6 +555,7 @@ class _LiveWorktreeWorkspace:
             return SimpleNamespace(
                 step_id=step_id,
                 commit_hash=self.current_head(),
+                metadata=metadata or {},
                 noop=False,
             )
 
@@ -506,16 +579,24 @@ class TrajectoryReplayer:
         snapshotter_factory: Callable[[str], Any],
         llm_factory: Callable[[], Any],
         worktree_root: Path | None = None,
+        live_tool_registry_factory: Callable[[Path], Any] | None = None,
     ) -> None:
-        self.trace_root = Path(trace_root)
+        self.trace_root = Path(trace_root).resolve()
         self.runtime_factory = runtime_factory
         self.tool_registry = tool_registry
         self.sandbox_manager = sandbox_manager
         self.snapshotter_factory = snapshotter_factory
         self.llm_factory = llm_factory
         self.worktree_root = (
-            Path(worktree_root) if worktree_root is not None else None
+            Path(worktree_root).expanduser().resolve()
+            if worktree_root is not None
+            else None
         )
+        # When provided, live replay builds the real registry bound to the
+        # actual worktree path.  Otherwise ``tool_registry`` must already be
+        # bound to that target by the caller.
+        self.live_tool_registry_factory = live_tool_registry_factory
+        self._live_locks: dict[str, asyncio.Lock] = {}
 
     async def replay(
         self,
@@ -541,16 +622,19 @@ class TrajectoryReplayer:
         started = time.monotonic()
         manifest, spans = _load_trace(self.trace_root, trace_id)
         if mode == ReplayMode.SANDBOX_LIVE:
-            return await self._replay_live(
-                trace_id,
-                manifest,
-                spans,
-                llm_mode=llm_mode,
-                started=started,
-            )
+            lock = self._live_locks.setdefault(trace_id, asyncio.Lock())
+            async with lock:
+                return await self._replay_live(
+                    trace_id,
+                    manifest,
+                    spans,
+                    llm_mode=llm_mode,
+                    started=started,
+                )
 
         index = _tool_index(spans)
-        expected_sequence = _recorded_tool_sequence(spans)
+        expected_sequence = sorted(index.keys())
+        expected_tool_errors = _recorded_tool_errors(index)
         expected_tokens = _recorded_tokens(spans)
         expected_output = _recorded_final_output(spans)
         total_cost = _recorded_cost(spans)
@@ -639,6 +723,14 @@ class TrajectoryReplayer:
                     "actual": run_result.total_tokens,
                 }
             )
+        if tools.tool_errors != expected_tool_errors:
+            mismatches.append(
+                {
+                    "field": "tool_errors",
+                    "expected": expected_tool_errors,
+                    "actual": tools.tool_errors,
+                }
+            )
 
         final_commit = None
         head = getattr(snapshotter, "current_head", None)
@@ -650,17 +742,28 @@ class TrajectoryReplayer:
                 logger.warning(
                     "replay: final workspace HEAD lookup failed: %s", exc
                 )
+        if final_commit is None:
+            mismatches.append(
+                {
+                    "field": "final_workspace_commit",
+                    "expected": "non-null",
+                    "actual": None,
+                }
+            )
 
-        if mismatches:
-            status: Literal["ok", "mismatch", "error"] = "mismatch"
-            if run_result.status.value == "FAILED":
-                status = "error"
-                mismatches.append(
-                    {
-                        "field": "run_error",
-                        "error_code": run_result.error_code,
-                    }
-                )
+        # A FAILED runtime is always an error replay, even if the recorded
+        # trace also ended FAILED: live/mock replay does not certify a failed
+        # run as successful.
+        if run_result.status.value == "FAILED":
+            status: Literal["ok", "mismatch", "error"] = "error"
+            mismatches.append(
+                {
+                    "field": "run_error",
+                    "error_code": run_result.error_code,
+                }
+            )
+        elif mismatches:
+            status = "mismatch"
         else:
             status = "ok"
 
@@ -683,42 +786,153 @@ class TrajectoryReplayer:
 
     # -- SANDBOX_LIVE ------------------------------------------------------
 
-    def _live_target(self, trace_id: str) -> tuple[Path, Path | None]:
+    def _live_target(
+        self, trace_id: str, snapshotter: Any
+    ) -> tuple[Path, Path | None, Path]:
+        _validate_trace_id(trace_id)
         if self.worktree_root is not None:
+            root = self.worktree_root
             try:
-                self.worktree_root.mkdir(parents=True, exist_ok=True)
+                root.mkdir(parents=True, exist_ok=True)
             except OSError as exc:
                 raise HarnessError(
                     "replay_worktree_failed",
-                    f"cannot create worktree_root {self.worktree_root}: {exc}",
+                    f"cannot create worktree_root {root}: {exc}",
                 ) from exc
-            return self.worktree_root / trace_id, None
-        temp_root = Path(
-            tempfile.mkdtemp(prefix=f"omniharness-replay-{trace_id}-")
-        )
-        return temp_root / "worktree", temp_root
+            target = root / trace_id
+            allowed_root = root
+            try:
+                resolved = target.resolve()
+            except OSError as exc:
+                raise HarnessError(
+                    "replay_worktree_failed",
+                    f"cannot resolve replay target {target}: {exc}",
+                ) from exc
+            if resolved.parent != root:
+                raise HarnessError(
+                    "replay_worktree_failed",
+                    f"replay target escapes worktree_root: {resolved}",
+                    detail={"worktree_root": str(root), "target": str(resolved)},
+                )
+        else:
+            temp_root = Path(
+                tempfile.mkdtemp(prefix=f"omniharness-replay-{trace_id}-")
+            )
+            allowed_root = temp_root.resolve()
+            target = temp_root / "worktree"
+            resolved = target.resolve()
+            if resolved.parent != allowed_root:
+                raise HarnessError(
+                    "replay_worktree_failed",
+                    f"temporary replay target escapes its root: {resolved}",
+                )
+
+        source = getattr(snapshotter, "workspace_dir", None)
+        if source is not None:
+            try:
+                source_root = Path(source).resolve()
+                resolved.relative_to(source_root)
+            except ValueError:
+                pass
+            except OSError as exc:
+                raise HarnessError(
+                    "replay_worktree_failed",
+                    f"cannot resolve source workspace {source}: {exc}",
+                ) from exc
+            else:
+                raise HarnessError(
+                    "replay_worktree_failed",
+                    f"replay target is inside the source workspace: {resolved}",
+                    detail={
+                        "source": str(source_root),
+                        "target": str(resolved),
+                    },
+                )
+        return target, (None if self.worktree_root is not None else temp_root), allowed_root
 
     @staticmethod
-    def _remove_worktree(snapshotter: Any, target: Path) -> None:
-        """Best-effort removal; only the known target directory is deleted."""
+    def _registered_worktrees(snapshotter: Any) -> set[Path]:
+        completed = snapshotter.git("worktree", "list", "--porcelain")
+        registered: set[Path] = set()
+        for line in (completed.stdout or "").splitlines():
+            if not line.startswith("worktree "):
+                continue
+            value = line[len("worktree ") :].strip()
+            if not value:
+                continue
+            try:
+                registered.add(Path(value).resolve())
+            except OSError:
+                registered.add(Path(value))
+        return registered
+
+    @classmethod
+    def _remove_worktree(
+        cls,
+        snapshotter: Any,
+        target: Path,
+        *,
+        added: bool,
+        allowed_root: Path | None,
+    ) -> None:
+        """Remove a registered worktree; rmtree only a target we created."""
         try:
-            snapshotter.git(
-                "worktree", "remove", "--force", str(target), check=False
-            )
+            registered = cls._registered_worktrees(snapshotter)
         except Exception as exc:
             logger.warning(
-                "replay: git worktree remove failed for %s: %s", target, exc
+                "replay: git worktree list failed during cleanup: %s", exc
             )
+            registered = set()
         try:
-            snapshotter.git("worktree", "prune", check=False)
-        except Exception as exc:
-            logger.warning("replay: git worktree prune failed: %s", exc)
-        if target.exists():
-            shutil.rmtree(target, ignore_errors=True)
+            resolved_target = target.resolve()
+        except OSError:
+            resolved_target = target
+        if resolved_target in registered:
+            try:
+                snapshotter.git(
+                    "worktree",
+                    "remove",
+                    "--force",
+                    str(target),
+                    check=False,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "replay: git worktree remove failed for %s: %s",
+                    target,
+                    exc,
+                )
             try:
                 snapshotter.git("worktree", "prune", check=False)
-            except Exception:
+            except Exception as exc:
+                logger.warning("replay: git worktree prune failed: %s", exc)
+
+        if not added:
+            return
+        if target.is_symlink():
+            # Never follow a symlink planted at the target: unlink only the
+            # link itself.
+            try:
+                target.unlink()
+            except OSError:
                 pass
+        elif target.exists():
+            if allowed_root is None:
+                return
+            try:
+                resolved = target.resolve()
+            except OSError:
+                return
+            if resolved.parent != allowed_root:
+                logger.warning(
+                    "replay: refusing to delete out-of-root target %s", target
+                )
+                return
+            shutil.rmtree(target, ignore_errors=True)
+        try:
+            snapshotter.git("worktree", "prune", check=False)
+        except Exception:
+            pass
 
     async def _replay_live(
         self,
@@ -729,21 +943,29 @@ class TrajectoryReplayer:
         llm_mode: Literal["live", "recorded"],
         started: float,
     ) -> ReplayResult:
-        expected_sequence = _recorded_tool_sequence(spans)
+        # Validate the recorded tool index in both modes: a corrupt trace must
+        # fail typed before any worktree is created.
+        index = _tool_index(spans)
+        expected_sequence = sorted(index.keys())
+        expected_tool_errors = _recorded_tool_errors(index)
         expected_tokens = _recorded_tokens(spans)
         expected_output = _recorded_final_output(spans)
-        total_cost = _recorded_cost(spans)
+        live_llm = llm_mode == "live"
 
-        llm = (
-            RecordedLLM(_recorded_llm_responses(spans))
-            if llm_mode == "recorded"
-            else self.llm_factory()
-        )
-        tools = _LiveTools(self.tool_registry)
+        meter: _MeteredLLM | None = None
+        if live_llm:
+            meter = _MeteredLLM(self.llm_factory())
+            llm = meter
+            total_cost: float | None = None
+        else:
+            llm = RecordedLLM(_recorded_llm_responses(spans))
+            total_cost = _recorded_cost(spans)
 
         snapshotter: Any = None
         target: Path | None = None
         temp_root: Path | None = None
+        allowed_root: Path | None = None
+        added = False
         try:
             try:
                 snapshotter = self.snapshotter_factory(
@@ -771,9 +993,79 @@ class TrajectoryReplayer:
                     "snapshotter has no git() seam",
                 )
 
-            target, temp_root = self._live_target(trace_id)
+            target, temp_root, allowed_root = self._live_target(
+                trace_id, snapshotter
+            )
+
+            expected_tree = manifest.final_tree_hash
+            if expected_tree is None and manifest.final_commit:
+                try:
+                    expected_tree = git(
+                        "rev-parse", f"{manifest.final_commit}^{{tree}}"
+                    ).stdout.strip()
+                except Exception as exc:
+                    raise HarnessError(
+                        "replay_worktree_failed",
+                        f"cannot resolve final_commit "
+                        f"{manifest.final_commit}: {exc}",
+                        detail={
+                            "final_commit": manifest.final_commit,
+                        },
+                    ) from exc
+                if not expected_tree:
+                    raise HarnessError(
+                        "replay_worktree_failed",
+                        f"final_commit {manifest.final_commit} has no tree",
+                    )
+
             recovery_started = time.monotonic()
-            self._remove_worktree(snapshotter, target)
+            # recovery_ms is a documented proxy: elapsed time for stale
+            # worktree removal + `git worktree add` (restore-to-run start).
+            try:
+                registered = self._registered_worktrees(snapshotter)
+            except Exception as exc:
+                raise HarnessError(
+                    "replay_worktree_failed",
+                    f"cannot list Git worktrees: {exc}",
+                ) from exc
+
+            try:
+                resolved_target = target.resolve()
+            except OSError:
+                resolved_target = target
+            if resolved_target in registered:
+                # Registered stale worktree from an interrupted earlier run.
+                self._remove_worktree(
+                    snapshotter,
+                    target,
+                    added=False,
+                    allowed_root=allowed_root,
+                )
+                try:
+                    still_registered = (
+                        target.resolve()
+                        in self._registered_worktrees(snapshotter)
+                    )
+                except Exception:
+                    still_registered = True
+                if still_registered and (
+                    target.is_symlink() or target.exists()
+                ):
+                    raise HarnessError(
+                        "replay_worktree_target_exists",
+                        f"registered worktree could not be removed: {target}",
+                        detail={"target": str(target)},
+                    )
+
+            if target.is_symlink() or target.exists():
+                # Unregistered pre-existing path: never delete it.
+                raise HarnessError(
+                    "replay_worktree_target_exists",
+                    f"replay target already exists and is not a "
+                    f"registered worktree: {target}",
+                    detail={"target": str(target)},
+                )
+
             try:
                 await _invoke(
                     git,
@@ -783,8 +1075,8 @@ class TrajectoryReplayer:
                     str(target),
                     manifest.initial_commit,
                 )
+                added = True
             except Exception as exc:
-                self._remove_worktree(snapshotter, target)
                 raise HarnessError(
                     "replay_worktree_failed",
                     f"cannot create replay worktree at {target}: {exc}",
@@ -797,6 +1089,17 @@ class TrajectoryReplayer:
                 0, int((time.monotonic() - recovery_started) * 1000)
             )
 
+            registry = self.tool_registry
+            if self.live_tool_registry_factory is not None:
+                try:
+                    registry = self.live_tool_registry_factory(target)
+                except Exception as exc:
+                    raise HarnessError(
+                        "replay_worktree_failed",
+                        f"live_tool_registry_factory failed: {exc}",
+                    ) from exc
+            tools = _LiveTools(registry)
+
             adapter = _LiveWorktreeWorkspace(snapshotter, target)
             runtime = self.runtime_factory(
                 tools=tools, llm=llm, workspace=adapter
@@ -807,6 +1110,9 @@ class TrajectoryReplayer:
                     "workspace_id": manifest.workspace_id,
                 }
             )
+
+            if meter is not None:
+                total_cost = _usages_cost(meter.usages)
 
             final_commit: str | None = None
             actual_tree: str | None = None
@@ -840,14 +1146,23 @@ class TrajectoryReplayer:
                         "actual": actual_state,
                     }
                 )
-            if run_result.final_output != expected_output:
-                mismatches.append(
-                    {
-                        "field": "final_output",
-                        "expected": expected_output,
-                        "actual": run_result.final_output,
-                    }
-                )
+            if not live_llm:
+                if run_result.final_output != expected_output:
+                    mismatches.append(
+                        {
+                            "field": "final_output",
+                            "expected": expected_output,
+                            "actual": run_result.final_output,
+                        }
+                    )
+                if run_result.total_tokens != expected_tokens:
+                    mismatches.append(
+                        {
+                            "field": "total_tokens",
+                            "expected": expected_tokens,
+                            "actual": run_result.total_tokens,
+                        }
+                    )
             observed_sequence = list(tools.calls)
             if observed_sequence != expected_sequence:
                 mismatches.append(
@@ -861,23 +1176,30 @@ class TrajectoryReplayer:
                         ],
                     }
                 )
-            if run_result.total_tokens != expected_tokens:
+            if tools.tool_errors != expected_tool_errors:
                 mismatches.append(
                     {
-                        "field": "total_tokens",
-                        "expected": expected_tokens,
-                        "actual": run_result.total_tokens,
+                        "field": "tool_errors",
+                        "expected": expected_tool_errors,
+                        "actual": tools.tool_errors,
                     }
                 )
-            if manifest.final_tree_hash is not None:
-                if actual_tree != manifest.final_tree_hash:
-                    mismatches.append(
-                        {
-                            "field": "final_tree_hash",
-                            "expected": manifest.final_tree_hash,
-                            "actual": actual_tree,
-                        }
-                    )
+            if expected_tree is not None and actual_tree != expected_tree:
+                mismatches.append(
+                    {
+                        "field": "final_tree_hash",
+                        "expected": expected_tree,
+                        "actual": actual_tree,
+                    }
+                )
+            if final_commit is None:
+                mismatches.append(
+                    {
+                        "field": "final_workspace_commit",
+                        "expected": "non-null",
+                        "actual": None,
+                    }
+                )
 
             if run_result.status.value == "FAILED":
                 status: Literal["ok", "mismatch", "error"] = "error"
@@ -910,6 +1232,11 @@ class TrajectoryReplayer:
             )
         finally:
             if snapshotter is not None and target is not None:
-                self._remove_worktree(snapshotter, target)
+                self._remove_worktree(
+                    snapshotter,
+                    target,
+                    added=added,
+                    allowed_root=allowed_root,
+                )
             if temp_root is not None:
                 shutil.rmtree(temp_root, ignore_errors=True)
