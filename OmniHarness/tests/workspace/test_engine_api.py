@@ -960,3 +960,69 @@ def test_read_file_lists_workspace(tmp_path, monkeypatch) -> None:
             "mode": files[0]["mode"],
         }
     ]
+
+
+def test_workspace_head_route(tmp_path, monkeypatch) -> None:
+    workspace_root = tmp_path / "ws1"
+    workspace_root.mkdir()
+    (workspace_root / "a.txt").write_text("one\n", encoding="utf-8")
+    engine_mod = _reload_engine(monkeypatch, tmp_path)
+    _install_fake(monkeypatch, engine_mod, FakeDocker())
+    client = TestClient(engine_mod.app)
+
+    response = client.get(
+        "/internal/v1/workspaces/ws1/head", headers=_headers()
+    )
+    missing = client.get(
+        "/internal/v1/workspaces/absent/head", headers=_headers()
+    )
+
+    assert response.status_code == 200
+    assert len(response.json()["commit_hash"]) == 40
+    assert missing.status_code == 404
+    assert missing.json()["code"] == "workspace_not_found"
+
+
+def test_workspace_checkpoints_route_lists_checkpoints(
+    tmp_path, monkeypatch
+) -> None:
+    workspace_root = tmp_path / "ws1"
+    workspace_root.mkdir()
+    (workspace_root / "a.txt").write_text("zero\n", encoding="utf-8")
+    engine_mod = _reload_engine(monkeypatch, tmp_path)
+    _install_fake(monkeypatch, engine_mod, FakeDocker())
+    client = TestClient(engine_mod.app)
+
+    client.post(
+        "/internal/v1/workspaces/ws1/checkpoints",
+        json={"step_id": "baseline", "metadata": {}},
+        headers=_headers(),
+    )
+    (workspace_root / "a.txt").write_text("one\n", encoding="utf-8")
+    first = client.post(
+        "/internal/v1/workspaces/ws1/checkpoints",
+        json={"step_id": "step-1", "metadata": {}},
+        headers=_headers(),
+    ).json()
+    (workspace_root / "a.txt").write_text("two\n", encoding="utf-8")
+    second = client.post(
+        "/internal/v1/workspaces/ws1/checkpoints",
+        json={"step_id": "step-2", "metadata": {}},
+        headers=_headers(),
+    ).json()
+
+    response = client.get(
+        "/internal/v1/workspaces/ws1/checkpoints", headers=_headers()
+    )
+    missing = client.get(
+        "/internal/v1/workspaces/absent/checkpoints", headers=_headers()
+    )
+
+    assert response.status_code == 200
+    checkpoints = response.json()["checkpoints"]
+    by_step = {item["step_id"]: item for item in checkpoints}
+    assert set(by_step) == {"step-1", "step-2"}
+    assert by_step["step-1"]["commit_hash"] == first["commit_hash"]
+    assert by_step["step-2"]["commit_hash"] == second["commit_hash"]
+    assert missing.status_code == 404
+    assert missing.json()["code"] == "workspace_not_found"

@@ -619,6 +619,27 @@ def checkpoint(workspace_id: str, body: CheckpointBody) -> dict[str, Any]:
             return result.model_dump(mode="json")
 
 
+@app.get("/internal/v1/workspaces/{workspace_id}/head")
+def workspace_head(workspace_id: str) -> dict[str, Any]:
+    """Return the workspace's current HEAD without creating anything."""
+    _assert_workspace_id(workspace_id)
+    snapshotter = _snapshotter(workspace_id, create=False)
+    return {"commit_hash": snapshotter.current_head()}
+
+
+@app.get("/internal/v1/workspaces/{workspace_id}/checkpoints")
+def list_checkpoints(workspace_id: str) -> dict[str, Any]:
+    """List checkpoints recorded for the workspace."""
+    _assert_workspace_id(workspace_id)
+    snapshotter = _snapshotter(workspace_id, create=False)
+    return {
+        "checkpoints": [
+            checkpoint.model_dump(mode="json")
+            for checkpoint in snapshotter.list_checkpoints()
+        ]
+    }
+
+
 @app.post("/internal/v1/workspaces/{workspace_id}/rollback")
 def rollback(workspace_id: str, body: RollbackBody) -> dict[str, Any]:
     _assert_workspace_id(workspace_id)

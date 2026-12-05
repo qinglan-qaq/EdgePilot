@@ -1,0 +1,292 @@
+"""Production wiring for the harness control plane (spec §10.2, Task 3).
+
+Run with uvicorn's factory mode so importing this module never builds a runtime
+or connects to anything::
+
+    uvicorn harness_control.production:create_production_app --factory \\
+        --host 0.0.0.0 --port 8100
+
+Environment:
+- ``HARNESS_ENGINE_URL`` / ``HARNESS_ENGINE_TOKEN``: workspace-engine.
+- ``HARNESS_STATE_DB``: SQLite state store path (shared singleton).
+- ``HARNESS_TRACE_ROOT``: trace directory root (shared singleton recorder).
+- ``HARNESS_LLM_URL`` / ``HARNESS_LLM_TOKEN``: OpenAI-compatible endpoint.
+- ``HARNESS_CONTROL_TOKEN``: Bearer token for this control plane.
+"""
+
+from __future__ import annotations
+
+import inspect
+import logging
+import os
+import threading
+from pathlib import Path
+from typing import Any
+
+import httpx
+from fastapi import FastAPI
+
+from eval.recorder import TraceRecorder
+from runtime.engine import HarnessRuntime
+from runtime.models import HarnessError, LLMResponse
+from runtime.state_store import SQLiteStateStore
+
+from .app import create_app
+from .service import HarnessControlService
+from .tools import SandboxToolRegistry
+from .workspace_http import EngineSandbox, EngineWorkspace, EngineWorkspaceOps
+
+logger = logging.getLogger(__name__)
+
+_STORE: SQLiteStateStore | None = None
+_RECORDER: TraceRecorder | None = None
+_SINGLETON_LOCK = threading.Lock()
+
+
+def _required_env(name: str) -> str:
+    value = os.environ.get(name)
+    if not value:
+        raise RuntimeError(f"{name} is not configured")
+    return value
+
+
+def _state_store() -> SQLiteStateStore:
+    global _STORE
+    if _STORE is None:
+        with _SINGLETON_LOCK:
+            if _STORE is None:
+                _STORE = SQLiteStateStore(_required_env("HARNESS_STATE_DB"))
+    return _STORE
+
+
+def _trace_recorder() -> TraceRecorder:
+    global _RECORDER
+    if _RECORDER is None:
+        with _SINGLETON_LOCK:
+            if _RECORDER is None:
+                _RECORDER = TraceRecorder(
+                    Path(_required_env("HARNESS_TRACE_ROOT"))
+                )
+    return _RECORDER
+
+
+def _tool_payload(spec: Any) -> dict[str, Any]:
+    if isinstance(spec, dict):
+        name = spec.get("name")
+        description = spec.get("description", "")
+        parameters = spec.get("input_schema") or {}
+    else:
+        name = getattr(spec, "name", None)
+        description = getattr(spec, "description", "")
+        parameters = getattr(spec, "input_schema", None) or {}
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": parameters
+            or {"type": "object", "properties": {}},
+        },
+    }
+
+
+class HttpLLM:
+    """Single-request OpenAI-compatible chat-completions client."""
+
+    def __init__(
+        self,
+        base_url: str,
+        token: str,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        model: str = "omniharness",
+        timeout_sec: float = 60.0,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.token = token
+        self.transport = transport
+        self.model = model
+        self.timeout_sec = timeout_sec
+
+    @property
+    def endpoint(self) -> str:
+        return f"{self.base_url}/v1/chat/completions"
+
+    async def complete(
+        self,
+        messages: list[dict],
+        tools: list[Any] | None = None,
+        *,
+        run_id: str | None = None,
+        step_id: str | None = None,
+    ) -> LLMResponse:
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": [dict(message) for message in messages],
+        }
+        openai_tools = [_tool_payload(spec) for spec in tools or []]
+        if openai_tools:
+            payload["tools"] = openai_tools
+            payload["tool_choice"] = "auto"
+
+        headers = {}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        try:
+            async with httpx.AsyncClient(
+                transport=self.transport, timeout=self.timeout_sec
+            ) as client:
+                response = await client.post(
+                    self.endpoint, json=payload, headers=headers
+                )
+        except httpx.HTTPError as exc:
+            raise HarnessError(
+                "llm_unreachable",
+                f"LLM request failed: {exc}",
+                retryable=True,
+            ) from exc
+
+        if response.status_code >= 400:
+            code = "llm_http_error"
+            message = f"LLM returned {response.status_code}"
+            detail: dict[str, Any] = {}
+            retryable = response.status_code >= 500
+            try:
+                body = response.json()
+            except ValueError:
+                body = None
+            if isinstance(body, dict):
+                code = str(body.get("code") or code)
+                message = str(body.get("message") or message)
+                if isinstance(body.get("detail"), dict):
+                    detail = body["detail"]
+                retryable = bool(body.get("retryable")) or retryable
+            raise HarnessError(
+                code, message, retryable=retryable, detail=detail
+            )
+
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise HarnessError(
+                "llm_invalid_response",
+                "LLM returned a non-JSON body",
+                retryable=True,
+            ) from exc
+        choices = body.get("choices") if isinstance(body, dict) else None
+        message = (
+            choices[0].get("message") if choices else {}
+        ) or {}
+        content = message.get("content")
+        if content is not None and not isinstance(content, str):
+            content = str(content)
+        return LLMResponse(
+            content=content,
+            tool_calls=list(message.get("tool_calls") or []),
+            usage=dict(body.get("usage") or {}),
+            raw=body if isinstance(body, dict) else None,
+            model=str(body.get("model") or self.model),
+        )
+
+
+class RecorderTraceLifecycle:
+    """Trace lifecycle that records initial/final workspace commits."""
+
+    def __init__(self, recorder: Any, workspace_ops: Any) -> None:
+        self.recorder = recorder
+        self.workspace_ops = workspace_ops
+        self._workspace_by_trace: dict[str, str] = {}
+
+    async def _head(self, workspace_id: str) -> str | None:
+        value = self.workspace_ops.head(workspace_id)
+        if inspect.isawaitable(value):
+            value = await value
+        return value if isinstance(value, str) else None
+
+    async def start(self, run_id: str, workspace_id: str) -> str:
+        initial_commit = await self._head(workspace_id)
+        trace_id = await self.recorder.start_trace(
+            run_id, workspace_id, initial_commit
+        )
+        self._workspace_by_trace[trace_id] = workspace_id
+        return trace_id
+
+    async def close(self, trace_id: str, status: str) -> None:
+        final_commit: str | None = None
+        workspace_id = self._workspace_by_trace.pop(trace_id, None)
+        if workspace_id is not None:
+            try:
+                final_commit = await self._head(workspace_id)
+            except Exception:
+                logger.warning(
+                    "could not resolve final commit for trace %s",
+                    trace_id,
+                    exc_info=True,
+                )
+        try:
+            await self.recorder.close(trace_id, status, final_commit)
+        except Exception:
+            logger.exception("failed to close trace %s", trace_id)
+
+
+def build_runtime(workspace_id: str) -> HarnessRuntime:
+    """Build one runtime bound to ``workspace_id`` (one per run)."""
+    engine_url = _required_env("HARNESS_ENGINE_URL")
+    engine_token = _required_env("HARNESS_ENGINE_TOKEN")
+    llm_url = _required_env("HARNESS_LLM_URL")
+    llm_token = os.environ.get("HARNESS_LLM_TOKEN", "")
+
+    store = _state_store()
+    recorder = _trace_recorder()
+    workspace = EngineWorkspace(engine_url, engine_token, workspace_id)
+    sandbox = EngineSandbox(engine_url, engine_token, workspace_id)
+    tools = SandboxToolRegistry(
+        workspace, sandbox, workspace_id=workspace_id
+    )
+    llm = HttpLLM(llm_url, llm_token)
+    return HarnessRuntime(
+        store, llm, tools, workspace, sandbox, tracer=recorder
+    )
+
+
+def create_production_app() -> FastAPI:
+    engine_url = _required_env("HARNESS_ENGINE_URL")
+    engine_token = _required_env("HARNESS_ENGINE_TOKEN")
+    trace_root = _required_env("HARNESS_TRACE_ROOT")
+    workspace_ops = EngineWorkspaceOps(engine_url, engine_token)
+    recorder = _trace_recorder()
+    lifecycle = RecorderTraceLifecycle(recorder, workspace_ops)
+    service = HarnessControlService(
+        build_runtime,
+        lifecycle,
+        trace_root=trace_root,
+        workspace_ops=workspace_ops,
+        replayer_factory=None,
+    )
+    return create_app(
+        service, token=os.environ.get("HARNESS_CONTROL_TOKEN", "")
+    )
+
+
+def _initial_app() -> FastAPI | None:
+    if not os.environ.get("HARNESS_ENGINE_URL"):
+        return None
+    try:
+        return create_production_app()
+    except Exception:
+        logger.exception(
+            "failed to build production control-plane app at import"
+        )
+        return None
+
+
+app = _initial_app()
+
+
+__all__ = [
+    "HttpLLM",
+    "RecorderTraceLifecycle",
+    "app",
+    "build_runtime",
+    "create_production_app",
+]
