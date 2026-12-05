@@ -91,6 +91,7 @@ class ToolSpec:
     description: str | None = None
     source: str = "local"
     enabled: bool = True
+    audit_builder: Callable[..., dict] | None = None
     extra: dict = field(default_factory=dict)
 
     def public_dict(self) -> dict:
@@ -158,6 +159,7 @@ class ToolRegistry:
         description: str | None = None,
         source: str = "local",
         enabled: bool = True,
+        audit_builder: Callable[..., dict] | None = None,
     ) -> ToolSpec:
         """注册/覆盖一个工具。handler 可为同步或异步，签名 ``(args)`` 或 ``(args, ctx)``。"""
         if not tool_id:
@@ -181,6 +183,7 @@ class ToolRegistry:
             description=description or _docstring_summary(handler),
             source=source,
             enabled=enabled,
+            audit_builder=audit_builder,
         )
         self._specs[tool_id] = spec
         return spec
@@ -448,6 +451,25 @@ class ToolRegistry:
                 "attempts": result.attempts,
                 "ok": result.ok,
             }
+            if spec.audit_builder is not None:
+                try:
+                    custom = spec.audit_builder(
+                        spec, ctx, args, result
+                    )
+                except Exception as exc:  # noqa: BLE001 - 审计降级不阻断
+                    logger.warning(
+                        "tool audit builder failed (tool=%s): %s",
+                        spec.tool_id,
+                        exc,
+                    )
+                    custom = {
+                        "tool_id": spec.tool_id,
+                        "version": spec.version,
+                        "attempts": result.attempts,
+                        "ok": result.ok,
+                    }
+                if isinstance(custom, dict):
+                    detail = custom
             try:
                 if ctx.session is not None:
                     await AuditService.write(

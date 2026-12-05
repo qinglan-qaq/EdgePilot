@@ -12,7 +12,7 @@ import pytest
 
 from app.harness.tools import HarnessToolGate, register_harness_tools
 from app.tools.executor import ToolExecutionError
-from app.tools.registry import ToolContext, ToolRegistry
+from app.tools.registry import ToolContext, ToolRegistry, ToolResult
 
 
 class FakeSandbox:
@@ -291,7 +291,7 @@ def test_register_harness_tools_registers_five_specs(gate) -> None:
     assert by_id["harness.read_file"].side_effect is False
     assert by_id["harness.read_file"].max_retries == 1
     assert by_id["harness.checkpoint"].permission_scope == "write"
-    assert by_id["harness.checkpoint"].side_effect is False
+    assert by_id["harness.checkpoint"].side_effect is True
     assert by_id["harness.rollback"].permission_scope == "write"
     assert by_id["harness.rollback"].side_effect is True
     assert [spec.tool_id for spec in registry.list_tools()] == sorted(
@@ -324,3 +324,24 @@ async def test_checkpoint_id_falls_back_to_idempotency_key(ctx) -> None:
     await gate.execute("harness.exec", {"cmd": "true"}, ctx)
 
     assert snapshots.created == ["run-1:node-1"]
+
+
+def test_harness_audit_builder_omits_arguments_and_content(gate, ctx) -> None:
+    registry = ToolRegistry(retry_base_delay=0)
+    specs = {
+        spec.tool_id: spec
+        for spec in register_harness_tools(registry, gate)
+    }
+    spec = specs["harness.write_file"]
+    detail = spec.audit_builder(
+        spec,
+        ctx,
+        {"path": "a.txt", "content": "SECRET-CONTENT"},
+        ToolResult(ok=True, data={"path": "a.txt"}, attempts=1),
+    )
+    assert detail["tool_id"] == "harness.write_file"
+    assert detail["step_id"] == ctx.tool_call_id
+    assert detail["workspace_id"] == ctx.workspace_id
+    assert "arguments" not in detail
+    assert "SECRET-CONTENT" not in repr(detail)
+    assert "a.txt" not in repr(detail)

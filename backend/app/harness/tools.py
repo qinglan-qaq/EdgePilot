@@ -181,7 +181,7 @@ _DEFINITIONS: dict[str, _ToolDefinition] = {
         input_schema=_CHECKPOINT_INPUT_SCHEMA,
         output_schema=_CHECKPOINT_OUTPUT_SCHEMA,
         permission_scope="write",
-        side_effect=False,
+        side_effect=True,
         timeout_ms=30_000,
         max_retries=0,
         description="为当前 workspace 创建 checkpoint",
@@ -508,6 +508,23 @@ class HarnessToolGate:
         return payload
 
 
+def _harness_audit_detail(
+    spec: ToolSpec,
+    ctx: ToolContext,
+    args: dict,
+    result: Any,
+) -> dict:
+    """只记工具名/step/workspace/耗时与结果，不落命令、文件内容或 env。"""
+    return {
+        "tool_id": spec.tool_id,
+        "version": spec.version,
+        "step_id": ctx.tool_call_id or ctx.idempotency_key,
+        "workspace_id": ctx.workspace_id,
+        "attempts": getattr(result, "attempts", None),
+        "ok": getattr(result, "ok", None),
+    }
+
+
 def register_harness_tools(
     registry: ToolRegistry,
     gate: HarnessToolGate,
@@ -533,6 +550,7 @@ def register_harness_tools(
                 side_effect=definition.side_effect,
                 name=tool_id,
                 description=definition.description,
+                audit_builder=_harness_audit_detail,
             )
         )
     return specs
