@@ -9,7 +9,9 @@ sleeps and no mocks of the compactor itself.
 
 from __future__ import annotations
 
-from pathlib import Path
+from contextlib import asynccontextmanager
+from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
@@ -108,6 +110,81 @@ class BigOutputTools(FakeTools):
         return ToolResult(ok=True, data="d" * self.size)
 
 
+class RecordingTracer:
+    """TracePort boundary fake recording spans and explicit events."""
+
+    def __init__(self) -> None:
+        self.spans: list[dict] = []
+        self.events: list[dict] = []
+
+    @asynccontextmanager
+    async def span(
+        self,
+        trace_id: str,
+        type: str,
+        name: str,
+        *,
+        parent_span_id: str | None = None,
+        input: dict | None = None,
+    ):
+        self.spans.append(
+            {
+                "trace_id": trace_id,
+                "type": type,
+                "name": name,
+                "parent_span_id": parent_span_id,
+                "input": deepcopy(input),
+            }
+        )
+        yield SimpleNamespace(trace_id=trace_id, name=name)
+
+    async def record_event(
+        self, trace_id: str, event_type: str, payload: dict
+    ) -> None:
+        self.events.append(
+            {
+                "trace_id": trace_id,
+                "type": event_type,
+                "payload": deepcopy(payload),
+            }
+        )
+
+
+async def _run_big_output_scenario(tmp_path, *, tracer=None):
+    store = SQLiteStateStore(tmp_path / "state.db")
+    responses = [
+        LLMResponse(
+            tool_calls=[
+                {
+                    "id": f"c{index}",
+                    "name": "dump",
+                    "arguments": {},
+                }
+            ],
+            usage={"total_tokens": 1},
+        )
+        for index in range(4)
+    ] + [LLMResponse(content="done", usage={"total_tokens": 1})]
+    log_dir = tmp_path / "logs"
+    compactor = ContextCompactor(
+        log_dir=log_dir,
+        context_window_tokens=2000,
+        watermark=0.75,
+        keep_last_turns=2,
+    )
+    runtime = HarnessRuntime(
+        store,
+        ScriptedLLM(responses),
+        BigOutputTools(5000),
+        FakeWorkspace(),
+        sandbox=None,
+        compactor=compactor,
+        tracer=tracer,
+    )
+    result = await runtime.start({"goal": "g"}, run_id="r")
+    return result, store, log_dir
+
+
 @pytest.mark.asyncio
 async def test_compaction_keeps_system_and_recent_turns(tmp_path) -> None:
     compactor = ContextCompactor(
@@ -178,6 +255,7 @@ async def test_deterministic_truncation_writes_raw_log_at_documented_path(
     assert LONG_OUTPUT[:2048] in summary
     assert LONG_OUTPUT[-2048:] in summary
     assert f"...[truncated {TRUNCATED_BYTES} bytes]" in summary
+    assert "[user s-user]\ntask" in summary
 
     log_path = tmp_path / "run-1" / "old-s-old.log"
     assert log_path.exists()
@@ -261,7 +339,205 @@ async def test_summarizer_is_used_only_above_watermark_without_new_results(
     assert [m.get("tool_call_id") for m in result.messages if m["role"] == "tool"] == [
         "new"
     ]
-    assert all("ONLY-EXISTING-CONTENT" not in str(m.get("content")) for m in result.messages if m["role"] == "tool")
+    assert all(
+        "ONLY-EXISTING-CONTENT" not in str(m.get("content"))
+        for m in result.messages
+        if m["role"] == "tool"
+    )
+
+
+@pytest.mark.asyncio
+async def test_retained_turns_exceeding_watermark_returns_identity_no_op(
+    tmp_path,
+) -> None:
+    compactor = ContextCompactor(
+        log_dir=tmp_path,
+        context_window_tokens=100,
+        watermark=0.5,
+        keep_last_turns=1,
+    )
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "goal"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "new",
+                    "type": "function",
+                    "function": {"name": "dump", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "new", "content": "x" * 400},
+    ]
+
+    result = await compactor.compact("r", messages)
+
+    assert result.messages is messages
+    assert result.tokens_before == result.tokens_after
+    assert result.dropped_span_ids == []
+    assert result.summary_span_ids == []
+
+
+@pytest.mark.asyncio
+async def test_deterministic_fallback_preserves_middle_user_goal(
+    tmp_path,
+) -> None:
+    goal = "OBJECTIVE: keep this exact instruction\nand this second line"
+    messages = _long_middle_messages()
+    messages[1]["content"] = goal
+    compactor = ContextCompactor(
+        log_dir=tmp_path,
+        context_window_tokens=1000,
+        watermark=0.1,
+        keep_last_turns=1,
+    )
+
+    result = await compactor.compact("run-goal", messages)
+
+    summary = "\n".join(
+        str(m.get("content"))
+        for m in result.messages
+        if m.get("role") == "system"
+    )
+    assert goal in summary
+    assert result.tokens_after < result.tokens_before
+    assert "s-user" in result.dropped_span_ids
+
+
+@pytest.mark.asyncio
+async def test_raw_log_is_byte_verbatim_for_crlf_output(tmp_path) -> None:
+    content = "row-1,ok\r\nrow-2,ok\r\n" * 800
+    messages = _long_middle_messages()
+    messages[3]["content"] = content
+    compactor = ContextCompactor(
+        log_dir=tmp_path,
+        context_window_tokens=1000,
+        watermark=0.1,
+        keep_last_turns=1,
+    )
+
+    result = await compactor.compact("crlf", messages)
+
+    log_path = tmp_path / "crlf" / "old-s-old.log"
+    assert result.tokens_after < result.tokens_before
+    assert log_path.read_bytes() == content.encode("utf-8")
+    assert b"\r\n" in log_path.read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_truncation_marker_counts_actual_unicode_bytes(tmp_path) -> None:
+    content = "\u20ac" * 2000  # 6000 UTF-8 bytes; 2048-byte cuts split chars
+    messages = _long_middle_messages()
+    messages[3]["content"] = content
+    compactor = ContextCompactor(
+        log_dir=tmp_path,
+        context_window_tokens=1000,
+        watermark=0.1,
+        keep_last_turns=1,
+    )
+
+    result = await compactor.compact("unicode", messages)
+
+    summary = "\n".join(
+        str(m.get("content"))
+        for m in result.messages
+        if m.get("role") == "system"
+    )
+    # 2048-byte head and tail each lose two boundary bytes of a 3-byte char:
+    # 6000 - 2046 - 2046 = 1908 actual discarded bytes.
+    assert "...[truncated 1908 bytes]" in summary
+    assert "\ufffd" not in summary
+
+
+@pytest.mark.asyncio
+async def test_unsafe_ids_cannot_escape_log_dir(tmp_path) -> None:
+    content = "z" * 5000
+    messages = _long_middle_messages()
+    messages[3]["content"] = content
+    messages[3]["tool_call_id"] = "../step:1"
+    messages[3]["span_id"] = "..\\evil/span"
+    compactor = ContextCompactor(
+        log_dir=tmp_path,
+        context_window_tokens=1000,
+        watermark=0.1,
+        keep_last_turns=1,
+    )
+
+    result = await compactor.compact("../run:1", messages)
+
+    logs = list(tmp_path.rglob("*.log"))
+    assert result.tokens_after < result.tokens_before
+    assert logs
+    root = tmp_path.resolve()
+    for log_path in logs:
+        assert log_path.resolve().is_relative_to(root)
+    safe_log = tmp_path / "run_1" / "step_1-evil_span.log"
+    assert safe_log.exists()
+    assert safe_log.read_bytes() == content.encode("utf-8")
+
+
+@pytest.mark.asyncio
+async def test_log_name_collisions_loop_to_unused_files(tmp_path) -> None:
+    first = "a" * 5000
+    second = "b" * 5000
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "goal"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "dup",
+                    "type": "function",
+                    "function": {"name": "dump", "arguments": "{}"},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "dup",
+            "span_id": "dup",
+            "content": first,
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "dup",
+            "span_id": "dup",
+            "content": second,
+        },
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "new",
+                    "type": "function",
+                    "function": {"name": "dump", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "new", "content": "ok"},
+    ]
+    compactor = ContextCompactor(
+        log_dir=tmp_path,
+        context_window_tokens=1000,
+        watermark=0.1,
+        keep_last_turns=1,
+    )
+
+    result = await compactor.compact("collide", messages)
+
+    logs = list((tmp_path / "collide").glob("*.log"))
+    assert result.tokens_after < result.tokens_before
+    assert len(logs) == 2
+    assert {log.read_bytes() for log in logs} == {
+        first.encode("utf-8"),
+        second.encode("utf-8"),
+    }
 
 
 def test_compact_result_forbids_extra_fields() -> None:
@@ -278,37 +554,7 @@ def test_compact_result_forbids_extra_fields() -> None:
 async def test_runtime_persists_compaction_span_ids_matching_summaries(
     tmp_path,
 ) -> None:
-    store = SQLiteStateStore(tmp_path / "state.db")
-    responses = [
-        LLMResponse(
-            tool_calls=[
-                {
-                    "id": f"c{index}",
-                    "name": "dump",
-                    "arguments": {},
-                }
-            ],
-            usage={"total_tokens": 1},
-        )
-        for index in range(4)
-    ] + [LLMResponse(content="done", usage={"total_tokens": 1})]
-    log_dir = tmp_path / "logs"
-    compactor = ContextCompactor(
-        log_dir=log_dir,
-        context_window_tokens=2000,
-        watermark=0.75,
-        keep_last_turns=2,
-    )
-    runtime = HarnessRuntime(
-        store,
-        ScriptedLLM(responses),
-        BigOutputTools(5000),
-        FakeWorkspace(),
-        sandbox=None,
-        compactor=compactor,
-    )
-
-    result = await runtime.start({"goal": "g"}, run_id="r")
+    result, store, log_dir = await _run_big_output_scenario(tmp_path)
 
     assert result.status == RunState.COMPLETED
     events = store.load_events("r")
@@ -342,3 +588,73 @@ async def test_runtime_persists_compaction_span_ids_matching_summaries(
         for message in messages
         if message.get("role") == "tool"
     ] == ["c2", "c3"]
+
+
+@pytest.mark.asyncio
+async def test_runtime_traces_compaction_result(tmp_path) -> None:
+    tracer = RecordingTracer()
+    result, store, _ = await _run_big_output_scenario(
+        tmp_path, tracer=tracer
+    )
+
+    persisted = [
+        event["payload"]
+        for event in store.load_events("r")
+        if event["type"] == "CONTEXT_COMPACTED"
+    ]
+    traced = [
+        event
+        for event in tracer.events
+        if event["type"] == "CONTEXT_COMPACTED"
+    ]
+    assert persisted and traced
+    assert traced[-1]["trace_id"] == result.trace_id
+    assert traced[-1]["payload"] == persisted[-1]
+
+    spans = [
+        span
+        for span in tracer.spans
+        if span["type"] == "context" and span["name"] == "compact"
+    ]
+    assert spans
+    assert spans[-1]["input"] == persisted[-1]
+
+
+@pytest.mark.asyncio
+async def test_runtime_does_not_emit_noop_compaction(tmp_path) -> None:
+    store = SQLiteStateStore(tmp_path / "state.db")
+    tracer = RecordingTracer()
+    compactor = ContextCompactor(
+        log_dir=tmp_path / "logs",
+        context_window_tokens=100_000,
+        watermark=0.75,
+        keep_last_turns=6,
+    )
+    runtime = HarnessRuntime(
+        store,
+        ScriptedLLM([LLMResponse(content="done", usage={"total_tokens": 1})]),
+        FakeTools(),
+        FakeWorkspace(),
+        sandbox=None,
+        compactor=compactor,
+        tracer=tracer,
+    )
+
+    result = await runtime.start({"goal": "g"}, run_id="r")
+
+    assert result.status == RunState.COMPLETED
+    assert not [
+        event
+        for event in store.load_events("r")
+        if event["type"] == "CONTEXT_COMPACTED"
+    ]
+    assert not [
+        event
+        for event in tracer.events
+        if event["type"] == "CONTEXT_COMPACTED"
+    ]
+    assert not [
+        span
+        for span in tracer.spans
+        if span["type"] == "context" and span["name"] == "compact"
+    ]

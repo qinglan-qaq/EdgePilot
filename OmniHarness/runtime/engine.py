@@ -573,7 +573,7 @@ class HarnessRuntime:
         for step_index in range(int(start_step), cfg.max_steps):
             run["step"] = step_index
             messages = run["messages"]
-            await self._compact_context(run_id, messages)
+            await self._compact_context(run_id, trace_id, messages)
             await self._check_llm(run_id, messages)
             self._raise_if_stopped(run_id)
 
@@ -1523,26 +1523,81 @@ class HarnessRuntime:
                 )
         run["llm_reserved"] = False
 
-    async def _compact_context(self, run_id: str, messages: list[dict]) -> None:
+    async def _compact_context(
+        self, run_id: str, trace_id: str, messages: list[dict]
+    ) -> None:
         if self.compactor is None:
             return
+        original = list(messages)
         value = await self._call(self.compactor.compact, run_id, messages)
         compacted = _get(value, "messages")
         if compacted is None and isinstance(value, list):
             compacted = value
-        if compacted is not None:
-            messages[:] = list(compacted)
-        await self._append(
-            run_id,
-            "CONTEXT_COMPACTED",
-            {
-                "tokens_before": _get(value, "tokens_before"),
-                "tokens_after": _get(value, "tokens_after"),
-                "dropped_span_ids": _get(value, "dropped_span_ids") or [],
-                "summary_span_ids": _get(value, "summary_span_ids") or [],
-                "message_count": len(messages),
-            },
+        tokens_before = _get(value, "tokens_before")
+        tokens_after = _get(value, "tokens_after")
+        dropped = _get(value, "dropped_span_ids") or []
+        summarized = _get(value, "summary_span_ids") or []
+        compacted_messages = list(compacted) if compacted is not None else None
+        if compacted_messages is not None:
+            messages[:] = compacted_messages
+        # A no-op compactor must not add event/trace noise.  Any of these facts
+        # means compaction really changed the live context.
+        changed = bool(
+            (compacted_messages is not None and compacted_messages != original)
+            or dropped
+            or summarized
+            or (
+                tokens_before is not None
+                and tokens_after is not None
+                and tokens_before != tokens_after
+            )
         )
+        if not changed:
+            return
+        payload = {
+            "tokens_before": tokens_before,
+            "tokens_after": tokens_after,
+            "dropped_span_ids": dropped,
+            "summary_span_ids": summarized,
+            "message_count": len(messages),
+        }
+        await self._append(run_id, "CONTEXT_COMPACTED", payload)
+        await self._trace_compaction(trace_id, payload)
+
+    async def _trace_compaction(self, trace_id: str, payload: dict) -> None:
+        """Mirror a real compaction into the optional TracePort.
+
+        The span carries the full ``CompactResult`` payload; tracers that also
+        implement ``record_event`` get an explicit ``CONTEXT_COMPACTED``
+        event.  Trace failures are operational, not run-state, failures, so
+        they are logged rather than rewriting the run outcome.
+        """
+        if self.tracer is None:
+            return
+        try:
+            async with self._span(
+                trace_id, "context", "compact", input=payload
+            ):
+                pass
+        except Exception as exc:
+            logger.warning(
+                "context compaction span failed for trace %s: %s",
+                trace_id,
+                exc,
+            )
+        recorder = getattr(self.tracer, "record_event", None)
+        if not callable(recorder):
+            return
+        try:
+            await self._call(
+                recorder, trace_id, "CONTEXT_COMPACTED", payload
+            )
+        except Exception as exc:
+            logger.warning(
+                "context compaction trace event failed for trace %s: %s",
+                trace_id,
+                exc,
+            )
 
     async def _check_llm(self, run_id: str, messages: list[dict]) -> None:
         if self.budget is None:

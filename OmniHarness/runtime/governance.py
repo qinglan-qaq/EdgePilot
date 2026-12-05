@@ -453,11 +453,18 @@ def _message_step_id(span_id: str, message: dict) -> str:
 
 
 def _truncate_output(content: str) -> tuple[str, int]:
-    """Return a head/tail snippet and the number of dropped UTF-8 bytes."""
+    """Return a head/tail snippet and the actual number of dropped bytes.
+
+    Slicing UTF-8 bytes can split a multi-byte character.  ``decode(...,
+    "ignore")`` drops only the partial character at each cut, so the marker
+    counts ``len(raw) - len(head.encode()) - len(tail.encode())`` rather than
+    blindly assuming 4096 bytes were kept.
+    """
     raw = content.encode("utf-8")
-    removed = max(0, len(raw) - _LONG_OUTPUT_BYTES)
     head = raw[:_HEAD_BYTES].decode("utf-8", "ignore")
     tail = raw[-_TAIL_BYTES:].decode("utf-8", "ignore")
+    kept = len(head.encode("utf-8")) + len(tail.encode("utf-8"))
+    removed = max(0, len(raw) - kept)
     body = f"{head}\n...[truncated {removed} bytes]...\n{tail}"
     return body, removed
 
@@ -492,10 +499,19 @@ class ContextCompactor:
     middle tool outputs are summarized by the optional ``summarizer`` (an
     ``LLMProtocol``-shaped object) or deterministically truncated to a 2 KiB
     head, a 2 KiB tail and a ``...[truncated N bytes]`` marker.  Every middle
-    tool output is written verbatim under
+    tool output is written verbatim (UTF-8 bytes, no newline translation) under
     ``<log_dir>/<run_id>/<step_id>-<span_id>.log`` first; summaries reference
     the raw file and line 1.  A summarizer is only shown existing content and
     never asked to invent a tool result.
+
+    A summary that does not make the deterministic estimate strictly smaller is
+    discarded and the original message list is returned unchanged.  The
+    deterministic fallback re-embeds dropped user/assistant text (including the
+    original task goal), so text is never reduced to a generic header alone.
+
+    Summarizer token usage is outside ``ContextCompactor``'s ownership: it has
+    no ``BudgetGuard``.  The runtime owns admission/reservation for the primary
+    LLM call; a budget-aware summarizer is deferred to a later integration task.
     """
 
     def __init__(
@@ -559,7 +575,7 @@ class ContextCompactor:
         first_middle = min(middle)
         dropped: list[str] = []
         summarized: list[str] = []
-        blocks: list[str] = []
+        parts: list[str] = []
         refs: list[str] = []
         for local_index in sorted(middle):
             message = core[local_index]
@@ -577,11 +593,16 @@ class ContextCompactor:
             ):
                 assert log_ref is not None
                 block, _ = _truncate_output(content)
-                blocks.append(
+                parts.append(
                     f"[tool output {span_id}; raw:{log_ref}]\n{block}"
                 )
                 summarized.append(span_id)
                 refs.append(log_ref)
+            elif message.get("role") in {"user", "assistant"} and content:
+                # Deterministic compaction must not silently lose instructions
+                # or reasoning: re-embed dropped user/assistant text verbatim.
+                parts.append(f"[{message.get('role')} {span_id}]\n{content}")
+                dropped.append(span_id)
             else:
                 dropped.append(span_id)
 
@@ -604,8 +625,8 @@ class ContextCompactor:
                 f"{len(dropped)} messages, summarized "
                 f"{len(summarized)} tool outputs]"
             )
-            if blocks:
-                summary += "\n" + "\n\n".join(blocks)
+            if parts:
+                summary += "\n" + "\n\n".join(parts)
 
         compacted: list[dict] = list(prefix)
         inserted = False
@@ -617,9 +638,15 @@ class ContextCompactor:
                 continue
             compacted.append(message)
 
+        after = _estimate_tokens(compacted)
+        if after >= before:
+            # Compaction must never increase the context or replace live text
+            # with overhead.  Keep the exact original list in that case.
+            return self._no_op(before, messages)
+
         return CompactResult(
             tokens_before=before,
-            tokens_after=_estimate_tokens(compacted),
+            tokens_after=after,
             messages=compacted,
             dropped_span_ids=dropped,
             summary_span_ids=summarized,
@@ -679,25 +706,32 @@ class ContextCompactor:
         content: str,
         index: int,
     ) -> str:
-        """Write one middle tool output and return ``path:line``."""
+        """Write one middle tool output byte-for-byte and return ``path:line``."""
         run_dir = self.log_dir / _safe_component(run_id, "run")
         run_dir.mkdir(parents=True, exist_ok=True)
         step_id = _message_step_id(span_id, message)
-        name = (
+        base = (
             f"{_safe_component(step_id, 'step')}-"
-            f"{_safe_component(span_id, 'span')}.log"
+            f"{_safe_component(span_id, 'span')}"
         )
-        path = run_dir / name
-        if path.exists():
+        raw = content.encode("utf-8")
+        path = run_dir / f"{base}.log"
+        suffix = 0
+        while path.exists():
             try:
-                existing = path.read_text(encoding="utf-8")
+                existing = path.read_bytes()
             except OSError:
                 existing = None
-            if existing != content:
-                # Two different messages produced the same safe name.  Keep the
-                # deterministic index suffix rather than overwriting raw data.
-                path = run_dir / f"{path.stem}-{index:04d}.log"
-        path.write_text(content, encoding="utf-8")
+            if existing == raw:
+                break
+            # Two different messages produced the same safe name.  Keep
+            # looping until an unused deterministic filename is found instead
+            # of overwriting raw data.
+            suffix += 1
+            path = run_dir / f"{base}-{index:04d}-{suffix}.log"
+        # write_bytes avoids Windows newline translation: CRLF tool output is
+        # preserved exactly.
+        path.write_bytes(raw)
         return f"{path}:1"
 
     async def _summarize(
