@@ -10,6 +10,7 @@ dependencies = [
   "prometheus-client>=0.20",
   "patch-ng>=1.18",
   "filelock>=3.13",
+  "jsonschema>=4.22",
 ]
 
 [project.optional-dependencies]

@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://edgepilot.dev/omniharness/sync_protocol.json",
+  "title": "OmniHarness sync protocol envelope",
+  "type": "object",
+  "required": ["msg_id", "workspace_id", "device_id", "revision", "operation", "timestamp"],
+  "properties": {
+    "msg_id": {"type": "string", "format": "uuid"},
+    "event_id": {"type": "string", "format": "uuid"},
+    "workspace_id": {"type": "string", "minLength": 1, "maxLength": 64},
+    "device_id": {"type": "string", "minLength": 1},
+    "revision": {"type": "integer", "minimum": 0},
+    "operation": {"enum": ["UPSERT", "DELETE", "SYNC_ACK", "CONFLICT", "HELLO", "RECONCILE"]},
+    "path": {"type": "string", "pattern": "^(?!/)(?!.*\\.\\.)(?!.*\\u0000).+$"},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "base_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+    "patch_or_content": {"type": ["object", "null"]},
+    "manifest_root": {"type": "string"},
+    "manifest": {"type": "array"},
+    "ack_msg_id": {"type": "string", "format": "uuid"},
+    "applied_revision": {"type": "integer", "minimum": 0},
+    "needs_full": {"type": "boolean", "default": false},
+    "conflict": {"type": ["object", "null"]},
+    "timestamp": {"type": "string", "format": "date-time"}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"operation": {"enum": ["UPSERT", "DELETE"]}}},
+      "then": {"required": ["event_id", "path"]}
+    },
+    {
+      "if": {"properties": {"operation": {"const": "UPSERT"}}},
+      "then": {"required": ["sha256", "patch_or_content"]}
+    },
+    {
+      "if": {"properties": {"operation": {"const": "SYNC_ACK"}}},
+      "then": {"required": ["ack_msg_id", "applied_revision"]}
+    },
+    {
+      "if": {"properties": {"operation": {"const": "CONFLICT"}}},
+      "then": {"required": ["event_id", "path", "conflict"]}
+    },
+    {
+      "if": {"properties": {"operation": {"enum": ["HELLO", "RECONCILE"]}}},
+      "then": {"required": ["manifest_root", "manifest"]}
+    },
+    {
+      "if": {"properties": {"operation": {"not": {"const": "SYNC_ACK"}}}},
+      "then": {"not": {"required": ["needs_full"]}}
+    }
+  ]
+}
