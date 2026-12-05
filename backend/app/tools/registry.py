@@ -44,6 +44,10 @@ class ToolContext:
         permission_scope: Agent 级权限上限；None 表示不额外收紧。
         trace_id: 关联的 trace；缺省时审计服务回退到 request_id。
         idempotency_key: 幂等键（工作流节点为 ``run:node``）；None 表示不声明。
+        tool_call_id: 本次工具调用的稳定 ID；Harness 门禁用它作为 checkpoint
+            的 ``step_id``，同一调用重试时复用同一 checkpoint。
+        workspace_id: Harness workspace；Harness 工具门禁用它获取租约并绑定
+            沙箱/快照。非 Harness 工具可忽略。
     """
 
     agent_id: int | None = None
@@ -54,6 +58,8 @@ class ToolContext:
     permission_scope: str | None = None
     trace_id: str | None = None
     idempotency_key: str | None = None
+    tool_call_id: str | None = None
+    workspace_id: str | None = None
 
 
 @dataclass
