@@ -916,7 +916,8 @@ class DuplexInterruptController:
         self.runtime = runtime
         self.queue: asyncio.Queue = asyncio.Queue(maxsize=queue_size)
 
-    async def interrupt(self, run_id: str, request: InterruptRequest) -> None:
+    async def interrupt(self, run_id: str, request: InterruptRequest) -> dict[str, Any]:
+        # Structured outcome: {"status": "applied"|"rejected", ...}.
         await self.queue.put((run_id, request))
         await self._apply(run_id, request)
 

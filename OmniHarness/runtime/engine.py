@@ -609,18 +609,39 @@ class HarnessRuntime:
         run["workspace_commit_restored"] = True
 
         order = list(run.get("checkpoint_order") or [])
+        stale_ids: set[str] = {target_step_id}
         if target_step_id in order:
             index = order.index(target_step_id)
             # The checkpoint precedes the target tool call, so the target id
             # must be available again to the replanning LLM (and later ids are
             # stale as well).
-            stale = set(order[index:])
+            stale_ids |= set(order[index:])
             order = order[: index + 1]
             used = run.get("used_step_ids")
             if isinstance(used, set):
-                used.difference_update(stale)
+                used.difference_update(stale_ids)
         run["checkpoint_order"] = order
         run.pop("interrupted_rollback_step", None)
+
+        # Drop rolled-back completions from the live loop view as well.  A
+        # resumed run shares this dict with ``_continue``; pruning only
+        # ``used_step_ids`` would still classify a reissued id as replayed.
+        checkpoint_seq = int(record.get("seq") or 0)
+        completed_view = run.get("completed_results")
+        completed_seqs = run.get("completed_seqs")
+        if isinstance(completed_view, dict):
+            for step_id in list(completed_view):
+                seq = (
+                    int(completed_seqs.get(step_id, 0))
+                    if isinstance(completed_seqs, dict)
+                    else 0
+                )
+                if step_id in stale_ids or (
+                    checkpoint_seq > 0 and seq >= checkpoint_seq
+                ):
+                    completed_view.pop(step_id, None)
+                    if isinstance(completed_seqs, dict):
+                        completed_seqs.pop(step_id, None)
 
         # Event-sourced rewind: a restart must apply this event instead of
         # inferring the checkpoint from stale in-memory state.
@@ -1079,6 +1100,11 @@ class HarnessRuntime:
             "checkpoint_order": [],
             "rewind_count": 0,
             "stale_results": 0,
+            # Live loop view of settled results.  ``rewind`` prunes this same
+            # dict so a resumed-then-rewound run never treats the rolled-back
+            # step as replayed.
+            "completed_results": {},
+            "completed_seqs": {},
         }
         self._runs[run_id] = run
         self._statuses[run_id] = RunState.INIT
@@ -1233,7 +1259,14 @@ class HarnessRuntime:
         """
         run = self._runs[run_id]
         cfg = RuntimeConfig.model_validate(run["config"])
-        completed = dict(completed_results or {})
+        completed = run.get("completed_results")
+        if not isinstance(completed, dict):
+            completed = dict(completed_results or {})
+            run["completed_results"] = completed
+        else:
+            for step_id, payload in (completed_results or {}).items():
+                completed.setdefault(step_id, payload)
+        run.setdefault("completed_seqs", {})
 
         if human_input is not None:
             run["messages"].append(
@@ -1444,23 +1477,20 @@ class HarnessRuntime:
                         "content": self._tool_content(result),
                     }
                 )
-                await self._append(
-                    run_id,
-                    "TOOL_RESULT",
-                    {
-                        "step_id": call["id"],
-                        "name": call["name"],
-                        "ok": bool(_get(result, "ok", False)),
-                        "result": _get(result, "data"),
-                        "error": _get(result, "error"),
-                        "error_code": _get(result, "error_code"),
-                        "attempts": int(_get(result, "attempts", 1) or 1),
-                        "idempotent_reused": bool(
-                            _get(result, "idempotent_reused", False)
-                        ),
-                        "forced": bool(_get(result, "forced", False)),
-                    },
-                )
+                result_payload = {
+                    "step_id": call["id"],
+                    "name": call["name"],
+                    "ok": bool(_get(result, "ok", False)),
+                    "result": _get(result, "data"),
+                    "error": _get(result, "error"),
+                    "error_code": _get(result, "error_code"),
+                    "attempts": int(_get(result, "attempts", 1) or 1),
+                    "idempotent_reused": bool(
+                        _get(result, "idempotent_reused", False)
+                    ),
+                    "forced": bool(_get(result, "forced", False)),
+                }
+                await self._append(run_id, "TOOL_RESULT", result_payload)
                 run["tool_progress_since_budget"] = True
                 await self._transition(run_id, RunState.OBSERVING)
 
@@ -1931,6 +1961,7 @@ class HarnessRuntime:
         completed_results: dict[str, dict] = {}
         result_seqs: dict[str, int] = {}
         checkpoint_seqs: dict[str, int] = {}
+        last_checkpoint_seq = 0
         previous_state: RunState | None = None
         last_budget_error_code: str | None = None
         tool_progress_since_budget = False
@@ -1946,6 +1977,7 @@ class HarnessRuntime:
                 step_id = payload.get("step_id")
                 if isinstance(step_id, str) and step_id:
                     checkpoint_seqs[step_id] = int(event["seq"])
+                    last_checkpoint_seq = int(event["seq"])
                     if step_id not in checkpoint_order:
                         checkpoint_order.append(step_id)
             if event_type == "REWIND":
@@ -1953,10 +1985,22 @@ class HarnessRuntime:
                 # TOOL_RESULT precedes the checkpoint's event seq belong to the
                 # restored state.  The target tool's own result is after the
                 # checkpoint, so it must be re-executed if replanned.
+                rewind_seq = int(event["seq"])
                 checkpoint_seq = int(
                     payload.get("checkpoint_seq")
                     or checkpoint_seqs.get(payload.get("target_step_id"), 0)
+                    or last_checkpoint_seq
                 )
+                if checkpoint_seq <= 0 or checkpoint_seq >= rewind_seq:
+                    raise HarnessError(
+                        "state_store_corrupt",
+                        f"REWIND for run {run_id} has no preceding checkpoint",
+                        detail={
+                            "rewind_seq": rewind_seq,
+                            "checkpoint_seq": checkpoint_seq,
+                            "target_step_id": payload.get("target_step_id"),
+                        },
+                    )
                 completed_results = {
                     key: value
                     for key, value in completed_results.items()
@@ -2214,6 +2258,8 @@ class HarnessRuntime:
             "checkpoint_order": checkpoint_order,
             "rewind_count": rewind_count,
             "stale_results": stale_results,
+            "completed_results": completed_results,
+            "completed_seqs": result_seqs,
         }
         return {
             "run_id": run_id,
