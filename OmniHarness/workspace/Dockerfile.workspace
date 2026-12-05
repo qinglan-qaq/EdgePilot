@@ -9,3 +9,8 @@ RUN chmod +x /usr/local/bin/harness-exec && pytest --version \
  && mkdir -p /data/workspaces && chown -R 10001:10001 /data/workspaces
 USER 10001:10001
 WORKDIR /data/workspaces
+
+# Sandboxes are long-lived exec targets.  Without an explicit command the
+# python base image exits immediately when stdin closes, so every readiness
+# probe would fail with "container not running".
+CMD ["sleep", "infinity"]

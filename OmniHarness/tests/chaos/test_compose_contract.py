@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -18,7 +20,7 @@ from fastapi.testclient import TestClient
 
 import harness_control.production as production
 from harness_control.app import _status_for as control_status_for
-from runtime.models import HarnessError
+from workspace.models import HarnessError
 
 CHAOS_DIR = Path(__file__).resolve().parent
 OMNIHARNESS_DIR = CHAOS_DIR.parent.parent
@@ -61,6 +63,17 @@ def _env(service: dict[str, Any]) -> dict[str, str]:
     return {str(key): str(value) for key, value in environment.items()}
 
 
+_INTERPOLATION = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*):-([^}]*)\}$")
+
+
+def _resolved_env(value: str) -> str:
+    """Resolve compose ``${VAR:-default}`` without requiring the Docker CLI."""
+    match = _INTERPOLATION.fullmatch(value)
+    if match is None:
+        return value
+    return os.environ.get(match.group(1), match.group(2))
+
+
 def test_compose_declares_showcase_services_ports_and_volumes() -> None:
     compose = _compose()
     services = compose["services"]
@@ -68,13 +81,15 @@ def test_compose_declares_showcase_services_ports_and_volumes() -> None:
     assert compose["name"] == "omniharness-showcase"
     assert REQUIRED_SERVICES <= set(services)
 
-    assert "8101:8101" in _ports(services["workspace-engine"])
-    assert "8100:8100" in _ports(services["harness-control"])
-    assert "8102:8102" in _ports(services["mock-llm"])
-    assert "2375:2375" in _ports(services["docker-proxy"])
-    assert {"8474:8474", "8666:8666"} <= _ports(services["toxiproxy"])
-    assert "8888:8888" in _ports(services["egress-proxy"])
-    assert "5173:5173" in _ports(services["web"])
+    assert "127.0.0.1:8101:8101" in _ports(services["workspace-engine"])
+    assert "127.0.0.1:8100:8100" in _ports(services["harness-control"])
+    assert "127.0.0.1:8102:8102" in _ports(services["mock-llm"])
+    assert not _ports(services["docker-proxy"])
+    assert {"127.0.0.1:8474:8474", "127.0.0.1:8666:8666"} <= _ports(
+        services["toxiproxy"]
+    )
+    assert "127.0.0.1:8888:8888" in _ports(services["egress-proxy"])
+    assert "127.0.0.1:5173:5173" in _ports(services["web"])
 
     volumes = compose["volumes"]
     for name in (
@@ -125,6 +140,16 @@ def test_sandbox_image_is_built_before_the_engine_starts() -> None:
     assert engine_dependencies["docker-proxy"]["condition"] == (
         "service_started"
     )
+
+
+def test_sandbox_image_has_a_long_running_default_command() -> None:
+    # Sandboxes are exec targets, not one-shot containers.  The python base
+    # image's default CMD would exit as soon as stdin closes, making every
+    # SandboxManager.start() readiness probe fail with "container not running".
+    dockerfile = CHAOS_DIR.parent.parent / "workspace" / "Dockerfile.workspace"
+    text = dockerfile.read_text(encoding="utf-8")
+
+    assert 'CMD ["sleep", "infinity"]' in text
 
 
 def _run_lines_before_user(dockerfile: Path, user_instruction: str) -> list[str]:
@@ -202,21 +227,31 @@ def test_control_healthcheck_and_init_dependency_conditions() -> None:
     assert init["volumes"] == ["./toxiproxy-init.sh:/init.sh:ro"]
     assert init["entrypoint"] == ["/bin/sh", "/init.sh"]
 
+    dependencies = control["depends_on"]
+    assert dependencies["workspace-engine"]["condition"] == "service_healthy"
+    assert dependencies["mock-llm"]["condition"] == "service_healthy"
+    mock = services["mock-llm"]
+    assert mock["healthcheck"]["test"][:2] == ["CMD", "python"]
+    assert "http://localhost:8102/health" in mock["healthcheck"]["test"][-1]
+    # The Docker API must stay on the compose network; publishing 2375 would
+    # allow any host process to create/exec containers without auth.
+    assert "ports" not in services["docker-proxy"]
+
 
 def test_sync_token_is_identical_on_control_and_daemon() -> None:
     services = _services()
     control_env = _env(services["harness-control"])
     daemon_env = _env(services["edge-daemon"])
 
-    token = control_env["HARNESS_SYNC_TOKEN"]
+    token = _resolved_env(control_env["HARNESS_SYNC_TOKEN"])
     assert token
-    assert token == daemon_env["HARNESS_SYNC_TOKEN"]
-    assert "HARNESS_SYNC_TOKEN" in token
+    assert token == _resolved_env(daemon_env["HARNESS_SYNC_TOKEN"])
+    assert token != "HARNESS_SYNC_TOKEN"
     assert control_env["HARNESS_SYNC_DB"] == "/data/state/sync.db"
 
-    control_token = control_env["HARNESS_CONTROL_TOKEN"]
+    control_token = _resolved_env(control_env["HARNESS_CONTROL_TOKEN"])
     assert control_token
-    assert "HARNESS_CONTROL_TOKEN" in control_token
+    assert control_token != "HARNESS_CONTROL_TOKEN"
     assert control_token != token
 
     # The showcase must authenticate the sync channel, not opt out of auth.
@@ -232,14 +267,27 @@ def test_optional_profiles_and_egress_allowlist() -> None:
 
     assert services["egress-proxy"]["profiles"] == ["egress"]
     assert services["web"]["profiles"] == ["web"]
+    assert services["egress-proxy"]["image"] == "vimagick/tinyproxy:latest"
     assert services["egress-proxy"]["volumes"] == [
-        "./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro"
+        "./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro",
+        "./tinyproxy.filter:/etc/tinyproxy/filter:ro",
     ]
 
-    allowlist = (CHAOS_DIR / "tinyproxy.conf").read_text(encoding="utf-8")
-    assert "egress" in allowlist.lower()
-    assert "Allow api.openai.com" in allowlist
-    assert "Deny 0.0.0.0/0" in allowlist
+    config = (CHAOS_DIR / "tinyproxy.conf").read_text(encoding="utf-8")
+    assert "Filter \"/etc/tinyproxy/filter\"" in config
+    assert "FilterDefaultDeny Yes" in config
+    # Allow/Deny in tinyproxy are client ACLs and must not be used as a
+    # destination allowlist.
+    assert not re.search(r"^Allow ", config, re.MULTILINE)
+
+    allowlist = (CHAOS_DIR / "tinyproxy.filter").read_text(encoding="utf-8")
+    assert "^api\\.openai\\.com$" in allowlist
+    assert "^api\\.anthropic\\.com$" in allowlist
+
+    # The web profile must point at a real Vite image, not the API image.
+    web = services["web"]
+    web_context = (CHAOS_DIR / web["build"]["context"]).resolve()
+    assert (web_context / web["build"]["dockerfile"]).is_file()
 
 
 def test_toxiproxy_init_is_idempotent_and_waits_for_health() -> None:
@@ -391,13 +439,22 @@ def _production_app(monkeypatch, tmp_path):
     return production.create_production_app()
 
 
+def _iter_routes(routes):
+    for route in routes:
+        nested = getattr(route, "routes", None)
+        if nested:
+            yield from _iter_routes(nested)
+        else:
+            yield route
+
+
 def test_production_app_mounts_control_health_and_sync_websocket(
     monkeypatch, tmp_path
 ) -> None:
     app = _production_app(monkeypatch, tmp_path)
     paths = {
         getattr(route, "path", None): route.__class__.__name__
-        for route in app.routes
+        for route in _iter_routes(app.routes)
     }
 
     assert paths.get("/health") == "APIRoute"

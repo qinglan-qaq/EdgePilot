@@ -24,7 +24,7 @@ services:
     volumes:
       - workspace_data:/data/workspaces
       - harness_meta:/data/harness_meta
-    ports: ["8101:8101"]
+    ports: ["127.0.0.1:8101:8101"]
     depends_on:
       docker-proxy:
         condition: service_started
@@ -45,7 +45,6 @@ services:
       DELETE: "1"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
-    ports: ["2375:2375"]
 
   harness-control:
     build:
@@ -68,8 +67,12 @@ services:
       # Read-only: workspace-engine is the only writer of workspace_data.
       - workspace_data:/data/workspaces:ro
       - ./artifacts:/data/artifacts
-    ports: ["8100:8100"]
-    depends_on: [workspace-engine, mock-llm]
+    ports: ["127.0.0.1:8100:8100"]
+    depends_on:
+      workspace-engine:
+        condition: service_healthy
+      mock-llm:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8100/health')"]
       interval: 2s
@@ -99,7 +102,7 @@ services:
 
   toxiproxy:
     image: ghcr.io/shopify/toxiproxy:2.9.0
-    ports: ["8474:8474", "8666:8666"]
+    ports: ["127.0.0.1:8474:8474", "127.0.0.1:8666:8666"]
 
   # One-shot bootstrap: creates the sync proxy before the daemon ever dials
   # 8666, removing the cold-start race (spec §10.4).
@@ -119,25 +122,30 @@ services:
     build:
       context: ../..
       dockerfile: tests/chaos/Dockerfile.mockllm
-    ports: ["8102:8102"]
+    ports: ["127.0.0.1:8102:8102"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8102/health')"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
 
   # Opt-in egress allowlist proxy: `docker compose --profile egress up`.
   egress-proxy:
     profiles: ["egress"]
-    image: vimagick/tinyproxy:1.11.2
+    image: vimagick/tinyproxy:latest
     volumes:
       - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
-    ports: ["8888:8888"]
+      - ./tinyproxy.filter:/etc/tinyproxy/filter:ro
+    ports: ["127.0.0.1:8888:8888"]
 
-  # Opt-in UI profile.  The OmniHarness tree has no web/Dockerfile, so this
-  # service points at an existing repository Dockerfile to keep the compose
-  # contract loadable; the UI itself is served by the sibling web/ project.
+  # Opt-in UI profile.  The UI is a Vite dev server; this is a demo image, not
+  # a production web build.
   web:
     profiles: ["web"]
     build:
       context: ../../..
-      dockerfile: docker/api.Dockerfile
-    ports: ["5173:5173"]
+      dockerfile: web/Dockerfile
+    ports: ["127.0.0.1:5173:5173"]
     environment:
       VITE_API_BASE: http://127.0.0.1:8100
 

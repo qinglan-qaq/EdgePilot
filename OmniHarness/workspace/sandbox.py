@@ -304,23 +304,35 @@ class SandboxManager:
                 exc, code="sandbox_start_failed", message="container start failed"
             ) from exc
         try:
-            probe = await asyncio.wait_for(
-                asyncio.to_thread(container.exec_run, ["true"]), timeout=2.0
-            )
-            exit_code = getattr(probe, "exit_code", probe[0] if isinstance(probe, tuple) else 1)
+            # Docker Desktop + socket-proxy can take several seconds to make a
+            # freshly started container visible as running.  Checking status is
+            # cheap; probing with ``exec_run`` can itself take >5s over the
+            # socket proxy and time out even though the container is healthy.
+            deadline = time.monotonic() + 15.0
+            last_error: Exception | None = None
+            while time.monotonic() < deadline:
+                try:
+                    await asyncio.to_thread(container.reload)
+                    if container.status == "running":
+                        break
+                except Exception as exc:  # daemon still starting
+                    last_error = exc
+                await asyncio.sleep(0.2)
+            else:
+                raise HarnessError(
+                    "sandbox_start_failed",
+                    "container readiness probe failed",
+                    retryable=True,
+                    detail={"cause": str(last_error or "")},
+                )
+        except HarnessError:
+            raise
         except Exception as exc:
             raise self._map_docker_error(
                 exc,
                 code="sandbox_start_failed",
                 message="container readiness probe failed",
             ) from exc
-        if exit_code != 0:
-            raise HarnessError(
-                "sandbox_start_failed",
-                "container readiness probe failed",
-                retryable=True,
-                detail={"exit_code": exit_code},
-            )
         with self._lock:
             info = self._info(sandbox_id).model_copy(update={"status": "running"})
             self._infos[sandbox_id] = info

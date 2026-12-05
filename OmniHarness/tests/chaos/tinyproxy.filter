@@ -1,0 +1,9 @@
+# Destination allowlist for tinyproxy's Filter (one regex per line).
+# FilterURLs Off matches against the requested host; anchors keep it from
+# accepting lookalike domains.
+^api\.openai\.com$
+^api\.anthropic\.com$
+^pypi\.org$
+^files\.pythonhosted\.org$
+^github\.com$
+^codeload\.github\.com$

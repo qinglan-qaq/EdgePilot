@@ -128,7 +128,7 @@ class BranchBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str = Field(min_length=1, max_length=128)
-    commit_hash: str = Field(min_length=1)
+    commit_hash: str = Field(min_length=1, max_length=128)
 
 
 class KillPgidBody(BaseModel):
@@ -181,7 +181,7 @@ def _status_for(code: str) -> int:
         return 404
     if code == "workspace_busy":
         return 409
-    if code == "branch_exists":
+    if code in {"branch_exists", "worktree_exists"}:
         return 409
     if code in {
         "internal_error",

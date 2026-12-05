@@ -38,6 +38,30 @@ async def test_create_returns_running_sandbox(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_start_retries_transient_readiness_probe(tmp_path: Path) -> None:
+    manager, docker = _manager(tmp_path)
+    info = await manager.create(
+        SandboxSpec(workspace_id="ws1", workspaces_root=str(tmp_path))
+    )
+    container = docker.containers.get(info.container_id)
+    attempts: list[int] = []
+
+    def flaky_reload() -> None:
+        attempts.append(1)
+        if len(attempts) < 3:
+            # Docker Desktop/socket-proxy can be slow to expose the running
+            # state; a transient reload failure must not fail start().
+            raise TimeoutError("daemon still warming up")
+
+    container.reload = flaky_reload  # type: ignore[method-assign]
+
+    started = await manager.start(info.sandbox_id)
+
+    assert started.status == "running"
+    assert len(attempts) == 3
+
+
+@pytest.mark.asyncio
 async def test_stop_makes_sandbox_unavailable(tmp_path: Path) -> None:
     manager, _docker = _manager(tmp_path)
     info = await manager.create(SandboxSpec(workspace_id="ws1", workspaces_root=str(tmp_path)))
