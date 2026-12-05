@@ -147,6 +147,45 @@ class TerminalPauseRuntime(FakeRuntime):
         raise HarnessError("run_terminal", "cannot pause a terminal run")
 
 
+class SuspendedRuntime(FakeRuntime):
+    """Start suspends, then resume completes / cancel fails."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.current = RunState.INIT
+
+    async def start(self, task, config=None, *, run_id=None, trace_id=None):
+        self.calls.append(("start", run_id, trace_id))
+        self.configs.append(config)
+        self.started.set()
+        await self.release.wait()
+        self.current = RunState.WAITING_APPROVAL
+        return RunResult(
+            run_id=run_id,
+            trace_id=trace_id or "trace-1",
+            status=self.current,
+            started_at=datetime.now(timezone.utc),
+        )
+
+    async def status(self, run_id):
+        self.status_queries.append(run_id)
+        return self.current
+
+    async def resume(self, run_id, human_input=None):
+        self.calls.append(("resume", run_id, human_input))
+        self.current = RunState.COMPLETED
+        return RunResult(
+            run_id=run_id,
+            trace_id="trace-1",
+            status=self.current,
+            started_at=datetime.now(timezone.utc),
+        )
+
+    async def cancel(self, run_id, reason="cancelled"):
+        self.calls.append(("cancel", run_id, reason))
+        self.current = RunState.FAILED
+
+
 class Control:
     def __init__(
         self,
@@ -599,6 +638,77 @@ async def test_non_terminal_result_keeps_trace_open(
         assert view.json()["status"] == paused_state.value
 
     assert trace.closed == []
+
+
+@pytest.mark.asyncio
+async def test_resume_after_suspension_closes_trace_once() -> None:
+    runtime = SuspendedRuntime()
+    service, trace, client = build(runtime)
+    async with client:
+        created = await client.post(
+            "/api/v1/runs",
+            headers=AUTH,
+            json={"task": {}, "workspace_id": "demo-ws"},
+        )
+        assert created.status_code == 202
+        run_id = created.json()["run_id"]
+
+        runtime.release.set()
+        await asyncio.wait_for(runtime.started.wait(), 1)
+        result = await asyncio.wait_for(service.wait(run_id), 1)
+        assert result.status == RunState.WAITING_APPROVAL
+        assert trace.closed == []
+
+        suspended = await client.get(
+            f"/api/v1/runs/{run_id}", headers=AUTH
+        )
+        assert suspended.json()["status"] == RunState.WAITING_APPROVAL.value
+
+        resumed = await client.post(
+            f"/api/v1/runs/{run_id}/resume", headers=AUTH
+        )
+        assert resumed.status_code == 200
+        assert resumed.json()["status"] == RunState.COMPLETED.value
+        assert trace.closed == [("trace-1", RunState.COMPLETED.value)]
+
+        second_resume = await client.post(
+            f"/api/v1/runs/{run_id}/resume", headers=AUTH
+        )
+        cancelled = await client.post(
+            f"/api/v1/runs/{run_id}/cancel", headers=AUTH
+        )
+        assert second_resume.status_code == 200
+        assert cancelled.status_code == 200
+
+    assert trace.closed == [("trace-1", RunState.COMPLETED.value)]
+
+
+@pytest.mark.asyncio
+async def test_cancel_suspended_run_closes_trace_failed() -> None:
+    runtime = SuspendedRuntime()
+    service, trace, client = build(runtime)
+    async with client:
+        created = await client.post(
+            "/api/v1/runs",
+            headers=AUTH,
+            json={"task": {}, "workspace_id": "demo-ws"},
+        )
+        assert created.status_code == 202
+        run_id = created.json()["run_id"]
+
+        runtime.release.set()
+        await asyncio.wait_for(runtime.started.wait(), 1)
+        result = await asyncio.wait_for(service.wait(run_id), 1)
+        assert result.status == RunState.WAITING_APPROVAL
+        assert trace.closed == []
+
+        cancelled = await client.post(
+            f"/api/v1/runs/{run_id}/cancel", headers=AUTH
+        )
+        assert cancelled.status_code == 200
+        assert cancelled.json()["status"] == RunState.FAILED.value
+
+    assert trace.closed == [("trace-1", RunState.FAILED.value)]
 
 
 @pytest.mark.asyncio

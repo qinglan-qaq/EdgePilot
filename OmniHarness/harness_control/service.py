@@ -142,7 +142,20 @@ class HarnessControlService:
         self, run_id: str, human_input: str | None = None
     ) -> RunView:
         handle = self._handle(run_id)
-        await handle.runtime.resume(run_id, human_input)
+        try:
+            result = await handle.runtime.resume(run_id, human_input)
+        except Exception:
+            # A failed resume is terminal only if the runtime no longer holds a
+            # resumable state; keep the trace open for a retry otherwise.
+            status = await self._status_after_error(handle)
+            await self._finalize_if_terminal(handle, status)
+            raise
+        if isinstance(result, RunResult):
+            handle.result = result
+            status = result.status
+        else:
+            status = await handle.runtime.status(run_id)
+        await self._finalize_if_terminal(handle, status)
         return await self._view(handle)
 
     async def cancel(
@@ -150,6 +163,8 @@ class HarnessControlService:
     ) -> RunView:
         handle = self._handle(run_id)
         await handle.runtime.cancel(run_id, reason)
+        status = await handle.runtime.status(run_id)
+        await self._finalize_if_terminal(handle, status)
         return await self._view(handle)
 
     async def interrupt(self, run_id: str, request: Any) -> dict[str, Any]:
@@ -198,11 +213,9 @@ class HarnessControlService:
                 trace_id=handle.trace_id,
             )
             handle.result = result
-            if result.status in _TERMINAL_STATES:
-                handle.terminal_state = result.status
-                close_status = result.status.value
             # Paused / waiting-for-approval results are not terminal: the trace
             # stays open so a later resume can keep writing to it.
+            await self._finalize_if_terminal(handle, result.status)
             return result
         except asyncio.CancelledError:
             handle.terminal_state = RunState.FAILED
@@ -217,6 +230,26 @@ class HarnessControlService:
             if close_status is not None and not handle.trace_closed:
                 handle.trace_closed = True
                 await self._close_trace(handle.trace_id, close_status)
+
+    async def _finalize_if_terminal(
+        self, handle: _RunHandle, status: RunState
+    ) -> None:
+        """Close the trace exactly once when ``status`` is terminal."""
+        if status not in _TERMINAL_STATES or handle.trace_closed:
+            return
+        handle.terminal_state = status
+        handle.trace_closed = True
+        handle.updated_at = datetime.now(timezone.utc)
+        await self._close_trace(handle.trace_id, status.value)
+
+    async def _status_after_error(self, handle: _RunHandle) -> RunState:
+        try:
+            return await handle.runtime.status(handle.run_id)
+        except Exception:  # noqa: BLE001 - unknown state is treated as failure
+            logger.exception(
+                "could not read status for run %s after error", handle.run_id
+            )
+            return RunState.FAILED
 
     def _on_task_done(
         self, handle: _RunHandle, task: asyncio.Task[RunResult]
