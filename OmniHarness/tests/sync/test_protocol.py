@@ -1,12 +1,9 @@
 """Schema-level tests for the edge/cloud sync protocol envelope (spec §7.1)."""
 
-import json
-from pathlib import Path
-
 import pytest
-from jsonschema import ValidationError, validate
+from jsonschema import ValidationError
 
-SCHEMA = json.loads((Path(__file__).parents[2] / "proto" / "sync_protocol.json").read_text())
+from proto import validate_message
 
 MSG_ID = "00000000-0000-0000-0000-000000000001"
 EVENT_ID = "00000000-0000-0000-0000-000000000002"
@@ -66,100 +63,117 @@ def conflict(**fields: object) -> dict:
 
 def test_rejects_invalid_envelope() -> None:
     with pytest.raises(ValidationError):
-        validate({"operation": "UPSERT"}, SCHEMA)
+        validate_message({"operation": "UPSERT"})
 
 
 def test_rejects_unknown_operation() -> None:
     with pytest.raises(ValidationError):
-        validate(envelope("MOVE"), SCHEMA)
+        validate_message(envelope("MOVE"))
 
 
 def test_rejects_negative_revision() -> None:
     with pytest.raises(ValidationError):
-        validate(envelope("HELLO", revision=-1, manifest_root=SHA, manifest=[]), SCHEMA)
+        validate_message(envelope("HELLO", revision=-1, manifest_root=SHA, manifest=[]))
+
+
+# --- declared formats ---------------------------------------------------------
+
+
+def test_rejects_invalid_msg_id_format() -> None:
+    with pytest.raises(ValidationError):
+        validate_message(upsert(msg_id="not-a-uuid"))
+
+
+def test_rejects_invalid_event_id_format() -> None:
+    with pytest.raises(ValidationError):
+        validate_message(upsert(event_id="not-a-uuid"))
+
+
+def test_rejects_invalid_timestamp_format() -> None:
+    with pytest.raises(ValidationError):
+        validate_message(upsert(timestamp="2026-12-04 00:00:00"))
 
 
 # --- UPSERT -------------------------------------------------------------------
 
 
 def test_accepts_upsert_with_unified_diff() -> None:
-    validate(upsert(), SCHEMA)
+    validate_message(upsert())
 
 
 def test_rejects_upsert_without_event_id() -> None:
     message = upsert()
     del message["event_id"]
     with pytest.raises(ValidationError):
-        validate(message, SCHEMA)
+        validate_message(message)
 
 
 def test_rejects_upsert_without_path() -> None:
     message = upsert()
     del message["path"]
     with pytest.raises(ValidationError):
-        validate(message, SCHEMA)
+        validate_message(message)
 
 
 def test_rejects_upsert_without_sha256() -> None:
     message = upsert()
     del message["sha256"]
     with pytest.raises(ValidationError):
-        validate(message, SCHEMA)
+        validate_message(message)
 
 
 def test_rejects_upsert_without_patch_or_content() -> None:
     message = upsert()
     del message["patch_or_content"]
     with pytest.raises(ValidationError):
-        validate(message, SCHEMA)
+        validate_message(message)
 
 
 # --- DELETE -------------------------------------------------------------------
 
 
 def test_accepts_delete_with_base_hash() -> None:
-    validate(
+    validate_message(
         envelope(
             "DELETE",
             event_id=EVENT_ID,
             path="src/a.py",
             base_sha256=OTHER_SHA,
-        ),
-        SCHEMA,
+        )
     )
 
 
 def test_rejects_delete_without_event_id() -> None:
     message = envelope("DELETE", path="src/a.py", base_sha256=OTHER_SHA)
     with pytest.raises(ValidationError):
-        validate(message, SCHEMA)
+        validate_message(message)
 
 
 def test_rejects_delete_without_path() -> None:
     message = envelope("DELETE", event_id=EVENT_ID, base_sha256=OTHER_SHA)
     with pytest.raises(ValidationError):
-        validate(message, SCHEMA)
+        validate_message(message)
 
 
 # --- CONFLICT -----------------------------------------------------------------
 
 
 def test_accepts_conflict_with_both_hashes() -> None:
-    validate(conflict(), SCHEMA)
+    validate_message(conflict())
 
 
 def test_rejects_conflict_without_conflict_object() -> None:
     message = conflict()
     del message["conflict"]
     with pytest.raises(ValidationError):
-        validate(message, SCHEMA)
+        validate_message(message)
 
 
 # --- SYNC_ACK -----------------------------------------------------------------
 
 
 def test_accepts_ack_with_needs_full() -> None:
-    validate(
+    validate_message(
         {
             "msg_id": MSG_ID,
             "workspace_id": "ws1",
@@ -170,27 +184,25 @@ def test_accepts_ack_with_needs_full() -> None:
             "applied_revision": 2,
             "needs_full": True,
             "timestamp": TIMESTAMP,
-        },
-        SCHEMA,
+        }
     )
 
 
 def test_rejects_ack_without_applied_revision() -> None:
     message = envelope("SYNC_ACK", ack_msg_id=ACK_ID)
     with pytest.raises(ValidationError):
-        validate(message, SCHEMA)
+        validate_message(message)
 
 
 def test_rejects_needs_full_outside_sync_ack() -> None:
     with pytest.raises(ValidationError):
-        validate(
+        validate_message(
             envelope(
                 "HELLO",
                 manifest_root=SHA,
                 manifest=[],
                 needs_full=True,
-            ),
-            SCHEMA,
+            )
         )
 
 
@@ -198,38 +210,37 @@ def test_rejects_needs_full_outside_sync_ack() -> None:
 
 
 def test_accepts_hello_with_manifest() -> None:
-    validate(
+    validate_message(
         envelope(
             "HELLO",
             manifest_root=SHA,
             manifest=[{"path": "src/a.py", "sha256": SHA, "size": 1, "mode": 420, "deleted": False}],
-        ),
-        SCHEMA,
+        )
     )
 
 
 def test_rejects_hello_without_manifest_root() -> None:
     with pytest.raises(ValidationError):
-        validate(envelope("HELLO", manifest=[]), SCHEMA)
+        validate_message(envelope("HELLO", manifest=[]))
 
 
 def test_rejects_hello_without_manifest() -> None:
     with pytest.raises(ValidationError):
-        validate(envelope("HELLO", manifest_root=SHA), SCHEMA)
+        validate_message(envelope("HELLO", manifest_root=SHA))
 
 
 def test_accepts_reconcile_with_manifest() -> None:
-    validate(envelope("RECONCILE", manifest_root=SHA, manifest=[]), SCHEMA)
+    validate_message(envelope("RECONCILE", manifest_root=SHA, manifest=[]))
 
 
 def test_rejects_reconcile_without_manifest_root() -> None:
     with pytest.raises(ValidationError):
-        validate(envelope("RECONCILE", manifest=[]), SCHEMA)
+        validate_message(envelope("RECONCILE", manifest=[]))
 
 
 def test_rejects_reconcile_without_manifest() -> None:
     with pytest.raises(ValidationError):
-        validate(envelope("RECONCILE", manifest_root=SHA), SCHEMA)
+        validate_message(envelope("RECONCILE", manifest_root=SHA))
 
 
 # --- path safety (spec §7.1.1 / global constraints) ---------------------------
@@ -237,14 +248,33 @@ def test_rejects_reconcile_without_manifest() -> None:
 
 def test_rejects_absolute_path() -> None:
     with pytest.raises(ValidationError):
-        validate(upsert(path="/etc/passwd"), SCHEMA)
+        validate_message(upsert(path="/etc/passwd"))
 
 
 def test_rejects_parent_traversal_path() -> None:
     with pytest.raises(ValidationError):
-        validate(upsert(path="src/../../etc/passwd"), SCHEMA)
+        validate_message(upsert(path="src/../../etc/passwd"))
 
 
 def test_rejects_nul_in_path() -> None:
     with pytest.raises(ValidationError):
-        validate(upsert(path="src/a\x00.py"), SCHEMA)
+        validate_message(upsert(path="src/a\x00.py"))
+
+
+def test_rejects_windows_drive_path() -> None:
+    with pytest.raises(ValidationError):
+        validate_message(upsert(path="C:\\win"))
+
+
+def test_rejects_windows_drive_path_with_forward_slash() -> None:
+    with pytest.raises(ValidationError):
+        validate_message(upsert(path="C:/win"))
+
+
+def test_rejects_backslash_path() -> None:
+    with pytest.raises(ValidationError):
+        validate_message(upsert(path="dir\\a.py"))
+
+
+def test_accepts_double_dot_inside_filename() -> None:
+    validate_message(upsert(path="a..b"))

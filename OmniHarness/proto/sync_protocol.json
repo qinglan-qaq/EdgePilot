@@ -11,7 +11,7 @@
     "device_id": {"type": "string", "minLength": 1},
     "revision": {"type": "integer", "minimum": 0},
     "operation": {"enum": ["UPSERT", "DELETE", "SYNC_ACK", "CONFLICT", "HELLO", "RECONCILE"]},
-    "path": {"type": "string", "pattern": "^(?!/)(?!.*\\.\\.)(?!.*\\u0000).+$"},
+    "path": {"type": "string", "pattern": "^(?!/)(?![A-Za-z]:)(?!.*\\u0000)(?!.*\\\\)(?!.*(?:^|/)\\.\\.(?:/|$)).+$"},
     "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "base_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
     "patch_or_content": {"type": ["object", "null"]},
