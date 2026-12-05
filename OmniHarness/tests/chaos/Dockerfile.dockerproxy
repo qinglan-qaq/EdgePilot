@@ -1,0 +1,17 @@
+# HAProxy-based docker-socket-proxy re-chunks hijacked exec streams: docker-py
+# reads the underlying socket expecting raw Docker frames, gets HTTP chunk
+# framing instead, and every exec loses stdout/stderr after a 10s timeout.
+# A byte-for-byte splice preserves the Docker protocol.  See docker_proxy.go
+# and the test that guards this build in test_compose_contract.py.
+FROM golang:1.22-alpine AS build
+
+ENV GOTOOLCHAIN=local CGO_ENABLED=0
+WORKDIR /src
+COPY docker_proxy.go /src/docker_proxy.go
+RUN go build -trimpath -ldflags="-s -w" -o /docker-proxy /src/docker_proxy.go
+
+FROM alpine:3.20
+
+COPY --from=build /docker-proxy /usr/local/bin/docker-proxy
+EXPOSE 2375
+ENTRYPOINT ["/usr/local/bin/docker-proxy"]

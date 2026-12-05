@@ -32,17 +32,11 @@ services:
         condition: service_completed_successfully
 
   docker-proxy:
-    image: tecnativa/docker-socket-proxy:0.2
-    environment:
-      CONTAINERS: "1"
-      EXEC: "1"
-      IMAGES: "1"
-      INFO: "1"
-      NETWORKS: "1"
-      VERSION: "1"
-      VOLUMES: "1"
-      POST: "1"
-      DELETE: "1"
+    # Transparent socket forwarder: the HTTP allowlist proxy breaks hijacked
+    # exec streams (see Dockerfile.dockerproxy).  No host port is published.
+    build:
+      context: .
+      dockerfile: Dockerfile.dockerproxy
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
 

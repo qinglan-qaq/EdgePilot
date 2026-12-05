@@ -179,6 +179,23 @@ def test_edge_daemon_owns_the_local_mount_before_dropping_privileges() -> None:
     assert "local_data:/data/local" in daemon_volumes
 
 
+def test_harness_exec_line_endings_are_normalized_in_the_image() -> None:
+    """A CRLF checkout must not produce a broken sandbox exec helper.
+
+    Git on Windows can materialise ``workspace/assets/harness-exec`` with CRLF
+    while the committed blob is LF.  Docker copies the working tree, so the
+    kernel then rejects the ``#!/bin/sh\\r`` shebang and every sandbox exec
+    exits 255.  The image build must normalise the copied script itself.
+    """
+    dockerfile = OMNIHARNESS_DIR / "workspace/Dockerfile.workspace"
+    text = dockerfile.read_text(encoding="utf-8")
+
+    assert "/usr/local/bin/harness-exec" in text
+    assert "sed -i 's/\\r$//' /usr/local/bin/harness-exec" in text, (
+        "Dockerfile.workspace must strip CR from harness-exec"
+    )
+
+
 def test_workspace_engine_owns_both_mounted_data_paths() -> None:
     dockerfile = OMNIHARNESS_DIR / "workspace/Dockerfile.engine"
     run_lines = _run_lines_before_user(dockerfile, "USER 10001:10001")
@@ -236,6 +253,33 @@ def test_control_healthcheck_and_init_dependency_conditions() -> None:
     # The Docker API must stay on the compose network; publishing 2375 would
     # allow any host process to create/exec containers without auth.
     assert "ports" not in services["docker-proxy"]
+
+
+def test_docker_proxy_preserves_hijacked_exec_streams() -> None:
+    """The proxy must splice TCP, not re-frame HTTP.
+
+    docker-py sends ``Connection: Upgrade`` for ``exec_start`` while the
+    daemon answers with a chunked 200 raw-stream.  An HTTP proxy re-chunks
+    that body, so docker-py's raw-socket frame reader sees chunk headers
+    instead of Docker frames: stdout/stderr vanish and each exec burns a 10s
+    keep-alive timeout.  The showcase proxy is a byte-for-byte TCP splice on
+    the compose-internal network and publishes no host port.
+    """
+    proxy = _services()["docker-proxy"]
+    assert proxy["build"] == {
+        "context": ".",
+        "dockerfile": "Dockerfile.dockerproxy",
+    }
+    assert "ports" not in proxy
+
+    dockerfile = CHAOS_DIR / "Dockerfile.dockerproxy"
+    text = dockerfile.read_text(encoding="utf-8")
+    assert "docker_proxy.go" in text
+    assert "/var/run/docker.sock" not in text  # mounted by compose, not baked
+
+    source = (CHAOS_DIR / "docker_proxy.go").read_text(encoding="utf-8")
+    assert 'net.Dial("unix", upstreamPath)' in source
+    assert "io.Copy" in source
 
 
 def test_sync_token_is_identical_on_control_and_daemon() -> None:
