@@ -6,6 +6,7 @@ from app.models.base import Base, TenantMixin, TimestampMixin
 from app.models.device import Device, EdgeNode
 from app.models.device_link import DeviceConnection, DevicePoint, DeviceProbeResult
 from app.models.event import VisionEvent
+from app.models.harness import HarnessRun
 from app.models.knowledge import KnowledgeChunk
 from app.models.model_config import ModelConfig
 from app.models.run import AgentRun, WorkflowNodeRun, WorkflowRun
@@ -40,4 +41,5 @@ __all__ = [
     "VisionTask",
     "VisionResult",
     "VisionModel",
+    "HarnessRun",
 ]

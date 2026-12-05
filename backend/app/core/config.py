@@ -63,6 +63,13 @@ class Settings(BaseSettings):
     snapshot_ttl_days: int = 90
     metrics_enabled: bool = True
 
+    # ---------------------------------------------------------------- OmniHarness
+    # 默认关闭：关闭时 /harness/* 统一 404，不构造任何控制面 HTTP 客户端。
+    harness_enabled: bool = False
+    harness_control_url: str = "http://127.0.0.1:8100"
+    harness_control_token: str = ""
+    harness_control_timeout_s: float = 10.0
+
     # ---------------------------------------------------------------- Vision Center
     # 推理服务不可用不影响既有模块；关闭后 vision 路由 503、轮询器不启动。
     vision_enabled: bool = True
