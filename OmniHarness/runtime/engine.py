@@ -305,6 +305,14 @@ class HarnessRuntime:
                     return persisted
         return RunState.INIT
 
+    async def run_exists(self, run_id: str) -> bool:
+        """Return whether ``run_id`` has any live or persisted identity.
+
+        Public counterpart to ``_run_exists`` for control-plane routes that
+        must answer 404 for an unknown run before invoking ``interrupt``.
+        """
+        return await self._run_exists(run_id)
+
     async def pause(self, run_id: str) -> None:
         """Pause an active run and leave it ``INTERRUPTED``.
 

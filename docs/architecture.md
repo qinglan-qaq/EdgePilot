@@ -289,7 +289,46 @@ sequenceDiagram
 共享 `event_id`、`full_sha256`、`total_size` 与 chunk 偏移多帧传输，接收端累积
 完整并校验 `full_sha256` 后只落盘一次。
 
-## 9. 明确的非目标与后续
+## 9. OmniHarness Phase 3 Runtime 状态机与双工打断
+
+Runtime 的每次状态迁移、LLM/工具边界调用与打断结果都写入 append-only 事件流；
+快照只在一次完整迁移结束后落盘，因此任意时刻 kill -9 都从最近 snapshot 加上
+事件尾部恢复。`cancel` 可从任意活动态直达 `FAILED`；pause 记录
+`previous_state`，resume 恢复该状态并从 `PLANNING` 继续。
+
+```mermaid
+stateDiagram-v2
+    [*] --> INIT
+    INIT --> PLANNING
+    PLANNING --> EXECUTING_TOOL: tool_calls
+    PLANNING --> COMPLETED: final answer
+    PLANNING --> WAITING_APPROVAL: approval/budget/loop
+    PLANNING --> FAILED: error
+    EXECUTING_TOOL --> OBSERVING: result
+    EXECUTING_TOOL --> INTERRUPTED: interrupt/pause
+    OBSERVING --> PLANNING
+    OBSERVING --> COMPLETED
+    OBSERVING --> FAILED
+    INTERRUPTED --> PLANNING: append/rewind
+    INTERRUPTED --> OBSERVING: resume(paused)
+    INTERRUPTED --> WAITING_APPROVAL: resume(paused)
+    INTERRUPTED --> FAILED: cancel
+    note right of FAILED: cancel 可从任意活动态直达
+    WAITING_APPROVAL --> PLANNING: approved
+    WAITING_APPROVAL --> FAILED: rejected
+    COMPLETED --> [*]
+    FAILED --> [*]
+```
+
+双工打断通过 `POST /api/v1/harness/runs/{run_id}/interrupt` 进入，请求体严格
+为 `InterruptRequest`（字段、类型、默认值与约束同模型完全一致）。
+`APPEND_CONSTRAINT` 保留已完成步骤、忽略 `target_step_id` 并将新指令注入下一次
+规划；`REWIND_AND_BRANCH` 缺省回滚到上一步 checkpoint，创建
+`rewind/<run_id>/<n>` 分支后重新规划；目标 checkpoint 不存在时写
+`INTERRUPT_REJECTED(checkpoint_not_found)` 并转 `WAITING_APPROVAL`，不猜测目标。
+被打断的工具结果标记 `stale=true` 丢弃，不计入工具调用或状态。
+
+## 10. 明确的非目标与后续
 
 
 - 本期不做 Replay 与评测闭环（P8）：实验管理、LLM judge、数据标注不在仓库中。

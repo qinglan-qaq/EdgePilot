@@ -13,6 +13,7 @@ methods, so tests can drive the public seam with boundary fakes.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import re
 from enum import Enum
 from typing import TYPE_CHECKING, Literal
@@ -39,7 +40,9 @@ class InterruptRequest(BaseModel):
     instruction: str = Field(min_length=1)
     source: Literal["text", "voice_barge_in"] = "text"
     mode: InterruptMode | None = None
-    target_step_id: str | None = None
+    # Optional per spec §8.4: REWIND defaults to the previous checkpoint when
+    # this is absent.  An explicitly empty target is never a valid step id.
+    target_step_id: str | None = Field(default=None, min_length=1)
     transcript_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
@@ -65,6 +68,19 @@ class DuplexInterruptController:
         """
         if not isinstance(request, InterruptRequest):
             request = InterruptRequest.model_validate(request)
+        checker = getattr(self.runtime, "run_exists", None)
+        if callable(checker):
+            known = checker(run_id)
+            if inspect.isawaitable(known):
+                known = await known
+            if not known:
+                # Never fabricate an event stream for an id that was never
+                # created; the API maps this structured rejection to 404.
+                return {
+                    "status": "rejected",
+                    "reason": "run_not_found",
+                    "appended": False,
+                }
         queue = self._queue_for(run_id)
         await queue.put(request)
         try:
@@ -283,6 +299,9 @@ class DuplexInterruptController:
                     "mode": mode.value,
                     "action": "append_constraint",
                     "appended": True,
+                    "ignored_target_step_id": applied[
+                        "ignored_target_step_id"
+                    ],
                 }
                 outcome = {
                     "action": "resume",

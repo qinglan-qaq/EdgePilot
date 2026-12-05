@@ -2626,19 +2626,19 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4 → Phase 5
 | P2-R8 | 云端 Agent 变更反向推送 | §7.3 | `test_gateway.py`、`tests/sync_e2e.py` | T/A | DONE |
 | P2-R9 | Go 分层 watcher/store/transport/reconciler | §7.2.1 | `go test ./...`、`go vet ./...` | T/A | DONE |
 | P2-R10 | event_id 幂等 | §5.7、§7.2.4 | `store_test.go`、`test_gateway_reconcile.py` | T/A | DONE |
-| P3-R1 | 事件溯源状态机，崩溃恢复 | §8.1 | `test_crash_resume.py` | P/T | TODO |
-| P3-R2 | pause/resume/cancel 持久化 | §8.2 | `test_pause_resume_cancel.py` | P/T | TODO |
-| P3-R3 | 非幂等工具 `run_id+step_id` 幂等键 | §8.3 | `test_idempotency.py` | P/T | TODO |
-| P3-R4 | 高优先级异步控制总线 | §8.4 | `test_barge_in.py` | P/T | TODO |
-| P3-R5 | 打断取消 asyncio.Task + 杀沙箱进程组 | §8.4 | `test_barge_in.py` | P/T | TODO |
-| P3-R6 | APPEND_CONSTRAINT / REWIND_AND_BRANCH | §8.4 | `test_barge_in.py` | P/T | TODO |
-| P3-R7 | 回滚 step_k 并开新分支重规划 | §8.4 | `test_barge_in_rewind` | P/T | TODO |
-| P3-R8 | Token/墙钟/工具次数硬预算 | §8.5 | `test_governance.py` | P/T | TODO |
-| P3-R9 | 连续 3 次相同工具相似参数熔断 | §8.5 | `test_governance.py` | P/T | TODO |
-| P3-R10 | 上下文压缩、摘要、原始日志落盘 | §8.6 | `test_compaction.py` | P/T | TODO |
-| P3-R11 | LLM/Tool Protocol，可接 MCP | §8.7 | 代码评审 + 单测 | P/T | TODO |
-| P3-R12 | `tests/runtime` 覆盖打断/熔断 | §8.8 | `pytest tests/runtime` | P/T/A | TODO |
-| P3-R13 | `InterruptRequest` 多模态字段与 API 严格一致 | §8.4、§10.2 | `test_interrupt_contract.py` | P/T | TODO |
+| P3-R1 | 事件溯源状态机，崩溃恢复 | §8.1 | `test_crash_resume.py` | P/T | DONE |
+| P3-R2 | pause/resume/cancel 持久化 | §8.2 | `test_pause_resume_cancel.py` | P/T | DONE |
+| P3-R3 | 非幂等工具 `run_id+step_id` 幂等键 | §8.3 | `test_idempotency.py` | P/T | DONE |
+| P3-R4 | 高优先级异步控制总线 | §8.4 | `test_barge_in.py` | P/T | DONE |
+| P3-R5 | 打断取消 asyncio.Task + 杀沙箱进程组 | §8.4 | `test_barge_in.py` | P/T | PARTIAL |
+| P3-R6 | APPEND_CONSTRAINT / REWIND_AND_BRANCH | §8.4 | `test_barge_in.py` | P/T | DONE |
+| P3-R7 | 回滚 step_k 并开新分支重规划 | §8.4 | `test_barge_in_rewind` | P/T | PARTIAL |
+| P3-R8 | Token/墙钟/工具次数硬预算 | §8.5 | `test_governance.py` | P/T | DONE |
+| P3-R9 | 连续 3 次相同工具相似参数熔断 | §8.5 | `test_governance.py` | P/T | DONE |
+| P3-R10 | 上下文压缩、摘要、原始日志落盘 | §8.6 | `test_compaction.py` | P/T | PARTIAL |
+| P3-R11 | LLM/Tool Protocol，可接 MCP | §8.7 | 代码评审 + 单测 | P/T | PARTIAL |
+| P3-R12 | `tests/runtime` 覆盖打断/熔断 | §8.8 | `pytest tests/runtime` | P/T/A | DONE |
+| P3-R13 | `InterruptRequest` 多模态字段与 API 严格一致 | §8.4、§10.2 | `test_interrupt_contract.py` | P/T | DONE |
 | P4-R1 | Trace→Span 因果树，6 类 Span | §9.1 | `test_recorder.py` | P/T | TODO |
 | P4-R2 | 记录 commit before/after、token、I/O | §9.1、§9.2 | `test_recorder.py` | P/T | TODO |
 | P4-R3 | 异步批量落盘、脱敏、故障隔离 | §9.2 | `test_recorder.py` | P/T | TODO |
@@ -2654,6 +2654,12 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4 → Phase 5
 | P5-R6 | 每阶段 Mermaid 进 architecture.md | §11.4 | 文档评审 | P/A | TODO |
 | P5-R7 | `toxiproxy-init` 自动创建 `sync` 代理，消除 8666 冷启动竞态 | §10.4 | `docker compose config -q`、场景二 | P/A | TODO |
 | P5-R8 | AI 助手按 §11.6 四条铁律分阶段执行 | §11.6 | 文档评审 + Phase 门禁 | P/A | TODO |
+
+> **P3 实施状态说明（v1.6）**：
+> - P3-R5：Task 8 的异步单测验证了 `asyncio.Task` 取消、`task.cancel()` 后最多 5s 等待以及 `SandboxPort.kill_process_group` 边界调用；真实 Docker 容器内进程组检查（§8.8 的 S7 真实 Docker 部分）未在本次门禁运行，故记 `PARTIAL`。
+> - P3-R7：checkpoint 回滚、`rewind/<run_id>/<n>` 分支、checkpoint 缺失拒绝与 REWIND 事件重放均有测试；但进程重启后 `_find_checkpoint` 只能从事件恢复 checkpoint 存在性与顺序，不能恢复当时的 messages 副本，因此“实时 resume 后再 REWIND 恢复旧对话内容”仍受限，故记 `PARTIAL`。
+> - P3-R10：确定性截断、system + 最近 K 轮保留、原始日志落盘及可选 summarizer 路径均有测试；summarizer 的 LLM 用量尚未接入 `BudgetGuard`/Trace（`ContextCompactor` 无预算依赖），故记 `PARTIAL`。
+> - P3-R11：LLM/Tool/Workspace/Sandbox 均按 Protocol 形状鸭子类型注入并有边界替身测试；仓库内尚未提供独立的 `LLMProtocol`/`ToolRegistryProtocol` 声明或 MCP 适配器，故记 `PARTIAL`。
 
 > **P2-R3 说明**：网关已实现并测试 `unified_diff` 应用、失败回退 `full`、256 KiB 二进制 chunks 与 WebSocket 传输；Go daemon 因 bbolt 只保存哈希、不保存 base 内容，上传时只发送 `full`（<5 MiB）或 `chunks`（≥5 MiB），不生成 `unified_diff`；daemon 入站也只接受 `full`/`chunks`，不接受 `unified_diff`（网关反向推送始终发送 full/chunks）。因此该行记为 `PARTIAL`，缺口为“端侧生成/应用 diff”，不影响内容正确性。
 
