@@ -5,8 +5,43 @@ import json
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
-from eval.recorder import TraceRecorder
+from eval.recorder import TraceRecorder, TraceRecorderError
+
+
+class _EventFlushStream:
+    """File wrapper that exposes an event whenever the writer flushes."""
+
+    def __init__(self, raw, flushed: asyncio.Event) -> None:
+        self._raw = raw
+        self.flushed = flushed
+
+    def write(self, data: str) -> int:
+        return self._raw.write(data)
+
+    def flush(self) -> None:
+        self._raw.flush()
+        self.flushed.set()
+
+    def close(self) -> None:
+        self._raw.close()
+
+
+class _FailingFlushStream:
+    """File wrapper that fails at the flush boundary."""
+
+    def __init__(self, raw) -> None:
+        self._raw = raw
+
+    def write(self, data: str) -> int:
+        return self._raw.write(data)
+
+    def flush(self) -> None:
+        raise OSError("injected flush failure")
+
+    def close(self) -> None:
+        self._raw.close()
 
 
 def _read_spans(root: Path, trace_id: str) -> list[dict]:
@@ -252,11 +287,176 @@ async def test_p3_lowercase_span_types_are_canonicalized(tmp_path: Path) -> None
     recorder = TraceRecorder(tmp_path)
     trace_id = await recorder.start_trace("run-1", "ws", "base")
 
-    async with recorder.span(trace_id, "llm", "plan"):
-        pass
-    async with recorder.span(trace_id, "tool", "echo"):
-        pass
+    aliases = [
+        ("llm", "LLM_CALL"),
+        ("tool", "TOOL_EXEC"),
+        ("context", "STATE_TRANSITION"),
+        ("interrupt", "INTERRUPT"),
+        ("sync", "SYNC_EVENT"),
+        ("merge", "MERGE_VERIFY"),
+    ]
+    for alias, _ in aliases:
+        async with recorder.span(trace_id, alias, f"span-{alias}"):
+            pass
     await recorder.close(trace_id, "COMPLETED", "base")
 
     types = [span["type"] for span in _read_spans(tmp_path, trace_id)]
-    assert types == ["LLM_CALL", "TOOL_EXEC"]
+    assert types == [canonical for _, canonical in aliases]
+
+
+async def test_unknown_span_type_rejects_span(tmp_path: Path) -> None:
+    recorder = TraceRecorder(tmp_path)
+    trace_id = await recorder.start_trace("run-1", "ws", "base")
+
+    with pytest.raises(ValidationError):
+        async with recorder.span(trace_id, "NOT_A_SPAN_TYPE", "bad"):
+            pass
+
+    await recorder.close(trace_id, "COMPLETED", "base")
+    assert _read_spans(tmp_path, trace_id) == []
+
+
+async def test_unknown_trace_id_raises_on_every_entrypoint(
+    tmp_path: Path,
+) -> None:
+    recorder = TraceRecorder(tmp_path)
+
+    with pytest.raises(KeyError):
+        async with recorder.span("missing", "TOOL_EXEC", "echo"):
+            pass
+    with pytest.raises(KeyError):
+        await recorder.record_event("missing", "EVENT", {})
+    with pytest.raises(KeyError):
+        await recorder.close("missing", "COMPLETED", None)
+
+
+async def test_payloads_are_deep_copied_at_enqueue(tmp_path: Path) -> None:
+    recorder = TraceRecorder(tmp_path, flush_interval_ms=60_000)
+    trace_id = await recorder.start_trace("run-1", "ws", "base")
+
+    span_input = {"x": 1}
+    span_output = {"ok": True}
+    span_attributes = {"phase": "plan"}
+    async with recorder.span(
+        trace_id, "TOOL_EXEC", "echo", input=span_input
+    ) as span:
+        span.output = span_output
+        span.attributes = span_attributes
+
+    span_input["x"] = 99
+    span_output["ok"] = False
+    span_attributes["phase"] = "mutated"
+
+    await recorder.close(trace_id, "COMPLETED", "base")
+    record = _read_spans(tmp_path, trace_id)[0]
+    assert record["input"] == {"x": 1}
+    assert record["output"] == {"ok": True}
+    assert record["attributes"] == {"phase": "plan"}
+
+
+async def test_batch_size_triggers_flush(tmp_path: Path) -> None:
+    flushed = asyncio.Event()
+
+    def file_factory(path: Path) -> _EventFlushStream:
+        return _EventFlushStream(
+            path.open("a", encoding="utf-8"), flushed
+        )
+
+    recorder = TraceRecorder(
+        tmp_path,
+        batch_size=2,
+        flush_interval_ms=60_000,
+        file_factory=file_factory,
+    )
+    trace_id = await recorder.start_trace("run-1", "ws", "base")
+
+    async with recorder.span(trace_id, "STATE_TRANSITION", "one"):
+        pass
+    async with recorder.span(trace_id, "STATE_TRANSITION", "two"):
+        pass
+
+    # The batch boundary, not close/flush()/the interval, must persist data.
+    await asyncio.wait_for(flushed.wait(), timeout=2)
+    assert [span["name"] for span in _read_spans(tmp_path, trace_id)] == [
+        "one",
+        "two",
+    ]
+    await recorder.close(trace_id, "COMPLETED", "base")
+
+
+async def test_flush_interval_triggers_flush(tmp_path: Path) -> None:
+    flushed = asyncio.Event()
+
+    def file_factory(path: Path) -> _EventFlushStream:
+        return _EventFlushStream(
+            path.open("a", encoding="utf-8"), flushed
+        )
+
+    recorder = TraceRecorder(
+        tmp_path,
+        batch_size=100,
+        flush_interval_ms=50,
+        file_factory=file_factory,
+    )
+    trace_id = await recorder.start_trace("run-1", "ws", "base")
+
+    async with recorder.span(trace_id, "STATE_TRANSITION", "one"):
+        pass
+
+    await asyncio.wait_for(flushed.wait(), timeout=2)
+    assert [span["name"] for span in _read_spans(tmp_path, trace_id)] == ["one"]
+    await recorder.close(trace_id, "COMPLETED", "base")
+
+
+async def test_concurrent_duplicate_close_finalizes_once(tmp_path: Path) -> None:
+    recorder = TraceRecorder(tmp_path)
+    trace_id = await recorder.start_trace("run-1", "ws", "base")
+    async with recorder.span(trace_id, "TOOL_EXEC", "echo"):
+        pass
+
+    await asyncio.gather(
+        recorder.close(trace_id, "COMPLETED", "after"),
+        recorder.close(trace_id, "COMPLETED", "after"),
+    )
+
+    manifest = _read_manifest(tmp_path, trace_id)
+    assert manifest["status"] == "COMPLETED"
+    assert manifest["final_commit"] == "after"
+    assert manifest["end_time"] is not None
+    # A later caller observes the same already-finalized trace.
+    await recorder.close(trace_id, "COMPLETED", "after")
+    assert _read_manifest(tmp_path, trace_id) == manifest
+
+
+async def test_write_failure_surfaces_typed_error_without_hanging(
+    tmp_path: Path,
+) -> None:
+    def file_factory(path: Path) -> _FailingFlushStream:
+        return _FailingFlushStream(path.open("a", encoding="utf-8"))
+
+    recorder = TraceRecorder(
+        tmp_path,
+        flush_interval_ms=60_000,
+        file_factory=file_factory,
+    )
+    trace_id = await recorder.start_trace("run-1", "ws", "base")
+    async with recorder.span(trace_id, "TOOL_EXEC", "echo"):
+        pass
+
+    # The barrier path must also fail closed rather than leave flush waiting.
+    with pytest.raises(TraceRecorderError):
+        await asyncio.wait_for(recorder.flush(), timeout=2)
+
+    with pytest.raises(TraceRecorderError):
+        await asyncio.wait_for(
+            recorder.close(trace_id, "COMPLETED", "base"), timeout=2
+        )
+
+    # The manifest is still finalized, and a duplicate close does not hang.
+    manifest = _read_manifest(tmp_path, trace_id)
+    assert manifest["status"] == "COMPLETED"
+    with pytest.raises(TraceRecorderError):
+        await asyncio.wait_for(
+            recorder.close(trace_id, "COMPLETED", "base"), timeout=2
+        )
+

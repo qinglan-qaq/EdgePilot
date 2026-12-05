@@ -7,39 +7,32 @@ queue/writer pair per trace makes the ownership boundary explicit and lets
 ``close`` drain exactly one trace before writing its manifest.
 
 The recorder is an optional seam for the runtime: recording failures are
-logged as ``trace_recorder_error`` and never raised into the caller's run
-logic (``close`` still reports write failures because it is an explicit
-finalization call).
+logged as ``trace_recorder_error``.  ``close`` is an explicit finalization
+call, so it writes the manifest whenever possible and then surfaces a typed
+``TraceRecorderError`` instead of hanging.
 """
 
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
+import os
 import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable, TextIO, get_args
 
 from .models import SpanRecord, SpanStatus, SpanType
 
 logger = logging.getLogger(__name__)
 
-_SPAN_TYPES: frozenset[str] = frozenset(
-    {
-        "LLM_CALL",
-        "TOOL_EXEC",
-        "STATE_TRANSITION",
-        "SYNC_EVENT",
-        "INTERRUPT",
-        "MERGE_VERIFY",
-    }
-)
-_SPAN_STATUSES: frozenset[str] = frozenset({"ok", "error", "cancelled"})
+_SPAN_TYPES: frozenset[str] = frozenset(get_args(SpanType))
+_SPAN_STATUSES: frozenset[str] = frozenset(get_args(SpanStatus))
 
 # The P3 TracePort calls spans with short lowercase names ("llm", "tool",
 # "interrupt", "context"); the durable schema stores the canonical §9.1 names.
@@ -58,6 +51,16 @@ _SPAN_TYPE_ALIASES: dict[str, SpanType] = {
     "merge": "MERGE_VERIFY",
     "merge_verify": "MERGE_VERIFY",
 }
+
+FileFactory = Callable[[Path], TextIO]
+
+
+class TraceRecorderError(RuntimeError):
+    """A span/manifest write failure surfaced by an explicit recorder call."""
+
+
+def _default_file_factory(path: Path) -> TextIO:
+    return path.open("a", encoding="utf-8")
 
 
 def _normalize_span_type(value: str) -> str:
@@ -94,6 +97,9 @@ class _TraceState:
     task: asyncio.Task[None] | None = None
     closed: bool = False
     error: BaseException | None = None
+    dropped_spans: int = 0
+    close_event: asyncio.Event | None = None
+    close_error: BaseException | None = None
 
 
 class SpanHandle:
@@ -120,14 +126,14 @@ class SpanHandle:
         return self.record.parent_span_id
 
     @property
-    def status(self) -> str:
+    def status(self) -> SpanStatus:
         return self.record.status
 
     @status.setter
-    def status(self, value: str) -> None:
+    def status(self, value: SpanStatus) -> None:
         if value not in _SPAN_STATUSES:
             raise ValueError(f"invalid span status: {value!r}")
-        self.record.status = value  # type: ignore[assignment]
+        self.record.status = value
 
     @property
     def input(self) -> dict | None:
@@ -203,6 +209,7 @@ class TraceRecorder:
         *,
         batch_size: int = 100,
         flush_interval_ms: int = 1000,
+        file_factory: FileFactory | None = None,
     ) -> None:
         if batch_size < 1:
             raise ValueError("batch_size must be at least 1")
@@ -211,6 +218,7 @@ class TraceRecorder:
         self.root = Path(root)
         self.batch_size = batch_size
         self.flush_interval_ms = flush_interval_ms
+        self._file_factory = file_factory or _default_file_factory
         self._traces: dict[str, _TraceState] = {}
 
     async def start_trace(
@@ -318,28 +326,59 @@ class TraceRecorder:
         state = self._traces.get(trace_id)
         if state is None:
             raise KeyError(f"unknown trace: {trace_id}")
-        if state.closed:
+        if state.close_event is not None:
+            # A concurrent/duplicate close joins the same finalization and
+            # observes the same final manifest before returning.
+            await state.close_event.wait()
+            if state.close_error is not None:
+                raise state.close_error
             return
-        state.closed = True
 
-        # A barrier guarantees every previously queued span is written and
-        # flushed to the OS before the manifest records the trace as ended.
-        await self._flush_state(state)
+        state.close_event = asyncio.Event()
+        state.closed = True
+        try:
+            await self._finalize_trace(state, status, final_commit)
+        except BaseException as exc:
+            state.close_error = exc
+            raise
+        finally:
+            state.close_event.set()
+
+    async def _finalize_trace(
+        self, state: _TraceState, status: str, final_commit: str | None
+    ) -> None:
         state.queue.put_nowait(_SENTINEL)
         if state.task is not None:
-            await state.task
+            try:
+                await state.task
+            except BaseException as exc:
+                # Writer errors are recorded, not allowed to skip manifest
+                # finalization or leave a closing caller waiting.
+                self._record_writer_error(state, exc)
 
-        manifest = json.loads(
-            (state.directory / "manifest.json").read_text(encoding="utf-8")
-        )
-        manifest.update(
-            {
-                "status": status,
-                "final_commit": final_commit,
-                "end_time": _utc_now().isoformat(),
-            }
-        )
-        self._write_manifest(state.directory, manifest)
+        manifest_error: BaseException | None = None
+        try:
+            manifest = json.loads(
+                (state.directory / "manifest.json").read_text(encoding="utf-8")
+            )
+            manifest.update(
+                {
+                    "status": status,
+                    "final_commit": final_commit,
+                    "end_time": _utc_now().isoformat(),
+                }
+            )
+            self._write_manifest(state.directory, manifest)
+        except BaseException as exc:
+            manifest_error = exc
+            self._record_writer_error(state, exc)
+
+        failure = state.error or manifest_error
+        if failure is not None:
+            detail = f"trace {state.trace_id} finalization failed"
+            if state.dropped_spans:
+                detail += f" ({state.dropped_spans} spans dropped)"
+            raise TraceRecorderError(detail) from failure
 
     def _require_open(self, trace_id: str) -> _TraceState:
         state = self._traces.get(trace_id)
@@ -357,35 +396,67 @@ class TraceRecorder:
             )
             return
         try:
-            state.queue.put_nowait(record)
-        except Exception as exc:  # pragma: no cover - defensive
+            record.input = copy.deepcopy(record.input)
+            record.output = copy.deepcopy(record.output)
+            record.attributes = copy.deepcopy(record.attributes)
+        except Exception as exc:
             logger.warning(
-                "trace_recorder_error: enqueue failed for %s: %s",
+                "trace_recorder_error: deep copy failed for %s: %s",
                 state.trace_id,
                 exc,
             )
+        try:
+            state.queue.put_nowait(record)
+        except Exception as exc:  # pragma: no cover - defensive
+            self._record_writer_error(state, exc)
 
     async def _flush_state(self, state: _TraceState) -> None:
-        if state.task is not None and state.task.done():
-            if state.error is not None:
-                raise state.error
-            if not state.task.cancelled():
-                exc = state.task.exception()
-                if exc is not None:
-                    raise exc
+        task = state.task
+        if task is None:
             return
+        if task.done():
+            self._raise_writer_error(state)
+            return
+
         future: asyncio.Future[None] = (
             asyncio.get_running_loop().create_future()
         )
+        future.add_done_callback(self._consume_future_exception)
         state.queue.put_nowait(_Barrier(future))
-        await future
+        done, _ = await asyncio.wait(
+            {future, task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if future in done:
+            await future
+            return
+
+        # The writer stopped without acknowledging the barrier.  Never wait
+        # forever on a dead writer.
+        if not future.done():
+            future.cancel()
+        self._raise_writer_error(state)
+
+    def _raise_writer_error(self, state: _TraceState) -> None:
+        failure = state.error
+        task = state.task
+        if failure is None and task is not None:
+            if task.cancelled():
+                failure = asyncio.CancelledError()
+            elif task.done():
+                failure = task.exception()
+        if failure is None:
+            failure = RuntimeError("trace writer stopped before flushing")
+        raise TraceRecorderError(
+            f"trace {state.trace_id} writer failed"
+        ) from failure
 
     async def _writer_loop(self, state: _TraceState) -> None:
         path = state.directory / "spans.jsonl"
         interval = self.flush_interval_ms / 1000.0 if self.flush_interval_ms else None
         buffer: list[str] = []
-        handle = path.open("a", encoding="utf-8")
+        handle: TextIO | None = None
         try:
+            handle = self._file_factory(path)
             while True:
                 try:
                     if interval is None:
@@ -395,48 +466,118 @@ class TraceRecorder:
                             state.queue.get(), timeout=interval
                         )
                 except asyncio.TimeoutError:
-                    self._flush_buffer(handle, buffer)
+                    try:
+                        self._flush_buffer(handle, buffer)
+                    except Exception as exc:
+                        self._record_writer_error(state, exc)
                     continue
 
                 try:
                     if item is _SENTINEL:
-                        self._flush_buffer(handle, buffer)
+                        # Break unconditionally: close must never wait on a
+                        # writer that is trying to write a broken sink.
+                        try:
+                            self._flush_buffer(handle, buffer)
+                        except Exception as exc:
+                            self._record_writer_error(state, exc)
                         break
                     if isinstance(item, _Barrier):
-                        self._flush_buffer(handle, buffer)
-                        if not item.future.done():
-                            item.future.set_result(None)
+                        barrier_error: BaseException | None = None
+                        try:
+                            self._flush_buffer(handle, buffer)
+                        except BaseException as exc:
+                            self._record_writer_error(state, exc)
+                            barrier_error = exc
+                            if not isinstance(exc, Exception):
+                                raise
+                        finally:
+                            if not item.future.done():
+                                if barrier_error is None:
+                                    item.future.set_result(None)
+                                else:
+                                    item.future.set_exception(
+                                        TraceRecorderError(
+                                            f"trace {state.trace_id} "
+                                            "flush failed"
+                                        )
+                                    )
                         continue
-                    buffer.append(item.model_dump_json())
-                    if len(buffer) >= self.batch_size:
-                        self._flush_buffer(handle, buffer)
-                except Exception as exc:
-                    state.error = exc
-                    logger.warning(
-                        "trace_recorder_error: write failed for %s: %s",
-                        state.trace_id,
-                        exc,
-                    )
+                    try:
+                        buffer.append(item.model_dump_json())
+                        if len(buffer) >= self.batch_size:
+                            self._flush_buffer(handle, buffer)
+                    except Exception as exc:
+                        self._record_writer_error(state, exc)
                 finally:
                     state.queue.task_done()
+        except BaseException as exc:
+            self._record_writer_error(state, exc)
         finally:
+            self._discard_pending(state)
+            if handle is not None:
+                try:
+                    self._flush_buffer(handle, buffer)
+                except Exception as exc:
+                    self._record_writer_error(state, exc)
+                finally:
+                    try:
+                        handle.close()
+                    except Exception as exc:
+                        self._record_writer_error(state, exc)
+
+    def _discard_pending(self, state: _TraceState) -> None:
+        while True:
             try:
-                self._flush_buffer(handle, buffer)
+                item = state.queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            try:
+                if isinstance(item, _Barrier):
+                    if not item.future.done():
+                        item.future.set_exception(
+                            TraceRecorderError(
+                                f"trace {state.trace_id} writer stopped "
+                                "before flushing"
+                            )
+                        )
+                elif item is not _SENTINEL:
+                    state.dropped_spans += 1
             finally:
-                handle.close()
+                state.queue.task_done()
+
+    def _record_writer_error(
+        self, state: _TraceState, exc: BaseException
+    ) -> None:
+        if state.error is None:
+            state.error = exc
+        logger.warning(
+            "trace_recorder_error: writer failed for %s: %s",
+            state.trace_id,
+            exc,
+        )
 
     @staticmethod
-    def _flush_buffer(handle, buffer: list[str]) -> None:
+    def _consume_future_exception(future: asyncio.Future[Any]) -> None:
+        if not future.cancelled():
+            future.exception()
+
+    @staticmethod
+    def _flush_buffer(handle: TextIO, buffer: list[str]) -> None:
         if not buffer:
             return
         handle.write("".join(f"{line}\n" for line in buffer))
-        buffer.clear()
+        # Clear only after the sink accepted and flushed the data.  On
+        # failure the buffer is retained so close can report the loss instead
+        # of silently dropping records.
         handle.flush()
+        buffer.clear()
 
     @staticmethod
     def _write_manifest(directory: Path, manifest: dict) -> None:
         path = directory / "manifest.json"
-        path.write_text(
+        temp = directory / "manifest.json.tmp"
+        temp.write_text(
             json.dumps(manifest, ensure_ascii=False),
             encoding="utf-8",
         )
+        os.replace(temp, path)

@@ -3,6 +3,6 @@
 from __future__ import annotations
 
 from .models import SpanRecord
-from .recorder import SpanHandle, TraceRecorder
+from .recorder import SpanHandle, TraceRecorder, TraceRecorderError
 
-__all__ = ["SpanHandle", "SpanRecord", "TraceRecorder"]
+__all__ = ["SpanHandle", "SpanRecord", "TraceRecorder", "TraceRecorderError"]
