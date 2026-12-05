@@ -1104,8 +1104,15 @@ class HarnessRuntime:
         config: RuntimeConfig | None = None,
         *,
         run_id: str | None = None,
+        trace_id: str | None = None,
     ) -> RunResult:
-        """Execute one task through the five-step loop and persist every step."""
+        """Execute one task through the five-step loop and persist every step.
+
+        ``trace_id`` is an optional seam for callers that own a
+        ``TraceRecorder``: pass the id returned by ``start_trace`` so the
+        runtime's spans land in that trace.  When omitted a fresh id is
+        generated, so existing callers are unchanged.
+        """
         cfg = config or RuntimeConfig()
         self._configure_budget(cfg)
         if run_id is None:
@@ -1113,7 +1120,7 @@ class HarnessRuntime:
         elif await self._run_exists(run_id):
             raise HarnessError("run_exists", f"run already exists: {run_id}")
 
-        trace_id = uuid.uuid4().hex
+        trace_id = trace_id or uuid.uuid4().hex
         started = _utc_now()
         task_payload = task if isinstance(task, dict) else {"goal": str(task)}
         goal = task_payload.get("goal", "")

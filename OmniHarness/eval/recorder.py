@@ -16,9 +16,11 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import inspect
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -33,6 +35,69 @@ logger = logging.getLogger(__name__)
 
 _SPAN_TYPES: frozenset[str] = frozenset(get_args(SpanType))
 _SPAN_STATUSES: frozenset[str] = frozenset(get_args(SpanStatus))
+
+_REDACTED = "[REDACTED]"
+
+# Key markers from spec §9.2.  Matching is segment based so counters such as
+# ``max_tokens`` / ``prompt_tokens`` stay intact while ``access_token`` and
+# ``x-api-key`` redact.
+_SENSITIVE_SEGMENTS: frozenset[str] = frozenset(
+    {"authorization", "token", "secret", "password", "cookie"}
+)
+_SENSITIVE_SUBSTRINGS: tuple[str, ...] = ("api_key", "apikey")
+
+# Embedded secret forms redacted from free text before it reaches the JSONL or
+# an artifact.  The key/value form covers ``api_key=...`` / ``"token": ...``.
+_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=\-]+", re.IGNORECASE)
+_SK_RE = re.compile(r"\bsk-[A-Za-z0-9._\-]+", re.IGNORECASE)
+_SECRET_KV_RE = re.compile(
+    r"(?i)(\b(?:api[_-]?key|apikey|authorization|access[_-]?token|"
+    r"auth[_-]?token|token|secret|client[_-]?secret|password|passwd|pwd|"
+    r"cookie)\b['\"]?\s*[=:]\s*['\"]?)[^\s&;,}\"']+"
+)
+
+_DEFAULT_ARTIFACT_THRESHOLD_BYTES = 16 * 1024
+_DEFAULT_MAX_PENDING_BYTES = 4 * 1024 * 1024
+_ATTRIBUTE_VALUE_STRIP_BYTES = 1024
+_ARTIFACT_FALLBACK_CHARS = 1024
+
+
+def _is_sensitive_key(key: object) -> bool:
+    if not isinstance(key, str):
+        return False
+    normalized = key.lower().replace("-", "_")
+    if any(marker in normalized.split("_") for marker in _SENSITIVE_SEGMENTS):
+        return True
+    compact = normalized.replace("_", "")
+    return any(marker in normalized or marker in compact for marker in _SENSITIVE_SUBSTRINGS)
+
+
+def _redact_text(text: str) -> str:
+    """Redact embedded bearer tokens, ``sk-`` tokens and secret key/value pairs."""
+    redacted = _BEARER_RE.sub(_REDACTED, text)
+    redacted = _SK_RE.sub(_REDACTED, redacted)
+    return _SECRET_KV_RE.sub(
+        lambda match: f"{match.group(1)}{_REDACTED}",
+        redacted,
+    )
+
+
+def redact(value: Any) -> Any:
+    """Return a redacted copy of ``value`` without mutating the caller object."""
+    if isinstance(value, dict):
+        result: dict[Any, Any] = {}
+        for key, item in value.items():
+            if _is_sensitive_key(key):
+                result[key] = _REDACTED
+            else:
+                result[key] = redact(item)
+        return result
+    if isinstance(value, (list, tuple)):
+        return [redact(item) for item in value]
+    if isinstance(value, str):
+        return _redact_text(value)
+    return value
+
 
 # The P3 TracePort calls spans with short lowercase names ("llm", "tool",
 # "interrupt", "context"); the durable schema stores the canonical §9.1 names.
@@ -100,6 +165,8 @@ class _TraceState:
     dropped_spans: int = 0
     close_event: asyncio.Event | None = None
     close_error: BaseException | None = None
+    pending_bytes: int = 0
+    item_sizes: dict[int, int] = field(default_factory=dict)
 
 
 class SpanHandle:
@@ -210,14 +277,26 @@ class TraceRecorder:
         batch_size: int = 100,
         flush_interval_ms: int = 1000,
         file_factory: FileFactory | None = None,
+        artifact_threshold_bytes: int = _DEFAULT_ARTIFACT_THRESHOLD_BYTES,
+        max_pending_bytes: int = _DEFAULT_MAX_PENDING_BYTES,
+        max_queue_size: int | None = None,
     ) -> None:
         if batch_size < 1:
             raise ValueError("batch_size must be at least 1")
         if flush_interval_ms < 0:
             raise ValueError("flush_interval_ms must not be negative")
+        if artifact_threshold_bytes < 1:
+            raise ValueError("artifact_threshold_bytes must be at least 1")
+        if max_pending_bytes < 1:
+            raise ValueError("max_pending_bytes must be at least 1")
+        if max_queue_size is not None and max_queue_size < 1:
+            raise ValueError("max_queue_size must be at least 1")
         self.root = Path(root)
         self.batch_size = batch_size
         self.flush_interval_ms = flush_interval_ms
+        self.artifact_threshold_bytes = artifact_threshold_bytes
+        self.max_pending_bytes = max_pending_bytes
+        self.max_queue_size = max_queue_size
         self._file_factory = file_factory or _default_file_factory
         self._traces: dict[str, _TraceState] = {}
 
@@ -412,27 +491,216 @@ class TraceRecorder:
         return state
 
     def _enqueue(self, state: _TraceState, record: SpanRecord) -> None:
+        """Admit a record without ever blocking or raising.
+
+        Redaction, artifact extraction, serialization and queue admission are
+        all recorder-internal work: a failure here is logged as
+        ``trace_recorder_error`` and the record is dropped instead of failing
+        the runtime step that produced it.
+        """
         if state.closed:
             logger.warning(
                 "trace_recorder_error: span for closed trace %s dropped",
                 state.trace_id,
             )
             return
+
         try:
-            record.input = copy.deepcopy(record.input)
-            record.output = copy.deepcopy(record.output)
-            record.token_usage = copy.deepcopy(record.token_usage)
-            record.attributes = copy.deepcopy(record.attributes)
+            self._sanitize_record(state, record)
         except Exception as exc:
             logger.warning(
-                "trace_recorder_error: deep copy failed for %s: %s",
+                "trace_recorder_error: redaction failed for %s: %s",
                 state.trace_id,
                 exc,
             )
+            # Never let a sanitization failure leak the original payload.
+            record.input = None
+            record.output = None
+            record.token_usage = None
+            record.attributes = {}
+
+        size = self._record_size(state, record)
+        if size is None:
+            self._drop_record(state, "serialization failed")
+            return
+
+        if self._over_capacity(state, size):
+            self._apply_backpressure(record)
+            size = self._record_size(state, record)
+            if size is None:
+                self._drop_record(state, "serialization failed after backpressure")
+                return
+            if self._over_capacity(state, size):
+                self._drop_record(state, "pending budget still exceeded")
+                return
+
         try:
             state.queue.put_nowait(record)
-        except Exception as exc:  # pragma: no cover - defensive
-            self._record_writer_error(state, exc)
+        except Exception as exc:
+            self._drop_record(state, f"queue admission failed: {exc}")
+            return
+        state.pending_bytes += size
+        state.item_sizes[id(record)] = size
+
+    def _sanitize_record(self, state: _TraceState, record: SpanRecord) -> None:
+        try:
+            record.input = self._prepare_payload(
+                state, record, "input", copy.deepcopy(record.input)
+            )
+        except Exception:
+            if record.input is not None:
+                record.input = self._prepare_payload(
+                    state, record, "input", record.input
+                )
+        try:
+            record.output = self._prepare_payload(
+                state, record, "output", copy.deepcopy(record.output)
+            )
+        except Exception:
+            if record.output is not None:
+                record.output = self._prepare_payload(
+                    state, record, "output", record.output
+                )
+        # Metrics and free-form attributes are copied (never caller-shared) but
+        # token_usage is not passed through value redaction: costs must remain
+        # intact and counters such as prompt_tokens are not secrets.
+        record.token_usage = copy.deepcopy(record.token_usage)
+        record.attributes = copy.deepcopy(record.attributes)
+
+    def _prepare_payload(
+        self,
+        state: _TraceState,
+        record: SpanRecord,
+        field_name: str,
+        value: Any,
+    ) -> Any:
+        counter = [0]
+
+        def walk(item: Any) -> Any:
+            if isinstance(item, dict):
+                result: dict[Any, Any] = {}
+                for key, child in item.items():
+                    if _is_sensitive_key(key):
+                        result[key] = _REDACTED
+                    else:
+                        result[key] = walk(child)
+                return result
+            if isinstance(item, (list, tuple)):
+                return [walk(child) for child in item]
+            if isinstance(item, str):
+                return self._prepare_string(
+                    state, record, field_name, item, counter
+                )
+            return item
+
+        return walk(value)
+
+    def _prepare_string(
+        self,
+        state: _TraceState,
+        record: SpanRecord,
+        field_name: str,
+        value: str,
+        counter: list[int],
+    ) -> Any:
+        byte_length = len(value.encode("utf-8"))
+        if byte_length <= self.artifact_threshold_bytes:
+            return _redact_text(value)
+
+        redacted = _redact_text(value)
+        index = counter[0]
+        counter[0] += 1
+        name = f"{record.span_id}-{field_name}-{index}.log"
+        path = state.directory / "artifacts" / name
+        try:
+            path.write_text(redacted, encoding="utf-8")
+        except Exception as exc:
+            logger.warning(
+                "trace_recorder_error: artifact write failed for %s: %s",
+                state.trace_id,
+                exc,
+            )
+            # Preserve a bounded, redacted representation so the JSONL never
+            # repeats the full payload and never leaks a plaintext secret.
+            return {
+                "artifact": None,
+                "bytes": byte_length,
+                "truncated": redacted[:_ARTIFACT_FALLBACK_CHARS],
+            }
+        return {"artifact": f"artifacts/{name}", "bytes": byte_length}
+
+    def _over_capacity(self, state: _TraceState, size: int) -> bool:
+        if self.max_queue_size is not None:
+            if state.queue.qsize() >= self.max_queue_size:
+                return True
+        return state.pending_bytes + size > self.max_pending_bytes
+
+    def _apply_backpressure(self, record: SpanRecord) -> None:
+        kept: dict[Any, Any] = {}
+        for key, value in record.attributes.items():
+            if self._json_size(value) <= _ATTRIBUTE_VALUE_STRIP_BYTES:
+                kept[key] = value
+        record.attributes = kept
+        record.attributes["trace_backpressure"] = True
+
+    def _record_size(self, state: _TraceState, record: SpanRecord) -> int | None:
+        try:
+            return len(record.model_dump_json().encode("utf-8"))
+        except Exception as exc:
+            logger.warning(
+                "trace_recorder_error: serialization failed for %s: %s",
+                state.trace_id,
+                exc,
+            )
+            return None
+
+    def _drop_record(self, state: _TraceState, reason: str) -> None:
+        state.dropped_spans += 1
+        logger.warning(
+            "trace_recorder_error: span for %s dropped (%s)",
+            state.trace_id,
+            reason,
+        )
+
+    @staticmethod
+    def _json_size(value: Any) -> int:
+        try:
+            return len(
+                json.dumps(
+                    value, ensure_ascii=False, default=str
+                ).encode("utf-8")
+            )
+        except Exception:
+            return 0
+
+    @staticmethod
+    def _release_pending(state: _TraceState, record: SpanRecord) -> None:
+        size = state.item_sizes.pop(id(record), None)
+        if size:
+            state.pending_bytes = max(0, state.pending_bytes - size)
+
+    async def safe_record(
+        self, action: Any, *, trace_id: str | None = None
+    ) -> Any:
+        """Run a recorder side action without letting it fail the caller.
+
+        Cancellation is propagated; every other exception is logged as
+        ``trace_recorder_error`` and ``None`` is returned.
+        """
+        try:
+            value = action() if callable(action) else action
+            if inspect.isawaitable(value):
+                return await value
+            return value
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "trace_recorder_error: %s: %s",
+                trace_id or "unknown",
+                exc,
+            )
+            return None
 
     async def _flush_state(self, state: _TraceState) -> None:
         task = state.task
@@ -495,6 +763,9 @@ class TraceRecorder:
                     except Exception as exc:
                         self._record_writer_error(state, exc)
                     continue
+
+                if isinstance(item, SpanRecord):
+                    self._release_pending(state, item)
 
                 try:
                     if item is _SENTINEL:
@@ -573,6 +844,8 @@ class TraceRecorder:
                             )
                         )
                 elif item is not _SENTINEL:
+                    if isinstance(item, SpanRecord):
+                        self._release_pending(state, item)
                     state.dropped_spans += 1
                     dropped += 1
             finally:
