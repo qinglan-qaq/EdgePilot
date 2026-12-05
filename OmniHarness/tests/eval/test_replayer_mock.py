@@ -8,6 +8,7 @@ boundary fake registry whose execution list proves no real side effect ran.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
 from pathlib import Path
@@ -17,6 +18,7 @@ from pydantic import ValidationError
 
 from eval.recorder import TraceRecorder
 from eval.replayer import ReplayMode, ReplayResult, TrajectoryReplayer
+from runtime.barge_in import InterruptMode, InterruptRequest
 from runtime.engine import HarnessRuntime
 from runtime.models import HarnessError, LLMResponse
 from runtime.state_store import SQLiteStateStore
@@ -383,4 +385,290 @@ async def test_replay_uses_sanitized_tool_args_hash(tmp_path: Path) -> None:
     assert result.status == "ok"
     assert result.mismatches == []
     assert result.tool_calls == 1
+    assert registry.executions == []
+
+
+def _insert_span_after(
+    trace_root: Path, after_span_id: str, span: dict
+) -> None:
+    spans_path = trace_root / "trace-mini" / "spans.jsonl"
+    out: list[str] = []
+    for line in spans_path.read_text(encoding="utf-8").splitlines():
+        out.append(line)
+        if json.loads(line)["span_id"] == after_span_id:
+            out.append(json.dumps(span))
+    spans_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+
+async def test_replay_skips_cancelled_llm_span_between_ok_spans(
+    tmp_path: Path,
+) -> None:
+    trace_root, snapshotter, _ = _copy_fixture(
+        tmp_path, drop_tool_call_seq=None
+    )
+    _insert_span_after(
+        trace_root,
+        "span-llm-2",
+        {
+            "trace_id": "trace-mini",
+            "span_id": "span-llm-cancelled",
+            "parent_span_id": None,
+            "type": "LLM_CALL",
+            "name": "fixture-run:plan-1-cancelled",
+            "start_time": "2026-01-01T00:00:02.500000+00:00",
+            "end_time": "2026-01-01T00:00:02.600000+00:00",
+            "duration_ms": 100,
+            "status": "cancelled",
+            "input": {"run_id": "fixture-run"},
+            "output": None,
+            "token_usage": {"total_tokens": 999},
+            "attributes": {},
+        },
+    )
+    store = SQLiteStateStore(tmp_path / "state.db")
+    try:
+        replayer = _build_replayer(
+            trace_root, snapshotter, store, FakeTools()
+        )
+        result = await replayer.replay(
+            "trace-mini", ReplayMode.DETERMINISTIC_MOCK, llm_mode="recorded"
+        )
+    finally:
+        store.close()
+
+    assert result.status == "ok"
+    assert result.mismatches == []
+    assert result.tool_calls == 2
+    assert result.total_tokens == 60
+
+
+async def test_replay_artifact_marker_args(tmp_path: Path) -> None:
+    workspace_dir = tmp_path / "workspace"
+    workspace_dir.mkdir()
+    (workspace_dir / "state.txt").write_text("initial\n", encoding="utf-8")
+    snapshotter = WorkspaceSnapshotter(
+        workspace_dir, metadata_root=tmp_path / "meta"
+    )
+    initial_commit = snapshotter.init()
+
+    trace_root = tmp_path / "traces"
+    recorder = TraceRecorder(trace_root)
+    trace_id = await recorder.start_trace(
+        "run-artifact", "ws-artifact", initial_commit
+    )
+    secret = "sk-live-ARTIFACT-SECRET-0123456789"
+    large = "begin " + "x" * 20000 + " " + secret
+    store = SQLiteStateStore(tmp_path / "state.db")
+    try:
+        runtime = HarnessRuntime(
+            store=store,
+            llm=ScriptedLLM(
+                [
+                    LLMResponse(
+                        tool_calls=[
+                            {
+                                "id": "t1",
+                                "name": "echo",
+                                "arguments": {
+                                    "content": large,
+                                    "token": secret,
+                                },
+                            }
+                        ],
+                        usage={"total_tokens": 3},
+                    ),
+                    LLMResponse(
+                        content="done", usage={"total_tokens": 5}
+                    ),
+                ]
+            ),
+            tools=FakeTools(),
+            workspace=snapshotter,
+            sandbox=object(),
+            tracer=recorder,
+        )
+        recorded = await runtime.start(
+            {"goal": "large artifact args"},
+            run_id="run-artifact",
+            trace_id=trace_id,
+        )
+        await recorder.close(
+            trace_id, "COMPLETED", snapshotter.current_head()
+        )
+    finally:
+        store.close()
+
+    assert recorded.status.value == "COMPLETED"
+    spans_text = (trace_root / trace_id / "spans.jsonl").read_text(
+        encoding="utf-8"
+    )
+    assert secret not in spans_text
+    for artifact in (trace_root / trace_id / "artifacts").iterdir():
+        assert secret not in artifact.read_text(encoding="utf-8")
+
+    registry = FakeTools()
+    replay_store = SQLiteStateStore(tmp_path / "replay.db")
+
+    def runtime_factory(*, tools, llm, workspace=None):
+        return HarnessRuntime(
+            store=replay_store,
+            llm=llm,
+            tools=tools,
+            workspace=workspace,
+            sandbox=object(),
+        )
+
+    def snapshotter_factory(workspace_id: str) -> WorkspaceSnapshotter:
+        return WorkspaceSnapshotter(
+            workspace_dir, metadata_root=tmp_path / "meta"
+        )
+
+    try:
+        replayer = TrajectoryReplayer(
+            trace_root=trace_root,
+            runtime_factory=runtime_factory,
+            tool_registry=registry,
+            sandbox_manager=object(),
+            snapshotter_factory=snapshotter_factory,
+            llm_factory=lambda: ScriptedLLM([]),
+        )
+        result = await replayer.replay(
+            trace_id, ReplayMode.DETERMINISTIC_MOCK, llm_mode="recorded"
+        )
+    finally:
+        replay_store.close()
+
+    assert result.status == "ok"
+    assert result.mismatches == []
+    assert result.tool_calls == 1
+    assert registry.executions == []
+
+
+class _GatedFirstLLM:
+    """First LLM call blocks so a barge-in can cancel it."""
+
+    def __init__(self, responses: list[LLMResponse]) -> None:
+        self.responses = list(responses)
+        self.calls = 0
+        self.entered = asyncio.Event()
+
+    async def complete(self, messages, tools, *, run_id: str, step_id: str):
+        self.calls += 1
+        if self.calls == 1:
+            self.entered.set()
+            await asyncio.Event().wait()
+        return self.responses.pop(0)
+
+
+async def test_interrupted_llm_span_is_cancelled_and_replay_skips_it(
+    tmp_path: Path,
+) -> None:
+    workspace_dir = tmp_path / "workspace"
+    workspace_dir.mkdir()
+    (workspace_dir / "state.txt").write_text("initial\n", encoding="utf-8")
+    snapshotter = WorkspaceSnapshotter(
+        workspace_dir, metadata_root=tmp_path / "meta"
+    )
+    initial_commit = snapshotter.init()
+
+    trace_root = tmp_path / "traces"
+    recorder = TraceRecorder(trace_root)
+    trace_id = await recorder.start_trace(
+        "run-llm-int", "ws-llm-int", initial_commit
+    )
+    store = SQLiteStateStore(tmp_path / "state.db")
+    llm = _GatedFirstLLM(
+        [
+            LLMResponse(
+                tool_calls=[
+                    {"id": "t1", "name": "echo", "arguments": {"n": 1}}
+                ],
+                usage={"total_tokens": 3},
+            ),
+            LLMResponse(content="done", usage={"total_tokens": 5}),
+        ]
+    )
+    try:
+        runtime = HarnessRuntime(
+            store=store,
+            llm=llm,
+            tools=FakeTools(),
+            workspace=snapshotter,
+            sandbox=object(),
+            tracer=recorder,
+        )
+        task = asyncio.create_task(
+            runtime.start(
+                {"goal": "interrupted LLM"},
+                run_id="run-llm-int",
+                trace_id=trace_id,
+            )
+        )
+        await asyncio.wait_for(llm.entered.wait(), timeout=10)
+        await runtime.interrupt(
+            "run-llm-int",
+            InterruptRequest(
+                instruction="keep going",
+                mode=InterruptMode.APPEND_CONSTRAINT,
+            ),
+        )
+        recorded = await asyncio.wait_for(task, timeout=30)
+        await recorder.close(
+            trace_id, "COMPLETED", snapshotter.current_head()
+        )
+    finally:
+        store.close()
+
+    assert recorded.status.value == "COMPLETED"
+    spans = [
+        json.loads(line)
+        for line in (trace_root / trace_id / "spans.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    cancelled_llm = [
+        span
+        for span in spans
+        if span["type"] == "LLM_CALL" and span["status"] == "cancelled"
+    ]
+    assert len(cancelled_llm) == 1
+    assert cancelled_llm[0]["output"] == {"interrupted": True}
+
+    registry = FakeTools()
+    replay_store = SQLiteStateStore(tmp_path / "replay.db")
+
+    def runtime_factory(*, tools, llm, workspace=None):
+        return HarnessRuntime(
+            store=replay_store,
+            llm=llm,
+            tools=tools,
+            workspace=workspace,
+            sandbox=object(),
+        )
+
+    def snapshotter_factory(workspace_id: str) -> WorkspaceSnapshotter:
+        return WorkspaceSnapshotter(
+            workspace_dir, metadata_root=tmp_path / "meta"
+        )
+
+    try:
+        replayer = TrajectoryReplayer(
+            trace_root=trace_root,
+            runtime_factory=runtime_factory,
+            tool_registry=registry,
+            sandbox_manager=object(),
+            snapshotter_factory=snapshotter_factory,
+            llm_factory=lambda: ScriptedLLM([]),
+        )
+        result = await replayer.replay(
+            trace_id, ReplayMode.DETERMINISTIC_MOCK, llm_mode="recorded"
+        )
+    finally:
+        replay_store.close()
+
+    assert result.status == "ok"
+    assert result.mismatches == []
+    assert result.tool_calls == 1
+    assert result.total_tokens == 8
     assert registry.executions == []

@@ -373,7 +373,7 @@ async def test_payloads_are_deep_copied_at_enqueue(tmp_path: Path) -> None:
     span_tokens = {"prompt_tokens": 1}
     span_attributes = {"phase": "plan"}
     async with recorder.span(
-        trace_id, "TOOL_EXEC", "echo", input=span_input
+        trace_id, "SYNC_EVENT", "echo", input=span_input
     ) as span:
         span.output = span_output
         span.token_usage = span_tokens
@@ -1327,4 +1327,67 @@ async def test_cancelled_close_before_finalization_finalizes_cancelled(
     assert _read_spans(tmp_path, trace_id) == []
     with pytest.raises(asyncio.CancelledError):
         await recorder.close(trace_id, "COMPLETED", "base")
+
+
+# -- Review fix wave 2: recorder-owned tool ordinals -------------------------
+
+
+async def test_recorder_overrides_duplicate_tool_ordinals(tmp_path: Path) -> None:
+    recorder = TraceRecorder(tmp_path)
+    trace_id = await recorder.start_trace("run-seq", "ws-seq", "base")
+
+    for _ in range(2):
+        async with recorder.span(
+            trace_id,
+            "TOOL_EXEC",
+            "echo",
+            input={"arguments": {"a": 1}},
+        ) as span:
+            span.attributes = {"tool_call_seq": 7}
+            span.output = {"ok": True}
+
+    await recorder.close(trace_id, "COMPLETED", "base")
+    spans = _read_spans(tmp_path, trace_id)
+    assert [
+        span["attributes"]["tool_call_seq"] for span in spans
+    ] == [1, 2]
+
+
+async def test_non_ok_tool_spans_do_not_consume_ordinals(
+    tmp_path: Path,
+) -> None:
+    recorder = TraceRecorder(tmp_path)
+    trace_id = await recorder.start_trace("run-seq", "ws-seq", "base")
+
+    with pytest.raises(asyncio.CancelledError):
+        async with recorder.span(trace_id, "TOOL_EXEC", "cancelled"):
+            raise asyncio.CancelledError()
+
+    with pytest.raises(RuntimeError):
+        async with recorder.span(trace_id, "TOOL_EXEC", "failed") as span:
+            span.output = {"ok": False}
+            raise RuntimeError("boom")
+
+    async with recorder.span(trace_id, "TOOL_EXEC", "no-output"):
+        pass
+
+    async with recorder.span(
+        trace_id,
+        "TOOL_EXEC",
+        "ok",
+        input={"arguments": {"a": 1}},
+    ) as span:
+        span.output = {"ok": True}
+
+    await recorder.close(trace_id, "COMPLETED", "base")
+    spans = _read_spans(tmp_path, trace_id)
+    assert [span["status"] for span in spans] == [
+        "cancelled",
+        "error",
+        "ok",
+        "ok",
+    ]
+    for span in spans[:3]:
+        assert "tool_call_seq" not in span["attributes"]
+    assert spans[3]["attributes"]["tool_call_seq"] == 1
 

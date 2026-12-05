@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, TextIO, get_args
 
-from .models import SpanRecord, SpanStatus, SpanType
+from .models import SpanRecord, SpanStatus, SpanType, normalize_artifacts
 
 logger = logging.getLogger(__name__)
 
@@ -166,7 +166,7 @@ def _canonical_tool_args(args: Any) -> str:
 def _tool_args_hash(args: Any) -> str:
     """Replay key for already-sanitized tool arguments (spec §9.3)."""
     return hashlib.sha256(
-        _canonical_tool_args(args).encode("utf-8")
+        _canonical_tool_args(normalize_artifacts(args)).encode("utf-8")
     ).hexdigest()
 
 
@@ -247,6 +247,9 @@ class _TraceState:
     inflight_enqueues: int = 0
     drained: asyncio.Event = field(default_factory=asyncio.Event)
     enqueue_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # Recorder-owned, monotonic trace-global ordinal for replayable
+    # (status=="ok" with output) TOOL_EXEC spans.
+    next_tool_call_seq: int = 0
 
 
 class SpanHandle:
@@ -737,6 +740,23 @@ class TraceRecorder:
         record.output = await self._prepare_field(
             state, record, "output", record.output
         )
+        # Only a replayable result consumes an ordinal.  Interrupted/errored
+        # attempts and ok spans without output stay outside the replay index,
+        # so successful ordinals remain contiguous (1, 2, ...) even after
+        # rewind re-executions or runtime-supplied duplicates.
+        if (
+            record.type == "TOOL_EXEC"
+            and record.status == "ok"
+            and record.output is not None
+        ):
+            state.next_tool_call_seq += 1
+            attributes = (
+                dict(record.attributes)
+                if isinstance(record.attributes, dict)
+                else {}
+            )
+            attributes["tool_call_seq"] = state.next_tool_call_seq
+            record.attributes = attributes
         # Metrics are copied but token_usage is not value-redacted: costs must
         # remain intact and counters such as prompt_tokens are not secrets.
         record.token_usage = copy.deepcopy(record.token_usage)

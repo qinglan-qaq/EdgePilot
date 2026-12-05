@@ -1400,7 +1400,10 @@ class HarnessRuntime:
                         step_id=llm_step_id,
                     ),
                 )
-                if response is not _CALL_INTERRUPTED and llm_span is not None:
+                if response is _CALL_INTERRUPTED:
+                    if llm_span is not None:
+                        self._annotate_llm_interrupted(llm_span)
+                elif llm_span is not None:
                     self._annotate_llm_span(llm_span, response)
             if response is _CALL_INTERRUPTED:
                 suspend, restart = await self._resume_after_interrupt(
@@ -1654,16 +1657,13 @@ class HarnessRuntime:
                                 commit_after=commit_after,
                             )
                     elif tool_span is not None:
-                        # Only a normal return consumes the next trace-global
-                        # ordinal.  Interrupted/raised attempts stay outside the
-                        # replay sequence (spec §9.3).
-                        tool_call_seq = int(run.get("tool_calls", 0)) + 1
+                        # The recorder owns the trace-global ordinal; runtime
+                        # metadata here is only identity/output/commits.
                         commit_after = await self._workspace_head()
                         self._annotate_tool_span(
                             tool_span,
                             call,
                             result,
-                            tool_call_seq=tool_call_seq,
                             commit_before=commit_before,
                             commit_after=commit_after,
                         )
@@ -3278,6 +3278,18 @@ class HarnessRuntime:
                 "trace annotation: llm span output failed: %s", exc
             )
 
+    def _annotate_llm_interrupted(self, handle) -> None:
+        """Mark an interrupted LLM attempt so replay skips it (never raises)."""
+        if handle is None:
+            return
+        try:
+            handle.status = "cancelled"
+            handle.output = {"interrupted": True}
+        except Exception as exc:
+            logger.warning(
+                "trace annotation: llm interrupted marker failed: %s", exc
+            )
+
     def _annotate_tool_outcome(
         self,
         handle,
@@ -3315,7 +3327,6 @@ class HarnessRuntime:
         call: dict,
         result: Any,
         *,
-        tool_call_seq: int,
         commit_before: str | None,
         commit_after: str | None,
     ) -> None:
@@ -3331,7 +3342,6 @@ class HarnessRuntime:
             attributes.update(
                 {
                     "step_id": call.get("id"),
-                    "tool_call_seq": tool_call_seq,
                     "args_hash": _args_hash(call.get("arguments")),
                 }
             )

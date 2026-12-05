@@ -16,6 +16,12 @@
 ``replay_mode_not_implemented`` error for now instead of silently degrading to
 the mock path.
 
+Traces whose tool arguments crossed the recorder artifact threshold store a
+path-free normalized marker in ``args_hash``; recorded-LLM mock replay can
+therefore still match the sanitized arguments, but it cannot reconstruct the
+original large (possibly secret-bearing) string.  ``SANDBOX_LIVE`` should use a
+live LLM for such traces.
+
 Runtime factory contract::
 
     runtime_factory(*, tools, llm, workspace=None) -> HarnessRuntime
@@ -41,7 +47,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from runtime.models import HarnessError, LLMResponse, ToolResult
 
-from .models import SpanRecord
+from .models import SpanRecord, normalize_artifacts
 from .recorder import redact
 
 logger = logging.getLogger(__name__)
@@ -247,7 +253,7 @@ def _tool_index(
 def _recorded_llm_responses(spans: list[SpanRecord]) -> list[LLMResponse]:
     responses: list[LLMResponse] = []
     for span in spans:
-        if span.type != "LLM_CALL":
+        if span.type != "LLM_CALL" or span.status != "ok":
             continue
         output = span.output
         if not isinstance(output, dict) or (
@@ -274,7 +280,7 @@ def _recorded_llm_responses(spans: list[SpanRecord]) -> list[LLMResponse]:
 def _recorded_tokens(spans: list[SpanRecord]) -> int:
     total = 0
     for span in spans:
-        if span.type != "LLM_CALL":
+        if span.type != "LLM_CALL" or span.status != "ok":
             continue
         usage = span.token_usage
         if not isinstance(usage, dict):
@@ -293,7 +299,7 @@ def _recorded_cost(spans: list[SpanRecord]) -> float | None:
     total = 0.0
     saw_token_usage = False
     for span in spans:
-        if span.type != "LLM_CALL":
+        if span.type != "LLM_CALL" or span.status != "ok":
             continue
         usage = span.token_usage
         if not isinstance(usage, dict):
@@ -312,7 +318,7 @@ def _recorded_cost(spans: list[SpanRecord]) -> float | None:
 def _recorded_final_output(spans: list[SpanRecord]) -> Any:
     final: Any = None
     for span in spans:
-        if span.type != "LLM_CALL":
+        if span.type != "LLM_CALL" or span.status != "ok":
             continue
         output = span.output or {}
         if not output.get("tool_calls"):
@@ -362,9 +368,9 @@ class RecordedTools:
 
     async def execute(self, name: str, args: dict, ctx):
         self.seq += 1
-        # Recording persists args_hash after redaction, so the lookup must use
-        # the same sanitized representation as the trace.
-        digest = _args_hash(redact(args))
+        # Recording persists args_hash after redaction and artifact
+        # normalization; the lookup must use the same representation.
+        digest = _args_hash(normalize_artifacts(redact(args)))
         key = (self.seq, name, digest)
         recorded = self.index.get(key)
         if recorded is None:

@@ -49,3 +49,23 @@ class SpanRecord(BaseModel):
     workspace_commit_before: str | None = None
     workspace_commit_after: str | None = None
     attributes: dict = Field(default_factory=dict)
+
+
+def normalize_artifacts(value):
+    """Replace artifact markers with a stable, path-free representation.
+
+    Recorder artifact extraction stores a marker dict containing the artifact
+    path, byte count and possibly a truncated preview.  The path differs between
+    the LLM output and the tool input that carried the same argument, so hashing
+    must compare only the fact that a value was externalized and how large it
+    was.
+    """
+    if isinstance(value, dict):
+        if "artifact" in value and "bytes" in value:
+            return {"artifact": "[ARTIFACT]", "bytes": value.get("bytes")}
+        return {
+            key: normalize_artifacts(child) for key, child in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [normalize_artifacts(child) for child in value]
+    return value
