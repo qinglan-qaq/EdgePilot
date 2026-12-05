@@ -678,7 +678,7 @@ git commit -m "feat(chaos): Showcase Compose 与 mock-LLM/Toxiproxy"
 - Consumes: Task 8 的 Compose 服务与 CLI 通道。
 - Produces: `python tests/chaos/e2e_showcase.py` 退出码 0/1；`artifacts/<timestamp>/`；§12 状态。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```python
 def test_showcase_has_four_scenarios_and_budget() -> None:
@@ -688,12 +688,12 @@ def test_showcase_has_four_scenarios_and_budget() -> None:
     assert "180" in source
 ```
 
-- [ ] **Step 2: 运行并确认失败**
+- [x] **Step 2: 运行并确认失败**
 
 Run: `cd OmniHarness && python -m pytest tests/chaos/test_showcase_contract.py -q`
 Expected: FAIL，e2e 文件不存在。
 
-- [ ] **Step 3: 写最小实现**
+- [x] **Step 3: 写最小实现**
 
 `e2e_showcase.py`：`rich` 四 Panel + 汇总表；每个场景独立函数，总预算 180s，超时打印诊断命令。写通道只允许 `docker compose exec -T edge-daemon ...` 与 workspace-engine `files/batch`；断言只读 `harness-control cat /data/workspaces/...`。场景：
 
@@ -702,7 +702,7 @@ Expected: FAIL，e2e 文件不存在。
 3. Swarm：A 通过/B 失败/第三 agent 冲突；断言 A merged、B verification_failed 且目标 HEAD 只含 A、冲突块存在。
 4. 打断+回放：5 步任务第 3 步 `sleep` 时 `REWIND_AND_BRANCH`；断言进程消失、HEAD=step-2、`rewind/...` 分支、最终 COMPLETED、Mock 回放报告。
 
-- [ ] **Step 4: 端到端验收**
+- [x] **Step 4: 端到端验收**
 
 ```bash
 docker compose -f tests/chaos/docker-compose.showcase.yml up -d --build
@@ -712,7 +712,9 @@ docker compose -f tests/chaos/docker-compose.showcase.yml down -v
 
 Expected: 4/4 PASS，退出码 0；`artifacts/<ts>/` 含 Trace/Diff/冲突文件/回放报告/日志摘要。若环境缺少 Docker，记录为 BLOCKED，不得伪造。
 
-- [ ] **Step 5: 更新文档与 §12 并提交**
+**实际结果（2026-12-06，artifact `20261206-025800`）**：干净 `down -v`（删除残留 sandbox 容器与固定名 `workspace_data`）后重建全部镜像，4/4 PASS、退出码 0、总耗时 24.81s / 180s。sync 219ms 且运行期出现 `SYNC_EVENT`；offline_conflict 产生未解决冲突记录；swarm A/B/C = `merged`/`verification_failed`/`conflict` 且目标 HEAD 不变；interrupt_replay 按 PID+starttime 确认旧进程组退出、`rewind/<run_id>/1` 分支存在、run `COMPLETED`、replay `ok`（339ms）。
+
+- [x] **Step 5: 更新文档与 §12 并提交**
 
 `docs/architecture.md` 增加 §10.7 集成图（Mermaid）与数据流说明；§12 P5-R1..R8 按实际测试标 DONE/PARTIAL/BLOCKED 并引用测试文件。运行最终门禁：
 
@@ -727,6 +729,8 @@ cd web && npm run test -- --run
 git add OmniHarness/tests/chaos docs/architecture.md docs/specs/2026-12-04-omniharness-design.md
 git commit -m "docs(chaos): Phase 5 四场景验收与文档收口"
 ```
+
+**实际提交**：四场景脚本、契约测试、README 与 `.gitignore` 已提交（`06fc756`）；产品修复单独提交：`b237595`（sandbox exec CRLF + 透明 docker-proxy）、`17aaea6`（workspace 读写租约）、`e1708bc`（rewind 强制重执行 + tini）、`250683c`（rewind trace 收敛到最终分支回放）。文档与 §12 由本步提交。门禁：`tests/chaos` 24 passed、`tests/eval` 99 passed、`tests/workspace + tests/harness_control` 182 passed / 4 skipped、backend harness integration 52 passed。
 
 ---
 

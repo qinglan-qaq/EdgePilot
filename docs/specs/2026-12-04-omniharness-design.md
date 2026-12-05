@@ -2661,14 +2661,14 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4 → Phase 5
 | P4-R5 | SANDBOX_LIVE 恢复 commit 真实重跑 | §9.3 | `test_live_replay_restores_initial_commit`、`test_live_resolves_final_commit_tree`、`test_live_failure_cleans_up_temp_worktree` | T/A | PARTIAL |
 | P4-R6 | RegressionRunner 六项指标 + Markdown | §9.4 | `test_regression_report_metrics_and_markdown`、`test_regression_cost_is_null_when_either_arm_missing`、`test_regression_exception_becomes_error_case`（`avg_recovery_ms` 为回放准备耗时） | T/A | DONE |
 | P4-R7 | `tests/eval` 覆盖录制 + 双模式回放 | §9.5 | `pytest tests/eval -q`（96 passed） | T/A | DONE |
-| P5-R1 | EdgePilot 接入 Sandbox/Daemon/Runtime | §10.1–10.2 | `test_harness_*` | P/T | TODO |
-| P5-R2 | 保留 Vue3 前端，Inspector 看 Trace/Diff | §10.3 | `test_harness_inspector.spec.ts` | P/T | TODO |
-| P5-R3 | 4 场景混沌演示 | §10.5 | `e2e_showcase.py` | P/T/A | TODO |
-| P5-R4 | 3 分钟内全自动、PASS/FAIL | §10.5 | 总超时 180s | P/A | TODO |
-| P5-R5 | Compose 含 Control Plane/Sync/Toxiproxy/Daemon | §10.4 | `docker compose config -q` | P/A | TODO |
-| P5-R6 | 每阶段 Mermaid 进 architecture.md | §11.4 | 文档评审 | P/A | TODO |
-| P5-R7 | `toxiproxy-init` 自动创建 `sync` 代理，消除 8666 冷启动竞态 | §10.4 | `docker compose config -q`、场景二 | P/A | TODO |
-| P5-R8 | AI 助手按 §11.6 四条铁律分阶段执行 | §11.6 | 文档评审 + Phase 门禁 | P/A | TODO |
+| P5-R1 | EdgePilot 接入 Sandbox/Daemon/Runtime | §10.1–10.2 | `backend/tests/integration/test_harness_api.py`、`test_harness_tools.py`、`test_harness_workflow.py`（52 passed）；`OmniHarness/tests/harness_control` | P/T | DONE |
+| P5-R2 | 保留 Vue3 前端，Inspector 看 Trace/Diff | §10.3 | `web/tests/test_harness_inspector.spec.ts`、`web/tests/test_harness_api.spec.ts` | P/T | DONE |
+| P5-R3 | 4 场景混沌演示 | §10.5 | `OmniHarness/tests/chaos/e2e_showcase.py`（真实栈 4/4 PASS；artifact `tests/chaos/artifacts/20261206-025800`；sync 219ms、断网冲突、swarm 门禁、rewind+replay） | P/T/A | DONE |
+| P5-R4 | 3 分钟内全自动、PASS/FAIL | §10.5 | 总耗时 24.81s / 180s 预算；退出码 0 仅当 4/4 PASS | P/A | DONE |
+| P5-R5 | Compose 含 Control Plane/Sync/Toxiproxy/Daemon | §10.4 | `OmniHarness/tests/chaos/test_compose_contract.py`（17 passed）、`docker compose config -q` | P/A | DONE |
+| P5-R6 | 每阶段 Mermaid 进 architecture.md | §11.4 | `docs/architecture.md` §7–§11 Mermaid（时序/状态/流程/集成图） | P/A | DONE |
+| P5-R7 | `toxiproxy-init` 自动创建 `sync` 代理，消除 8666 冷启动竞态 | §10.4 | `test_toxiproxy_init_is_idempotent_and_waits_for_health`、`test_edge_daemon_waits_for_toxiproxy_init_and_uses_proxy_url` | P/A | DONE |
+| P5-R8 | AI 助手按 §11.6 四条铁律分阶段执行 | §11.6 | `docs/plans/2026-12-05-omniharness-p5-integration-plan.md` Task 1–9 + 分阶段提交 | P/A | DONE |
 
 > **P3 实施状态说明（v1.6）**：
 > - P3-R5：Task 8 的异步单测验证了 `asyncio.Task` 取消、`task.cancel()` 后最多 5s 等待以及 `SandboxPort.kill_process_group` 边界调用；真实 Docker 容器内进程组检查（§8.8 的 S7 真实 Docker 部分）未在本次门禁运行，故记 `PARTIAL`。
@@ -2678,6 +2678,11 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4 → Phase 5
 
 > **P4 实施状态说明（v1.7）**：
 > - P4-R5：`SANDBOX_LIVE` 已交付“从 `manifest.initial_commit` 创建 detached Git worktree、使用真实工具重跑、清理临时 worktree、对比最终 tree hash”的隔离回放，并由 `test_replayer_live.py` 的 `test_live_replay_restores_initial_commit`、`test_live_resolves_final_commit_tree`、`test_live_failure_cleans_up_temp_worktree` 覆盖；回放不创建 Docker 沙箱，Docker 沙箱生命周期仍属 P1/P5 范围，故记 `PARTIAL`。
+
+> **P5 实施状态说明（v1.8）**：
+> - P5-R3/R4：在干净栈（`down -v` 后重建全部镜像）执行 `python tests/chaos/e2e_showcase.py`，4/4 PASS、退出码 0、总耗时 24.81s（预算 180s），artifact 为 `OmniHarness/tests/chaos/artifacts/20261206-025800`。四场景分别验证：sync 219ms + 运行期 `SYNC_EVENT`；Toxiproxy 断网后云端 `CLOUD`/本地 `CLOUD`/`app/main.py.local.conflict=LOCAL` 且冲突记录未解决；swarm A `merged`、B `verification_failed`、C `conflict` 且 HEAD 不变；第 3 步 `sleep 5` 在途时 `REWIND_AND_BRANCH`，旧进程组按 PID+starttime 确认退出，`rewind/<run_id>/1` 分支存在，run `COMPLETED`，`DETERMINISTIC_MOCK` replay `status=ok/final_state=COMPLETED`。场景 4 不断言“系统中不再存在任何 sleep 5”，因为 rewind 会合法地重新执行被回滚的第 3 步；断言的是被打断的旧进程身份消失。
+> - 真实链路暴露并修复的产品缺陷：`workspace/Dockerfile.workspace` 的 `harness-exec` CRLF 导致沙箱 exec 全部 255（`sed` 归一化 + 契约测试）；HTTP docker-socket-proxy 重新分块被 hijack 的 exec 流导致 stdout 丢失/每次 10s（`Dockerfile.dockerproxy` + `docker_proxy.go` 透明转发）；engine workspace 租约全互斥使同步在长工具期间 409（改为 exec/files-batch 共享、checkpoint/rollback/merge 独占，`test_files_batch_is_allowed_while_exec_holds_shared_lease`）；rewind 复用幂等记录导致回滚后的工具不再执行（`e1708bc`，按 `(run, step)` 删除并强制重执行 + tini 回收）；回放把 rewind 前后两次尝试当成一条轨迹导致 `replay_tool_output_missing`（`250683c`，按目标 checkpoint 收敛到最终分支并重编号工具序号，`test_rewind_trace_is_reduced_to_the_final_trajectory`）。
+> - 门禁：`OmniHarness/tests/chaos` 24 passed；`tests/eval` 99 passed；`tests/workspace + tests/harness_control` 182 passed / 4 skipped；backend harness integration 52 passed。
 
 > **P2-R3 说明**：网关已实现并测试 `unified_diff` 应用、失败回退 `full`、256 KiB 二进制 chunks 与 WebSocket 传输；Go daemon 因 bbolt 只保存哈希、不保存 base 内容，上传时只发送 `full`（<5 MiB）或 `chunks`（≥5 MiB），不生成 `unified_diff`；daemon 入站也只接受 `full`/`chunks`，不接受 `unified_diff`（网关反向推送始终发送 full/chunks）。因此该行记为 `PARTIAL`，缺口为“端侧生成/应用 diff”，不影响内容正确性。
 

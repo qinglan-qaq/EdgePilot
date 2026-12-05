@@ -372,7 +372,108 @@ flowchart LR
   计算完成率、工具报错率、平均延迟、平均恢复耗时、总 Token 与总成本；Markdown 每个
   Trace 一行、汇总一行，差异列用 `+`/`-`/`=` 标记（`+` 表示候选更好）。
 
-## 11. 明确的非目标与后续
+## 11. OmniHarness Phase 5 集成与混沌验收
+
+Phase 5 把 Phase 1–4 的 Runtime、Trace、Replay 接入 EdgePilot 后端与 Vue
+Inspector，并用真实 Compose 栈验证四条主链路。生产路径是 Vue → EdgePilot
+`/api/v1/harness/*` → `harness-control` → `workspace-engine`。控制面与 EdgePilot
+后端是两个进程：只有控制面持有 Runtime、SQLite StateStore、TraceRecorder 与
+Replayer；`HARNESS_ENABLED=false` 时后端不产生任何控制面调用，既有 MQTT/工作流
+链路保持不变。前端不直连 engine 或控制面。
+
+```mermaid
+flowchart LR
+    subgraph UI[前端]
+        Inspector["Vue 3 · Harness Inspector<br/>Trace 树 / Diff / 回放"]
+    end
+
+    subgraph Backend[EdgePilot 后端]
+        API["/api/v1/harness/*"]
+        Gate["harness.* 工具门禁<br/>checkpoint 前置"]
+        Workflow["harness_task 工作流节点"]
+    end
+
+    subgraph Control[harness-control :8100]
+        Runs["Runtime 状态机"]
+        Recorder["TraceRecorder"]
+        Replayer["TrajectoryReplayer"]
+        SyncGW["co-hosted sync gateway"]
+    end
+
+    subgraph Engine[workspace-engine :8101]
+        Workspace[("/data/workspaces<br/>demo-ws")]
+        Sandbox["SandboxManager<br/>Docker 沙箱"]
+        Meta[("harness_meta<br/>私有 shadow Git")]
+        Swarm["SwarmCoordinator<br/>merge gate"]
+    end
+
+    subgraph Mock[mock-LLM :8102]
+        Script["确定性五步脚本<br/>第 3 步 sleep 5"]
+    end
+
+    subgraph Edge[边缘]
+        Daemon["edge-daemon<br/>/data/local + bbolt WAL"]
+        Toxi["Toxiproxy :8666"]
+    end
+
+    Inspector --> API
+    API --> Gate
+    Gate --> Workflow
+    API --> Runs
+    Gate --> Runs
+    Workflow --> Runs
+    Runs --> Sandbox
+    Runs --> Workspace
+    Runs --> Script
+    Runs --> Recorder
+    Replayer --> Recorder
+    Replayer --> Workspace
+    Swarm --> Meta
+    Swarm --> Workspace
+    Sandbox --> Workspace
+    Meta --> Workspace
+    Daemon <-->|WebSocket| Toxi
+    Toxi --> SyncGW
+    SyncGW -->|"files/batch"| Workspace
+    SyncGW -->|"SYNC_EVENT（run 打开时）"| Recorder
+```
+
+数据流与验收语义：
+
+- **控制面边界**：EdgePilot 只通过 `HarnessControlClient` 访问 `:8100`，请求/响应
+  使用 Pydantic v2（`extra="forbid"`）与统一错误封套；Inspector 的 Trace 树、
+  workspace diff 与 replay 全部来自 EdgePilot 的 `/api/v1/harness/*`。
+- **工具门禁**：`harness.*` 工具固定按 enabled → agent 绑定 → permission_scope →
+  input_schema → workspace 租约 → checkpoint → 执行 → output_schema → 失败回滚 →
+  trace/audit 执行；checkpoint 失败禁止执行副作用工具。`step_id` 始终等于
+  `tool_call_id`，审批 checkpoint 使用审批节点 ID。
+- **同步链路**：edge-daemon 监听 `/data/local`，200ms 防抖后经 WebSocket 上传；
+  展示栈中 8666 由 Toxiproxy 转发到控制面 8100 的同进程 sync gateway，`toxiproxy-init`
+  在 daemon 拨号前创建 `sync` 代理，消除冷启动竞态。网关只经 engine
+  `files/batch` 写云端，并在该 workspace 存在打开 run 时把成功 apply 记为
+  `SYNC_EVENT` span；双端冲突时本地版本改名 `<path>.local.conflict`、云端版本
+  回写 `<path>`，冲突记录由 `GET /internal/conflicts/{workspace_id}` 查询。
+  engine 的 workspace 租约是读写门：`exec` 与 `files/batch` 是共享读者，
+  checkpoint/rollback/branch/merge/sandbox delete 是独占写者，因此 500ms 同步预算
+  不会被一次长工具调用（例如 `sleep 5`）阻塞。
+- **Swarm 门禁**：每个 agent 在 `.harness_worktrees/<workspace>/agent-<id>` 独立
+  worktree 提交；合并后在沙箱内执行 `verify_cmd`，失败以 `git reset --hard` 回到
+  pre-merge HEAD 并返回 `verification_failed`；真实冲突则 abort/reset 并返回非空
+  `conflict_blocks`，两种情况都不移动目标 HEAD。
+- **打断与回放**：`REWIND_AND_BRANCH` 取消在途 LLM/工具任务、杀沙箱进程组、回滚到
+  目标 checkpoint commit，创建 `rewind/<run_id>/<n>` 分支后重新规划；被打断工具的
+  结果标记 stale 丢弃。`DETERMINISTIC_MOCK` 回放按录制的 LLM/工具输出重跑，不访问
+  真实 LLM、不比较时间戳，缺失录制输出时 fail loud。
+- **展示栈执行通道**：沙箱命令由 `SandboxManager` 经 Docker API 执行；展示栈的
+  `docker-proxy` 是透明 TCP→unix-socket 转发器。HTTP 代理（如 HAProxy）会重新分块
+  被 hijack 的 `exec_start` 流，使 docker-py 读到 HTTP chunk 而不是 Docker frame，
+  因此不能换回 HTTP 代理而不改引擎读取方式。
+- **四场景验收**：`OmniHarness/tests/chaos/e2e_showcase.py` 在 180s 预算内依次验证
+  同步时延与 `SYNC_EVENT`、断网冲突、Swarm 合并门禁、打断+确定性回放；只有 4/4
+  PASS 且总耗时 ≤ 180s 才退出 0。Trace、冲突文件、merge 结果与 replay 报告落在
+  `tests/chaos/artifacts/<timestamp>/`，结论不接受 Mock 或人工伪造。
+
+## 12. 明确的非目标与后续
 
 
 - 评测范围内本期只交付 Trace 录制、Mock/Live 回放与回归对比；实验管理、LLM judge、
