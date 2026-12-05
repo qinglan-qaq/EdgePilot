@@ -264,6 +264,52 @@ def test_workspace_lease_rejects_busy_workspace(tmp_path, monkeypatch) -> None:
     assert response.json()["retryable"] is True
 
 
+def test_files_batch_is_allowed_while_exec_holds_shared_lease(
+    tmp_path, monkeypatch
+) -> None:
+    """Edge sync must not wait for a long-running tool exec.
+
+    Exec and sync writes are both workspace readers; checkpoints, rollback and
+    delete stay exclusive (the test above still requires 409 for a
+    checkpoint).  Without this split, a 500ms sync budget can never hold while
+    the runtime is inside a ``sleep`` tool.
+    """
+    workspace_root = tmp_path / "ws1"
+    workspace_root.mkdir()
+    engine_mod = _reload_engine(monkeypatch, tmp_path)
+    fake = FakeDocker(exec_handler=lambda cmd, env, workdir: ExecResponse(block=True))
+    _install_fake(monkeypatch, engine_mod, fake)
+    client = TestClient(engine_mod.app)
+    sandbox_id = _create_sandbox(client, "ws1").json()["sandbox_id"]
+    future, executor = _start_blocking_exec(engine_mod, sandbox_id, fake)
+    try:
+        response = client.post(
+            "/internal/v1/workspaces/ws1/files/batch",
+            json={
+                "batch_id": "sync-during-exec",
+                "ops": [
+                    {
+                        "op": "UPSERT",
+                        "path": "synced.txt",
+                        "sha256": hashlib.sha256(b"edge\n").hexdigest(),
+                        "patch_or_content": {
+                            "kind": "full",
+                            "data_b64": _b64(b"edge\n"),
+                        },
+                    }
+                ],
+            },
+            headers=_headers(),
+        )
+    finally:
+        fake.release_all()
+        future.result(timeout=10)
+        executor.shutdown(wait=True)
+    assert response.status_code == 200, response.text
+    assert response.json()["applied"] == 1
+    assert (workspace_root / "synced.txt").read_bytes() == b"edge\n"
+
+
 def test_rollback_kills_active_exec_and_resets(tmp_path, monkeypatch) -> None:
     workspace_root = tmp_path / "ws1"
     workspace_root.mkdir()

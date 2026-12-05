@@ -91,9 +91,58 @@ app = FastAPI(
 
 _manager: SandboxManager | None = None
 _manager_lock = threading.Lock()
-_workspace_locks: OrderedDict[str, threading.Lock] = OrderedDict()
+_workspace_locks: OrderedDict[str, "WorkspaceRWLock"] = OrderedDict()
 _state_lock = threading.RLock()
 _state_ledger = JsonLedger(META_ROOT / "engine_state.json")
+
+
+class WorkspaceRWLock:
+    """Per-workspace readers/writer gate.
+
+    Long-running sandbox execs and edge-sync file batches are both "readers":
+    they may mutate different files concurrently and must not block each other
+    (otherwise a 500ms sync budget can never hold during a tool call).
+    Checkpoint, rollback, branch, merge and sandbox delete stay exclusive so
+    they never observe a half-written tree or race an active exec.  The gate is
+    non-blocking by default; callers that opt into a timeout loop for the same
+    ``workspace_busy`` semantics as the old ``threading.Lock``.
+    """
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._readers: set[object] = set()
+        self._writer: object | None = None
+
+    def acquire(self, *, shared: bool, timeout: float = 0.0) -> object:
+        token = object()
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            with self._guard:
+                if shared:
+                    if self._writer is None:
+                        self._readers.add(token)
+                        return token
+                elif self._writer is None and not self._readers:
+                    self._writer = token
+                    return token
+            if timeout <= 0 or time.monotonic() >= deadline:
+                raise HarnessError(
+                    "workspace_busy",
+                    "workspace already has an active operation",
+                    retryable=True,
+                )
+            time.sleep(0.05)
+
+    def release(self, token: object) -> None:
+        with self._guard:
+            if self._writer is token:
+                self._writer = None
+            else:
+                self._readers.discard(token)
+
+    def idle(self) -> bool:
+        with self._guard:
+            return self._writer is None and not self._readers
 
 
 class ExecBody(BaseModel):
@@ -404,42 +453,42 @@ def _swarm_coordinator(
     )
 
 
-def _workspace_lock(workspace_id: str) -> threading.Lock:
+def _workspace_lock(workspace_id: str) -> "WorkspaceRWLock":
     _assert_workspace_id(workspace_id)
     with _state_lock:
         lock = _workspace_locks.get(workspace_id)
         if lock is None:
-            lock = threading.Lock()
+            lock = WorkspaceRWLock()
             _workspace_locks[workspace_id] = lock
         else:
             _workspace_locks.move_to_end(workspace_id)
         while len(_workspace_locks) > _LOCK_LIMIT:
             oldest_id, oldest_lock = next(iter(_workspace_locks.items()))
-            if oldest_lock.locked():
+            if not oldest_lock.idle():
                 break
             _workspace_locks.pop(oldest_id)
         return lock
 
 
-def _acquire_workspace(workspace_id: str, timeout: float = 0.0) -> threading.Lock:
-    lock = _workspace_lock(workspace_id)
-    acquired = lock.acquire(blocking=False) if timeout <= 0 else lock.acquire(timeout=timeout)
-    if not acquired:
-        raise HarnessError(
-            "workspace_busy",
-            f"workspace {workspace_id} already has an active operation",
-            retryable=True,
-        )
-    return lock
-
-
 @contextmanager
-def _workspace_lease(workspace_id: str, timeout: float = 0.0) -> Iterator[None]:
-    lock = _acquire_workspace(workspace_id, timeout)
+def _workspace_lease(
+    workspace_id: str, timeout: float = 0.0, *, shared: bool = False
+) -> Iterator[None]:
+    lock = _workspace_lock(workspace_id)
+    try:
+        token = lock.acquire(shared=shared, timeout=timeout)
+    except HarnessError as exc:
+        if exc.code == "workspace_busy":
+            raise HarnessError(
+                "workspace_busy",
+                f"workspace {workspace_id} already has an active operation",
+                retryable=True,
+            ) from exc
+        raise
     try:
         yield
     finally:
-        lock.release()
+        lock.release(token)
 
 
 def _revision_for(workspace_id: str) -> int:
@@ -592,23 +641,15 @@ async def create_sandbox(spec: SandboxSpec) -> dict[str, Any]:
 @app.post("/internal/v1/sandboxes/{sandbox_id}/exec")
 async def exec_sandbox(sandbox_id: str, body: ExecBody) -> dict[str, Any]:
     info = await manager().get(sandbox_id)
-    lock = _workspace_lock(info.workspace_id)
-    acquired = await asyncio.to_thread(lock.acquire, False)
-    if not acquired:
-        raise HarnessError(
-            "workspace_busy",
-            f"workspace {info.workspace_id} already has an active operation",
-            retryable=True,
-        )
-    try:
+    # Shared: edge-sync file batches may write other files while a long tool
+    # exec is in flight.  Checkpoint/rollback/merge/delete remain exclusive.
+    with _workspace_lease(info.workspace_id, shared=True):
         _validate_exec_env(body.env)
         with log_context(workspace_id=info.workspace_id, sandbox_id=sandbox_id):
             result = await manager().exec_command(
                 sandbox_id, body.cmd, body.timeout_sec, cwd=body.cwd, env=body.env
             )
             return result.model_dump(mode="json")
-    finally:
-        await asyncio.to_thread(lock.release)
 
 
 @app.post("/internal/v1/sandboxes/{sandbox_id}/kill_pgid")
@@ -631,35 +672,26 @@ async def delete_sandbox(sandbox_id: str, remove_volume: bool = False) -> Any:
         if exc.code == "sandbox_not_found":
             return Response(status_code=204)
         raise
-    lock = _workspace_lock(info.workspace_id)
-    acquired = await asyncio.to_thread(lock.acquire, False)
-    if not acquired:
-        raise HarnessError(
-            "workspace_busy",
-            f"workspace {info.workspace_id} already has an active operation",
-            retryable=True,
-        )
     try:
-        others = [
-            other
-            for other in await manager().list_active()
-            if other.workspace_id == info.workspace_id
-            and other.sandbox_id != sandbox_id
-        ]
-        if others:
-            raise HarnessError(
-                "workspace_busy",
-                f"workspace {info.workspace_id} still has active sandboxes",
-                retryable=True,
-                detail={"workspace_id": info.workspace_id},
-            )
-        await manager().stop(sandbox_id, remove_volume=remove_volume)
+        with _workspace_lease(info.workspace_id):
+            others = [
+                other
+                for other in await manager().list_active()
+                if other.workspace_id == info.workspace_id
+                and other.sandbox_id != sandbox_id
+            ]
+            if others:
+                raise HarnessError(
+                    "workspace_busy",
+                    f"workspace {info.workspace_id} still has active sandboxes",
+                    retryable=True,
+                    detail={"workspace_id": info.workspace_id},
+                )
+            await manager().stop(sandbox_id, remove_volume=remove_volume)
     except HarnessError as exc:
         if exc.code == "sandbox_not_found":
             return Response(status_code=204)
         raise
-    finally:
-        await asyncio.to_thread(lock.release)
     return {"removed": True}
 
 
@@ -873,7 +905,9 @@ def read_file(workspace_id: str, path: str | None = None) -> Any:
 def files_batch(workspace_id: str, body: FileBatchBody) -> dict[str, Any]:
     root = _workspace_root(workspace_id)
     key = ("batch", workspace_id, body.batch_id)
-    with _workspace_lease(workspace_id):
+    # Shared with exec: sync must not wait for a long-running tool.  Checkpoint
+    # and rollback stay exclusive, so they never snapshot a half-applied batch.
+    with _workspace_lease(workspace_id, shared=True):
         cached = _state_ledger.get(key)
         if isinstance(cached, dict):
             return cached
