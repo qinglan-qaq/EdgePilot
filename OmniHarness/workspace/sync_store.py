@@ -270,3 +270,11 @@ class SyncStore:
                     updated_at or _utc_now(),
                 ),
             )
+
+    def remove_file(self, workspace_id: str, path: str) -> None:
+        """Drop a deleted file from the mirrored index (idempotent)."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "DELETE FROM file_index WHERE workspace_id = ? AND path = ?",
+                (workspace_id, path),
+            )

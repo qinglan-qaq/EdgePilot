@@ -50,6 +50,9 @@ logger = logging.getLogger(__name__)
 MAX_FRAME_BYTES = 8 * 1024 * 1024
 MAX_FILE_BYTES = 100 * 1024 * 1024
 CHUNK_SIZE = 262144
+# Conservative number of 256 KiB chunks per outbound frame: ~5 MiB raw,
+# ~6.7 MiB after base64, safely under the 8 MiB frame limit.
+CHUNKS_PER_FRAME = 20
 DEFAULT_WORKSPACES_ROOT = "/data/workspaces"
 DEFAULT_SEND_QUEUE_SIZE = 64
 WORKSPACE_ID_PATTERN = r"^[a-zA-Z0-9_-]{1,64}$"
@@ -447,6 +450,26 @@ def _assemble_chunks(content: dict, expected_sha: str) -> bytes:
     return bytes(buffer)
 
 
+def _chunks_payload(data: bytes) -> dict[str, Any]:
+    """Build a spec-shaped ``chunks`` payload for outbound pushes."""
+    chunks: list[dict[str, Any]] = []
+    for offset in range(0, len(data), CHUNK_SIZE):
+        piece = data[offset : offset + CHUNK_SIZE]
+        chunks.append(
+            {
+                "offset": offset,
+                "sha256": _sha256_hex(piece),
+                "data_b64": base64.b64encode(piece).decode("ascii"),
+            }
+        )
+    return {
+        "kind": "chunks",
+        "chunk_size": CHUNK_SIZE,
+        "full_sha256": _sha256_hex(data),
+        "chunks": chunks,
+    }
+
+
 def _apply_unified_diff(current: bytes, diff_text: str) -> bytes:
     """Apply a single-file unified diff in an isolated temp directory."""
     patch = patch_ng.fromstring(diff_text.encode("utf-8"))
@@ -464,17 +487,23 @@ def _apply_unified_diff(current: bytes, diff_text: str) -> bytes:
     item.source = b"a/target"
     item.target = b"b/target"
     with _DIFF_LOCK:
+        previous_cwd = os.getcwd()
         with tempfile.TemporaryDirectory(prefix="harness-diff-") as tmp:
-            target_path = Path(tmp) / "target"
-            target_path.write_bytes(current)
-            applied = patch.apply(strip=1, root=tmp, fuzz=False)
-            if not applied or not target_path.is_file():
-                raise ValueError("unified diff did not apply")
-            return target_path.read_bytes()
+            try:
+                target_path = Path(tmp) / "target"
+                target_path.write_bytes(current)
+                applied = patch.apply(strip=1, root=tmp, fuzz=False)
+                if not applied or not target_path.is_file():
+                    raise ValueError("unified diff did not apply")
+                return target_path.read_bytes()
+            finally:
+                # patch-ng changes the process cwd and does not restore it when
+                # it raises; restore before the temp dir is removed.
+                os.chdir(previous_cwd)
 
 
-def _validate_cloud_path(rel_path: str) -> str:
-    """Canonicalise a cloud-notify path after containment validation."""
+def _canonical_relative_path(rel_path: str) -> str:
+    """Canonicalise a validated path (``a/./b`` -> ``a/b``)."""
     parts: list[str] = []
     for part in rel_path.strip().replace("\\", "/").split("/"):
         if part in {"", "."}:
@@ -591,6 +620,7 @@ class SyncGateway:
             raise HarnessError(
                 "sync_protocol_invalid", "patch_or_content must be an object"
             )
+        path = _canonical_relative_path(msg["path"])
         kind = content.get("kind", "full" if "data_b64" in content else "")
         expected_sha = msg["sha256"]
         base_for_op = msg.get("base_sha256")
@@ -601,7 +631,7 @@ class SyncGateway:
             data = _assemble_chunks(content, expected_sha)
         elif kind == "unified_diff":
             data, reason = await self._apply_diff_content(
-                workspace_id, msg, content
+                workspace_id, path, msg, content
             )
             if data is None:
                 return self._fallback_ack(workspace_id, msg, reason)
@@ -621,7 +651,7 @@ class SyncGateway:
         digest = _sha256_hex(data)
         op = {
             "op": "UPSERT",
-            "path": msg["path"],
+            "path": path,
             "sha256": digest,
             "base_sha256": base_for_op,
             # The engine always receives canonical full bytes; unified diffs and
@@ -636,7 +666,11 @@ class SyncGateway:
         return await self._apply_batch(workspace_id, msg, op, data)
 
     async def _apply_diff_content(
-        self, workspace_id: str, msg: dict, content: dict
+        self,
+        workspace_id: str,
+        path: str,
+        msg: dict,
+        content: dict,
     ) -> tuple[bytes | None, str | None]:
         diff_text = content.get("diff")
         base_sha = content.get("base_sha256")
@@ -646,7 +680,7 @@ class SyncGateway:
             or not _HEX64.match(base_sha)
         ):
             return None, "base_sha256_missing_or_invalid"
-        current = await self._read_optional(workspace_id, msg["path"])
+        current = await self._read_optional(workspace_id, path)
         if current is None:
             return None, "file_not_found"
         actual = _sha256_hex(current)
@@ -655,15 +689,14 @@ class SyncGateway:
         try:
             patched = _apply_unified_diff(current, diff_text)
         except Exception as exc:
-            logger.debug(
-                "unified diff did not apply for %s: %s", msg["path"], exc
-            )
+            logger.debug("unified diff did not apply for %s: %s", path, exc)
             return None, "patch_failed"
         if _sha256_hex(patched) != msg["sha256"].lower():
             return None, "sha256_mismatch_after_patch"
         return patched, None
 
     async def _handle_delete(self, workspace_id: str, msg: dict) -> dict:
+        path = _canonical_relative_path(msg["path"])
         base_sha = msg.get("base_sha256")
         if base_sha is not None:
             if not isinstance(base_sha, str) or not _HEX64.match(base_sha):
@@ -671,21 +704,31 @@ class SyncGateway:
                     "sync_protocol_invalid",
                     "base_sha256 must be 64 hex characters",
                 )
-            current = await self._read_optional(workspace_id, msg["path"])
+            current = await self._read_optional(workspace_id, path)
             actual = None if current is None else _sha256_hex(current)
             if actual != base_sha.lower():
+                if self.store is not None:
+                    self.store.add_conflict(
+                        workspace_id,
+                        msg["event_id"],
+                        path=path,
+                        local_sha256=actual,
+                        remote_sha256=base_sha,
+                        base_sha256=base_sha,
+                        local_conflict_path=f"{path}.local.conflict",
+                    )
                 raise HarnessError(
                     "sync_conflict",
                     "delete base_sha256 does not match current content",
                     detail={
-                        "path": msg["path"],
+                        "path": path,
                         "base_sha256": base_sha,
                         "actual_sha256": actual,
                     },
                 )
         op = {
             "op": "DELETE",
-            "path": msg["path"],
+            "path": path,
             "sha256": None,
             "base_sha256": base_sha,
             "patch_or_content": None,
@@ -777,11 +820,13 @@ class SyncGateway:
                 if op["op"] == "UPSERT" and data is not None:
                     self.store.upsert_file(
                         workspace_id,
-                        msg["path"],
+                        op["path"],
                         sha256=op["sha256"],
                         size=len(data),
                         mode=0o644,
                     )
+                elif op["op"] == "DELETE":
+                    self.store.remove_file(workspace_id, op["path"])
             self.store.update_revision(workspace_id, result.revision)
 
         return self._ack(msg, workspace_id, result.revision)
@@ -868,7 +913,7 @@ class SyncGateway:
             # Validate before touching the engine. The gateway must never hand
             # an escaping/absolute/backslash/NUL path to read_file.
             resolve_workspace_path(workspace_id, raw_path, self.workspaces_root)
-            rel_path = _validate_cloud_path(raw_path)
+            rel_path = _canonical_relative_path(raw_path)
             previous = (
                 self.store.get_file(workspace_id, rel_path)
                 if self.store is not None
@@ -878,20 +923,41 @@ class SyncGateway:
             data = await self._read_optional(workspace_id, rel_path)
 
             if data is None:
-                message = {
-                    "msg_id": str(uuid.uuid4()),
-                    "event_id": str(uuid.uuid4()),
-                    "workspace_id": workspace_id,
-                    "device_id": "cloud-gateway",
-                    "revision": revision,
-                    "operation": "DELETE",
-                    "path": rel_path,
-                    "base_sha256": base_sha,
-                    "timestamp": _utc_timestamp(),
-                }
+                messages = [
+                    {
+                        "msg_id": str(uuid.uuid4()),
+                        "event_id": str(uuid.uuid4()),
+                        "workspace_id": workspace_id,
+                        "device_id": "cloud-gateway",
+                        "revision": revision,
+                        "operation": "DELETE",
+                        "path": rel_path,
+                        "base_sha256": base_sha,
+                        "timestamp": _utc_timestamp(),
+                    }
+                ]
             else:
+                if len(data) > MAX_FILE_BYTES:
+                    logger.warning(
+                        "cloud change exceeds the 100 MiB sync limit",
+                        extra={
+                            "workspace_id": workspace_id,
+                            "path": rel_path,
+                            "size": len(data),
+                            "limit": MAX_FILE_BYTES,
+                        },
+                    )
+                    raise HarnessError(
+                        "quota_exceeded",
+                        "file exceeds the 100 MiB sync limit",
+                        detail={
+                            "path": rel_path,
+                            "size": len(data),
+                            "limit": MAX_FILE_BYTES,
+                        },
+                    )
                 digest = _sha256_hex(data)
-                message = {
+                full_message = {
                     "msg_id": str(uuid.uuid4()),
                     "event_id": str(uuid.uuid4()),
                     "workspace_id": workspace_id,
@@ -908,27 +974,85 @@ class SyncGateway:
                     },
                     "timestamp": _utc_timestamp(),
                 }
+                if _frame_size(full_message) <= MAX_FRAME_BYTES:
+                    messages = [full_message]
+                else:
+                    messages = self._chunked_upsert_messages(
+                        workspace_id,
+                        rel_path,
+                        data,
+                        digest,
+                        revision,
+                        base_sha,
+                    )
 
-            try:
-                validate_message(message)
-            except jsonschema.ValidationError as exc:
-                raise HarnessError(
-                    "sync_protocol_invalid",
-                    "cloud change produced an invalid sync envelope",
-                    detail=_validation_detail(exc),
-                ) from exc
+            for message in messages:
+                try:
+                    validate_message(message)
+                except jsonschema.ValidationError as exc:
+                    raise HarnessError(
+                        "sync_protocol_invalid",
+                        "cloud change produced an invalid sync envelope",
+                        detail=_validation_detail(exc),
+                    ) from exc
+                await self.connections.broadcast(workspace_id, message)
 
-            await self.connections.broadcast(workspace_id, message)
-            if data is not None and self.store is not None:
-                self.store.upsert_file(
-                    workspace_id,
-                    rel_path,
-                    sha256=message["sha256"],
-                    size=len(data),
-                    mode=0o644,
-                )
+            if self.store is not None:
+                if data is None:
+                    self.store.remove_file(workspace_id, rel_path)
+                else:
+                    self.store.upsert_file(
+                        workspace_id,
+                        rel_path,
+                        sha256=digest,
+                        size=len(data),
+                        mode=0o644,
+                    )
             notified += 1
         return notified
+
+    def _chunked_upsert_messages(
+        self,
+        workspace_id: str,
+        rel_path: str,
+        data: bytes,
+        digest: str,
+        revision: int,
+        base_sha: str | None,
+    ) -> list[dict[str, Any]]:
+        """Split a too-large full UPSERT into chunks that fit one frame each."""
+        chunks = _chunks_payload(data)["chunks"]
+        messages: list[dict[str, Any]] = []
+        start = 0
+        batch_size = CHUNKS_PER_FRAME
+        while start < len(chunks):
+            batch = chunks[start : start + batch_size]
+            message = {
+                "msg_id": str(uuid.uuid4()),
+                "event_id": str(uuid.uuid4()),
+                "workspace_id": workspace_id,
+                "device_id": "cloud-gateway",
+                "revision": revision,
+                "operation": "UPSERT",
+                "path": rel_path,
+                "sha256": digest,
+                "base_sha256": base_sha if not messages else None,
+                "patch_or_content": {
+                    "kind": "chunks",
+                    "chunk_size": CHUNK_SIZE,
+                    "full_sha256": digest,
+                    "chunks": batch,
+                },
+                "timestamp": _utc_timestamp(),
+            }
+            if _frame_size(message) > MAX_FRAME_BYTES and len(batch) > 1:
+                # Should not happen with CHUNKS_PER_FRAME, but guarantee the
+                # frame limit even for unusually long paths.
+                batch_size = max(1, batch_size // 2)
+                continue
+            messages.append(message)
+            start += len(batch)
+        return messages
 
 
 def create_app(

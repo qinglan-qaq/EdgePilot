@@ -6,8 +6,10 @@ import asyncio
 import base64
 import difflib
 import hashlib
+import json
 import os
 import subprocess
+import tempfile
 import uuid
 from pathlib import Path
 
@@ -186,13 +188,20 @@ def delete_message(
     }
 
 
-def unified_diff(path: str, old: bytes, new: bytes) -> str:
+def unified_diff(
+    path: str,
+    old: bytes,
+    new: bytes,
+    *,
+    fromfile: str | None = None,
+    tofile: str | None = None,
+) -> str:
     return "".join(
         difflib.unified_diff(
             old.decode("utf-8").splitlines(keepends=True),
             new.decode("utf-8").splitlines(keepends=True),
-            fromfile=f"a/{path}",
-            tofile=f"b/{path}",
+            fromfile=fromfile or f"a/{path}",
+            tofile=tofile or f"b/{path}",
         )
     )
 
@@ -318,6 +327,99 @@ async def test_diff_hash_mismatch_falls_back_to_full(store: SyncStore) -> None:
 
 
 @pytest.mark.asyncio
+async def test_gateway_canonicalizes_path_for_engine_and_store(
+    store: SyncStore,
+) -> None:
+    engine = FakeEngine()
+    gateway = SyncGateway(store, engine)
+    msg = upsert_message(path="pkg/./a.py")
+
+    await gateway.handle_message(WORKSPACE, msg)
+
+    assert engine.batches[msg["msg_id"]][0]["path"] == "pkg/a.py"
+    assert store.get_file(WORKSPACE, "pkg/a.py") is not None
+    assert store.get_file(WORKSPACE, "pkg/./a.py") is None
+
+
+def _diff_temp_dirs() -> set[str]:
+    return {str(path) for path in Path(tempfile.gettempdir()).glob("harness-diff-*")}
+
+
+@pytest.mark.asyncio
+async def test_hostile_diff_relative_header_cannot_escape_temp_dir(
+    store: SyncStore,
+) -> None:
+    old = b"line1\nline2\nline3\n"
+    new = b"line1\nLINE2\nline3\n"
+    sentinel = Path(tempfile.gettempdir()) / f"harness-escape-{uuid.uuid4().hex}.txt"
+    sentinel.write_bytes(b"untouched")
+    before = _diff_temp_dirs()
+    engine = FakeEngine(files={"src/a.py": old})
+    gateway = SyncGateway(store, engine)
+    content = {
+        "kind": "unified_diff",
+        "base_sha256": _sha(old),
+        "diff": unified_diff(
+            "src/a.py",
+            old,
+            new,
+            fromfile=f"a/../{sentinel.name}",
+            tofile="b/target",
+        ),
+    }
+    msg = upsert_patch_message(
+        path="src/a.py", content=content, sha256=_sha(new)
+    )
+
+    try:
+        ack = await gateway.handle_message(WORKSPACE, msg)
+
+        assert ack["needs_full"] is False
+        assert sentinel.read_bytes() == b"untouched"
+        op = engine.batches[msg["msg_id"]][0]
+        assert base64.b64decode(op["patch_or_content"]["data_b64"]) == new
+    finally:
+        sentinel.unlink(missing_ok=True)
+
+    assert _diff_temp_dirs() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "header",
+    [
+        "/etc/passwd",
+        "C:/windows/win.ini",
+    ],
+)
+async def test_hostile_diff_absolute_header_is_ignored(
+    store: SyncStore, header: str
+) -> None:
+    old = b"line1\nline2\nline3\n"
+    new = b"line1\nLINE2\nline3\n"
+    before = _diff_temp_dirs()
+    engine = FakeEngine(files={"src/a.py": old})
+    gateway = SyncGateway(store, engine)
+    content = {
+        "kind": "unified_diff",
+        "base_sha256": _sha(old),
+        "diff": unified_diff(
+            "src/a.py", old, new, fromfile=header, tofile="b/target"
+        ),
+    }
+    msg = upsert_patch_message(
+        path="src/a.py", content=content, sha256=_sha(new)
+    )
+
+    ack = await gateway.handle_message(WORKSPACE, msg)
+
+    assert ack["needs_full"] is False
+    op = engine.batches[msg["msg_id"]][0]
+    assert base64.b64decode(op["patch_or_content"]["data_b64"]) == new
+    assert _diff_temp_dirs() == before
+
+
+@pytest.mark.asyncio
 async def test_gateway_assembles_chunks_and_forwards_full(store: SyncStore) -> None:
     data = b"A" * (262144 + 1000)
     engine = FakeEngine()
@@ -392,6 +494,13 @@ async def test_gateway_rejects_invalid_chunks(
 async def test_gateway_delete_success(store: SyncStore) -> None:
     engine = FakeEngine(files={"src/a.py": CONTENT})
     gateway = SyncGateway(store, engine)
+    store.upsert_file(
+        WORKSPACE,
+        "src/a.py",
+        sha256=CONTENT_SHA,
+        size=len(CONTENT),
+        mode=0o644,
+    )
     msg = delete_message(path="src/a.py", base_sha256=CONTENT_SHA)
 
     ack = await gateway.handle_message(WORKSPACE, msg)
@@ -404,6 +513,7 @@ async def test_gateway_delete_success(store: SyncStore) -> None:
     assert op["path"] == "src/a.py"
     assert op["base_sha256"] == CONTENT_SHA
     assert store.get_applied_revision(msg["event_id"]) == 1
+    assert store.get_file(WORKSPACE, "src/a.py") is None
 
 
 @pytest.mark.asyncio
@@ -1024,7 +1134,104 @@ def test_notify_cloud_change_delete_uses_previous_hash_as_base(
 
     assert pushed["operation"] == "DELETE"
     assert pushed["base_sha256"] == old_sha
+    assert store.get_file(WORKSPACE, "src/gone.py") is None
     validate_message(pushed)
+
+
+def test_gateway_delete_conflict_is_persisted_and_listed(
+    store: SyncStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("HARNESS_SYNC_TOKEN", raising=False)
+    engine = FakeEngine(files={"src/a.py": CONTENT})
+    app = create_app(store=store, engine=engine)
+    client = TestClient(app)
+    base_sha = "f" * 64
+    msg = delete_message(path="src/a.py", base_sha256=base_sha)
+
+    with client.websocket_connect(f"/ws/sync/{WORKSPACE}") as websocket:
+        websocket.send_json(msg)
+        error = websocket.receive_json()
+
+    assert error["operation"] == "ERROR"
+    assert error["code"] == "sync_conflict"
+    response = client.get(f"/internal/conflicts/{WORKSPACE}")
+    assert response.status_code == 200
+    conflicts = response.json()["conflicts"]
+    assert len(conflicts) == 1
+    assert conflicts[0]["path"] == "src/a.py"
+    assert conflicts[0]["local_sha256"] == CONTENT_SHA
+    assert conflicts[0]["base_sha256"] == base_sha
+    assert store.get_applied_revision(msg["event_id"]) is None
+
+
+def test_notify_cloud_change_chunks_large_file(
+    store: SyncStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("HARNESS_SYNC_TOKEN", raising=False)
+    payload = b"Z" * (6 * 1024 * 1024 + 12345)
+    digest = _sha(payload)
+    engine = FakeEngine(files={"big.bin": payload})
+    app = create_app(store=store, engine=engine)
+    client = TestClient(app)
+
+    with client.websocket_connect(f"/ws/sync/{WORKSPACE}") as websocket:
+        response = client.post(
+            "/internal/notify_cloud_change",
+            json={"workspace_id": WORKSPACE, "changed_paths": ["big.bin"]},
+        )
+        assert response.status_code == 200
+
+        assembled = bytearray()
+        frames = 0
+        while len(assembled) < len(payload):
+            frames += 1
+            assert frames <= 64
+            pushed = websocket.receive_json()
+            assert pushed["operation"] == "UPSERT"
+            assert pushed["path"] == "big.bin"
+            assert pushed["sha256"] == digest
+            content = pushed["patch_or_content"]
+            assert content["kind"] == "chunks"
+            assert content["chunk_size"] == 262144
+            assert content["full_sha256"] == digest
+            encoded = json.dumps(
+                pushed, separators=(",", ":"), ensure_ascii=False
+            ).encode("utf-8")
+            assert len(encoded) <= 8 * 1024 * 1024
+            for chunk in content["chunks"]:
+                piece = base64.b64decode(chunk["data_b64"])
+                assert len(piece) <= 262144
+                assert chunk["offset"] == len(assembled)
+                assert chunk["sha256"] == _sha(piece)
+                assembled.extend(piece)
+
+    assert bytes(assembled) == payload
+    assert frames >= 2
+    indexed = store.get_file(WORKSPACE, "big.bin")
+    assert indexed is not None
+    assert indexed["sha256"] == digest
+
+
+@pytest.mark.asyncio
+async def test_notify_cloud_change_rejects_file_over_100_mib(
+    store: SyncStore,
+) -> None:
+    data = b"Q" * (100 * 1024 * 1024 + 1)
+    engine = FakeEngine(files={"huge.bin": data})
+    gateway = SyncGateway(store, engine)
+    manager = ConnectionManager()
+    socket = _RecordingWebSocket()
+    connection = await manager.connect(WORKSPACE, socket)
+    gateway.connections = manager
+    try:
+        with pytest.raises(HarnessError) as excinfo:
+            await gateway.notify_cloud_change(WORKSPACE, ["huge.bin"])
+        assert excinfo.value.code == "quota_exceeded"
+        assert excinfo.value.detail["limit"] == 100 * 1024 * 1024
+        assert socket.messages == []
+        assert store.get_file(WORKSPACE, "huge.bin") is None
+    finally:
+        await manager.disconnect(WORKSPACE, connection)
 
 
 @pytest.mark.asyncio
