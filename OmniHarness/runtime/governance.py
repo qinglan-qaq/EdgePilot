@@ -18,18 +18,30 @@ through ``asyncio.to_thread``.
 
 from __future__ import annotations
 
+import hashlib
+import inspect
 import json
+import logging
+import re
 import threading
 import time
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
-from typing import Callable
+from pathlib import Path
+from typing import Any, Callable
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 from .models import HarnessError
 
-__all__ = ["BudgetConfig", "BudgetGuard"]
+__all__ = [
+    "BudgetConfig",
+    "BudgetGuard",
+    "CompactResult",
+    "ContextCompactor",
+]
+
+logger = logging.getLogger(__name__)
 
 
 class BudgetConfig(BaseModel):
@@ -343,3 +355,405 @@ class BudgetGuard:
             ),
             "max_wall_time_sec": float(self.config.max_wall_time_sec),
         }
+
+
+# -- context compaction (spec §8.6) ----------------------------------------
+
+# Deterministic, implementation-independent token estimate: four characters of
+# message content per token.  This deliberately avoids tiktoken (whose counts
+# depend on an installed model encoding) so a compaction decision can be
+# replayed on another machine.
+_CHARS_PER_TOKEN = 4
+
+# A middle tool output longer than the head + tail window is summarized (when a
+# summarizer is supplied) or deterministically truncated.  The limits are byte
+# based per §8.6.
+_HEAD_BYTES = 2 * 1024
+_TAIL_BYTES = 2 * 1024
+_LONG_OUTPUT_BYTES = _HEAD_BYTES + _TAIL_BYTES
+
+_SAFE_COMPONENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _content_text(value: Any) -> str:
+    """Return a message's content as text without inventing content."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(
+            value,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _estimate_tokens(messages: list[dict]) -> int:
+    """Estimate tokens as ``sum(len(content)) // 4`` (documented above)."""
+    chars = sum(
+        len(_content_text(message.get("content")))
+        for message in messages
+        if isinstance(message, dict)
+    )
+    return chars // _CHARS_PER_TOKEN
+
+
+def _safe_component(value: Any, fallback: str) -> str:
+    """Make one path component safe and deterministic.
+
+    Run/step/span ids may contain ``:``, ``/`` or ``..``.  Unsafe runs are
+    replaced with ``_`` and the result may never escape ``log_dir``.  Long ids
+    keep a stable readable prefix plus a deterministic digest.
+    """
+    text = _SAFE_COMPONENT_RE.sub("_", str(value or "")).strip("._-")
+    if not text:
+        return fallback
+    if len(text) > 120:
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
+        text = f"{text[:100]}-{digest}"
+    return text
+
+
+def _message_span_id(run_id: str, index: int, message: dict) -> str:
+    """Resolve a deterministic span id for a message.
+
+    Explicit ``span_id``/``id`` wins.  Tool results use their ``tool_call_id``
+    (the runtime's step id).  Everything else falls back to the message index,
+    so two runs over the same message list produce the same ids.
+    """
+    explicit = message.get("span_id") or message.get("id")
+    if isinstance(explicit, str) and explicit:
+        return explicit
+    if message.get("role") == "tool":
+        tool_call_id = message.get("tool_call_id")
+        if isinstance(tool_call_id, str) and tool_call_id:
+            return tool_call_id
+    return f"{run_id}:msg-{index:04d}"
+
+
+def _message_step_id(span_id: str, message: dict) -> str:
+    """Resolve the step id used in the raw log file name."""
+    explicit = message.get("step_id") or message.get("tool_call_id")
+    if isinstance(explicit, str) and explicit:
+        return explicit
+    if message.get("role") == "assistant":
+        calls = message.get("tool_calls")
+        if isinstance(calls, list) and len(calls) == 1:
+            call = calls[0]
+            if isinstance(call, dict):
+                call_id = call.get("id")
+                if isinstance(call_id, str) and call_id:
+                    return call_id
+    return span_id
+
+
+def _truncate_output(content: str) -> tuple[str, int]:
+    """Return a head/tail snippet and the number of dropped UTF-8 bytes."""
+    raw = content.encode("utf-8")
+    removed = max(0, len(raw) - _LONG_OUTPUT_BYTES)
+    head = raw[:_HEAD_BYTES].decode("utf-8", "ignore")
+    tail = raw[-_TAIL_BYTES:].decode("utf-8", "ignore")
+    body = f"{head}\n...[truncated {removed} bytes]...\n{tail}"
+    return body, removed
+
+
+class CompactResult(BaseModel):
+    """Outcome of one compaction pass (spec §8.6).
+
+    ``summary_span_ids`` names the original tool outputs that were compressed
+    into the summary; ``dropped_span_ids`` names the messages removed from the
+    live context.  Raw logs for compressed tool outputs keep their full text.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    tokens_before: int
+    tokens_after: int
+    messages: list[dict]
+    dropped_span_ids: list[str] = Field(default_factory=list)
+    summary_span_ids: list[str] = Field(default_factory=list)
+
+
+class ContextCompactor:
+    """Keep the system prompt and recent turns, compressing older context.
+
+    Compaction only runs when the deterministic token estimate exceeds
+    ``context_window_tokens * watermark``.  Otherwise the caller's exact message
+    list object is returned unchanged and both token counts are equal.
+
+    Retention is the leading system prompt, the last ``keep_last_turns`` turns
+    and the current assistant-tool-call turn (including its tool results).
+    Everything between them is replaced by one system summary message.  Long
+    middle tool outputs are summarized by the optional ``summarizer`` (an
+    ``LLMProtocol``-shaped object) or deterministically truncated to a 2 KiB
+    head, a 2 KiB tail and a ``...[truncated N bytes]`` marker.  Every middle
+    tool output is written verbatim under
+    ``<log_dir>/<run_id>/<step_id>-<span_id>.log`` first; summaries reference
+    the raw file and line 1.  A summarizer is only shown existing content and
+    never asked to invent a tool result.
+    """
+
+    def __init__(
+        self,
+        *,
+        log_dir,
+        context_window_tokens: int = 32_000,
+        watermark: float = 0.75,
+        keep_last_turns: int = 6,
+        summarizer=None,
+    ) -> None:
+        self.log_dir = Path(log_dir)
+        self.context_window_tokens = int(context_window_tokens)
+        self.watermark = float(watermark)
+        self.limit = int(self.context_window_tokens * self.watermark)
+        self.keep_last_turns = max(0, int(keep_last_turns))
+        self.summarizer = summarizer
+
+    async def compact(
+        self, run_id: str, messages: list[dict]
+    ) -> CompactResult:
+        """Return the compacted message list and the drops/summaries made."""
+        before = _estimate_tokens(messages)
+        if before <= self.limit:
+            # Preserve object identity: callers can cheaply detect a no-op.
+            return CompactResult.model_construct(
+                tokens_before=before,
+                tokens_after=before,
+                messages=messages,
+                dropped_span_ids=[],
+                summary_span_ids=[],
+            )
+
+        prefix_end = 0
+        while (
+            prefix_end < len(messages)
+            and isinstance(messages[prefix_end], dict)
+            and messages[prefix_end].get("role") == "system"
+        ):
+            prefix_end += 1
+        prefix = list(messages[:prefix_end])
+        core = list(messages[prefix_end:])
+        groups = self._groups(core)
+        if not groups:
+            return self._no_op(before, messages)
+
+        retained = set(
+            range(max(0, len(groups) - self.keep_last_turns), len(groups))
+        )
+        current = self._current_tool_group(core, groups)
+        if current is not None:
+            retained.add(current)
+
+        middle: set[int] = set()
+        for group_index, group in enumerate(groups):
+            if group_index not in retained:
+                middle.update(group)
+        if not middle:
+            return self._no_op(before, messages)
+
+        first_middle = min(middle)
+        dropped: list[str] = []
+        summarized: list[str] = []
+        blocks: list[str] = []
+        refs: list[str] = []
+        for local_index in sorted(middle):
+            message = core[local_index]
+            global_index = prefix_end + local_index
+            span_id = _message_span_id(run_id, global_index, message)
+            content = _content_text(message.get("content"))
+            log_ref: str | None = None
+            if message.get("role") == "tool":
+                log_ref = self._write_raw_log(
+                    run_id, message, span_id, content, global_index
+                )
+            if (
+                message.get("role") == "tool"
+                and len(content.encode("utf-8")) > _LONG_OUTPUT_BYTES
+            ):
+                assert log_ref is not None
+                block, _ = _truncate_output(content)
+                blocks.append(
+                    f"[tool output {span_id}; raw:{log_ref}]\n{block}"
+                )
+                summarized.append(span_id)
+                refs.append(log_ref)
+            else:
+                dropped.append(span_id)
+
+        summary_text = None
+        if self.summarizer is not None:
+            summary_text = await self._summarize(
+                run_id,
+                core,
+                middle,
+                prefix_end,
+                first_middle,
+            )
+        if summary_text:
+            summary = "[context summary of existing messages]\n" + summary_text
+            if refs:
+                summary += "\nRaw logs: " + ", ".join(refs)
+        else:
+            summary = (
+                "[context compacted: dropped "
+                f"{len(dropped)} messages, summarized "
+                f"{len(summarized)} tool outputs]"
+            )
+            if blocks:
+                summary += "\n" + "\n\n".join(blocks)
+
+        compacted: list[dict] = list(prefix)
+        inserted = False
+        for local_index, message in enumerate(core):
+            if local_index in middle:
+                if not inserted:
+                    compacted.append({"role": "system", "content": summary})
+                    inserted = True
+                continue
+            compacted.append(message)
+
+        return CompactResult(
+            tokens_before=before,
+            tokens_after=_estimate_tokens(compacted),
+            messages=compacted,
+            dropped_span_ids=dropped,
+            summary_span_ids=summarized,
+        )
+
+    # -- internals ---------------------------------------------------------
+
+    @staticmethod
+    def _no_op(before: int, messages: list[dict]) -> CompactResult:
+        return CompactResult.model_construct(
+            tokens_before=before,
+            tokens_after=before,
+            messages=messages,
+            dropped_span_ids=[],
+            summary_span_ids=[],
+        )
+
+    @staticmethod
+    def _groups(core: list[dict]) -> list[list[int]]:
+        """Group each assistant turn with the tool results that follow it.
+
+        A standalone tool message (one without a preceding assistant turn) is
+        its own turn.  This keeps ``keep_last_turns`` meaningful for synthetic
+        message lists as well as the runtime's assistant/tool history.
+        """
+        groups: list[list[int]] = []
+        for index, message in enumerate(core):
+            role = message.get("role") if isinstance(message, dict) else None
+            if role == "tool" and groups:
+                first = core[groups[-1][0]]
+                if first.get("role") == "assistant":
+                    groups[-1].append(index)
+                    continue
+            groups.append([index])
+        return groups
+
+    @staticmethod
+    def _current_tool_group(
+        core: list[dict], groups: list[list[int]]
+    ) -> int | None:
+        """Find the newest assistant turn that issued tool calls."""
+        for group_index in range(len(groups) - 1, -1, -1):
+            for message_index in groups[group_index]:
+                message = core[message_index]
+                if message.get("role") != "assistant":
+                    continue
+                calls = message.get("tool_calls")
+                if isinstance(calls, list) and calls:
+                    return group_index
+        return None
+
+    def _write_raw_log(
+        self,
+        run_id: str,
+        message: dict,
+        span_id: str,
+        content: str,
+        index: int,
+    ) -> str:
+        """Write one middle tool output and return ``path:line``."""
+        run_dir = self.log_dir / _safe_component(run_id, "run")
+        run_dir.mkdir(parents=True, exist_ok=True)
+        step_id = _message_step_id(span_id, message)
+        name = (
+            f"{_safe_component(step_id, 'step')}-"
+            f"{_safe_component(span_id, 'span')}.log"
+        )
+        path = run_dir / name
+        if path.exists():
+            try:
+                existing = path.read_text(encoding="utf-8")
+            except OSError:
+                existing = None
+            if existing != content:
+                # Two different messages produced the same safe name.  Keep the
+                # deterministic index suffix rather than overwriting raw data.
+                path = run_dir / f"{path.stem}-{index:04d}.log"
+        path.write_text(content, encoding="utf-8")
+        return f"{path}:1"
+
+    async def _summarize(
+        self,
+        run_id: str,
+        core: list[dict],
+        middle: set[int],
+        prefix_end: int,
+        first_middle: int,
+    ) -> str | None:
+        """Ask the summarizer to compress only content that already exists."""
+        chunks: list[str] = []
+        for local_index in sorted(middle):
+            message = core[local_index]
+            global_index = prefix_end + local_index
+            span_id = _message_span_id(run_id, global_index, message)
+            role = message.get("role")
+            chunks.append(
+                f"[{span_id}] role={role}\n"
+                f"{_content_text(message.get('content'))}"
+            )
+        prompt = [
+            {
+                "role": "system",
+                "content": (
+                    "Summarize the following existing agent context. Do not "
+                    "invent tool results, commands, outputs or outcomes. "
+                    "Preserve error codes, file paths and identifiers."
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    "Existing context to compress:\n\n" + "\n\n".join(chunks)
+                ),
+            },
+        ]
+        step_id = f"{run_id}:compact-{prefix_end + first_middle:04d}"
+        try:
+            value = self.summarizer.complete(
+                prompt,
+                [],
+                run_id=run_id,
+                step_id=step_id,
+            )
+            if inspect.isawaitable(value):
+                value = await value
+            content = (
+                value.get("content")
+                if isinstance(value, dict)
+                else getattr(value, "content", None)
+            )
+        except Exception as exc:  # pragma: no cover - defensive fallback
+            logger.warning("context summarizer failed for %s: %s", run_id, exc)
+            return None
+        if not isinstance(content, str) or not content.strip():
+            return None
+        return content.strip()
+
