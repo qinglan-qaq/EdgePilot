@@ -177,7 +177,7 @@ async def test_engine_sandbox_lazy_create_exec_kill_and_stop() -> None:
 
     first = await sandbox.exec_command("echo hi", 5.0)
     second = await sandbox.exec_command("echo again", 2.0)
-    killed = await sandbox.kill_process_group(42)
+    killed = await sandbox.kill_process_group(None, 42)
     stopped = await sandbox.stop("sb-1")
 
     assert first.exit_code == 0
@@ -194,6 +194,132 @@ async def test_engine_sandbox_lazy_create_exec_kill_and_stop() -> None:
     assert ("POST", "/internal/v1/sandboxes/sb-1/exec") in paths
     assert ("POST", "/internal/v1/sandboxes/sb-1/kill_pgid") in paths
     assert ("DELETE", "/internal/v1/sandboxes/sb-1") in paths
+
+
+@pytest.mark.asyncio
+async def test_engine_workspace_rollback_to_commit_uses_new_route() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path.endswith("/rollback_commit"):
+            return httpx.Response(
+                200, json={"rolled_back": True, "commit_hash": "abc"}
+            )
+        return httpx.Response(404, json={"code": "not_found"})
+
+    workspace = EngineWorkspace(
+        BASE, "t", "ws", transport=httpx.MockTransport(handler)
+    )
+
+    assert workspace.init() is None
+    result = await workspace.rollback_to("a" * 40)
+
+    assert result == {"rolled_back": True, "commit_hash": "abc"}
+    assert seen[-1].url.path == (
+        "/internal/v1/workspaces/ws/rollback_commit"
+    )
+    assert json.loads(seen[-1].content) == {"commit_hash": "a" * 40}
+
+
+@pytest.mark.asyncio
+async def test_engine_sandbox_close_kills_and_stops_once() -> None:
+    creates: list[httpx.Request] = []
+    kills: list[dict] = []
+    deletes: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/internal/v1/sandboxes":
+            creates.append(request)
+            return httpx.Response(200, json={"sandbox_id": "sb-1"})
+        if path.endswith("/exec"):
+            return httpx.Response(
+                200,
+                json={
+                    "exit_code": 0,
+                    "stdout": "ok",
+                    "stderr": "",
+                    "duration_ms": 1,
+                    "timed_out": False,
+                },
+            )
+        if path.endswith("/kill_pgid"):
+            kills.append(json.loads(request.content))
+            return httpx.Response(200, json={"killed": True, "pgid": None})
+        if request.method == "DELETE":
+            deletes.append(path)
+            return httpx.Response(204)
+        return httpx.Response(404, json={"code": "not_found"})
+
+    sandbox = EngineSandbox(
+        BASE, "t", "ws", transport=httpx.MockTransport(handler)
+    )
+    await sandbox.exec_command("echo hi", 5.0)
+
+    await sandbox.close()
+    await sandbox.close()
+
+    assert len(creates) == 1
+    assert kills == [{"pgid": None}]
+    assert deletes == ["/internal/v1/sandboxes/sb-1"]
+
+
+@pytest.mark.asyncio
+async def test_engine_sandbox_close_without_sandbox_is_noop() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(500)
+
+    sandbox = EngineSandbox(
+        BASE, "t", "ws", transport=httpx.MockTransport(handler)
+    )
+
+    assert await sandbox.kill_process_group("some-id", None) == {
+        "killed": False,
+        "pgid": None,
+    }
+    await sandbox.close()
+
+    assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_engine_sandbox_kill_ignores_provided_id() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path == "/internal/v1/sandboxes":
+            return httpx.Response(200, json={"sandbox_id": "sb-1"})
+        if request.url.path.endswith("/exec"):
+            return httpx.Response(
+                200,
+                json={
+                    "exit_code": 0,
+                    "stdout": "",
+                    "stderr": "",
+                    "duration_ms": 1,
+                    "timed_out": False,
+                },
+            )
+        if request.url.path.endswith("/kill_pgid"):
+            return httpx.Response(200, json={"killed": True, "pgid": None})
+        return httpx.Response(404, json={"code": "not_found"})
+
+    sandbox = EngineSandbox(
+        BASE, "t", "ws", transport=httpx.MockTransport(handler)
+    )
+    await sandbox.exec_command("true", 1.0)
+
+    result = await sandbox.kill_process_group("other-sandbox", None)
+
+    assert result == {"killed": True, "pgid": None}
+    assert seen[-1].url.path == (
+        "/internal/v1/sandboxes/sb-1/kill_pgid"
+    )
 
 
 @pytest.mark.asyncio

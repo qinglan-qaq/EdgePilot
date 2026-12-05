@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
 import pytest
 
 import harness_control.production as production
-from runtime.models import HarnessError, ToolSpec
+from eval.replayer import ReplayMode, ReplayResult
+from harness_control.models import CreateRunRequest
+from runtime.engine import HarnessRuntime
+from runtime.models import HarnessError, RunResult, RunState, ToolSpec
 
 
 def test_import_without_env_stays_lazy(monkeypatch) -> None:
@@ -120,6 +125,9 @@ class FakeSandbox:
         self.token = token
         self.workspace_id = workspace_id
 
+    async def close(self) -> None:
+        self.closed = True
+
 
 class FakeTools:
     def __init__(self, workspace, sandbox, *, workspace_id) -> None:
@@ -183,6 +191,7 @@ async def test_build_runtime_injects_expected_ports(
     assert first.sandbox.workspace_id == "ws-a"
     assert first.workspace.base_url == "http://engine"
     assert first.workspace.token == "engine-token"
+    assert first.aclose.__self__ is first.sandbox
 
     # StateStore/TraceRecorder are shared; workspace/sandbox are per run.
     assert second.store is first.store
@@ -302,3 +311,107 @@ async def test_http_llm_error_is_typed() -> None:
 
     assert exc.value.code == "llm_overloaded"
     assert exc.value.retryable is True
+
+
+class ReplayRuntime:
+    async def start(self, task, config=None, *, run_id=None, trace_id=None):
+        return RunResult(
+            run_id=run_id,
+            trace_id=trace_id or "trace-1",
+            status=RunState.COMPLETED,
+            started_at=datetime.now(timezone.utc),
+        )
+
+    async def status(self, run_id):
+        return RunState.COMPLETED
+
+    async def aclose(self):
+        return None
+
+
+class FakeTrajectoryReplayer:
+    instances: list["FakeTrajectoryReplayer"] = []
+
+    def __init__(self, **kwargs) -> None:
+        self.kwargs = kwargs
+        self.calls: list[tuple] = []
+        FakeTrajectoryReplayer.instances.append(self)
+
+    async def replay(self, trace_id, mode, *, llm_mode="recorded"):
+        self.calls.append((trace_id, mode, llm_mode))
+        return ReplayResult(
+            trace_id=trace_id,
+            mode=mode,
+            status="ok",
+            final_state="COMPLETED",
+        )
+
+
+@pytest.mark.asyncio
+async def test_create_production_app_wires_mock_replayer(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setenv("HARNESS_ENGINE_URL", "http://engine")
+    monkeypatch.setenv("HARNESS_ENGINE_TOKEN", "engine-token")
+    monkeypatch.setenv("HARNESS_TRACE_ROOT", str(tmp_path / "traces"))
+    monkeypatch.setenv("HARNESS_CONTROL_TOKEN", "control-token")
+    monkeypatch.setenv("HARNESS_STATE_DB", str(tmp_path / "state.db"))
+    monkeypatch.setenv("HARNESS_LLM_URL", "http://llm")
+    monkeypatch.setattr(production, "_STORE", None)
+    monkeypatch.setattr(production, "_RECORDER", None)
+    monkeypatch.setattr(production, "SQLiteStateStore", FakeStore)
+    FakeTrajectoryReplayer.instances = []
+    monkeypatch.setattr(
+        production, "TrajectoryReplayer", FakeTrajectoryReplayer
+    )
+
+    class FakeLifecycle:
+        async def start(self, run_id, workspace_id):
+            return "trace-1"
+
+        async def close(self, trace_id, status):
+            return None
+
+    monkeypatch.setattr(
+        production,
+        "RecorderTraceLifecycle",
+        lambda recorder, ops: FakeLifecycle(),
+    )
+    monkeypatch.setattr(production, "_trace_recorder", lambda: "recorder")
+    runtime = ReplayRuntime()
+    monkeypatch.setattr(
+        production, "build_runtime", lambda workspace_id: runtime
+    )
+
+    app = production.create_production_app()
+    service = app.state.service
+    assert callable(service.replayer_factory)
+
+    created = await service.create(
+        CreateRunRequest(task={}, workspace_id="demo-ws")
+    )
+    await asyncio.wait_for(service.wait(created.run_id), 1)
+
+    result = await service.replay(
+        created.run_id, "DETERMINISTIC_MOCK", "recorded"
+    )
+
+    assert result["trace_id"] == "trace-1"
+    assert result["mode"] == "DETERMINISTIC_MOCK"
+    assert result["status"] == "ok"
+    assert result["final_state"] == "COMPLETED"
+
+    replayer = FakeTrajectoryReplayer.instances[0]
+    assert replayer.calls == [
+        ("trace-1", ReplayMode.DETERMINISTIC_MOCK, "recorded")
+    ]
+    assert replayer.kwargs["trace_root"] == tmp_path / "traces"
+    assert callable(replayer.kwargs["snapshotter_factory"])
+    assert callable(replayer.kwargs["llm_factory"])
+
+    replay_runtime = replayer.kwargs["runtime_factory"](
+        tools="tools", llm="llm", workspace="workspace"
+    )
+    assert isinstance(replay_runtime, HarnessRuntime)
+    assert replay_runtime.sandbox is None
+    assert replay_runtime.tracer is None

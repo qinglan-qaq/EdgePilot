@@ -53,6 +53,7 @@ class _RunHandle:
     # the background task already failed or was cancelled.
     terminal_state: RunState | None = None
     trace_closed: bool = False
+    sandbox_closed: bool = False
     updated_at: datetime = field(
         default_factory=lambda: datetime.now(timezone.utc)
     )
@@ -540,17 +541,38 @@ class HarnessControlService:
             if close_status is not None and not handle.trace_closed:
                 handle.trace_closed = True
                 await self._close_trace(handle.trace_id, close_status)
+            if close_status is not None:
+                await self._close_sandbox(handle)
 
     async def _finalize_if_terminal(
         self, handle: _RunHandle, status: RunState
     ) -> None:
-        """Close the trace exactly once when ``status`` is terminal."""
-        if status not in _TERMINAL_STATES or handle.trace_closed:
+        """Close the trace (once) and sandbox when ``status`` is terminal."""
+        if status not in _TERMINAL_STATES:
             return
-        handle.terminal_state = status
-        handle.trace_closed = True
-        handle.updated_at = datetime.now(timezone.utc)
-        await self._close_trace(handle.trace_id, status.value)
+        if not handle.trace_closed:
+            handle.terminal_state = status
+            handle.trace_closed = True
+            handle.updated_at = datetime.now(timezone.utc)
+            await self._close_trace(handle.trace_id, status.value)
+        await self._close_sandbox(handle)
+
+    async def _close_sandbox(self, handle: _RunHandle) -> None:
+        """Best-effort runtime sandbox cleanup; never changes run status."""
+        if handle.sandbox_closed:
+            return
+        handle.sandbox_closed = True
+        aclose = getattr(handle.runtime, "aclose", None)
+        if not callable(aclose):
+            return
+        try:
+            await self._resolve(aclose())
+        except Exception:  # noqa: BLE001 - cleanup is best effort
+            logger.warning(
+                "sandbox close failed for run %s",
+                handle.run_id,
+                exc_info=True,
+            )
 
     async def _status_after_error(self, handle: _RunHandle) -> RunState:
         try:
@@ -579,6 +601,10 @@ class HarnessControlService:
                 handle.trace_closed = True
                 asyncio.get_running_loop().create_task(
                     self._close_trace(handle.trace_id, _TRACE_CANCELLED)
+                )
+            if not handle.sandbox_closed:
+                asyncio.get_running_loop().create_task(
+                    self._close_sandbox(handle)
                 )
             return
 

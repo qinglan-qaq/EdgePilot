@@ -1026,3 +1026,41 @@ def test_workspace_checkpoints_route_lists_checkpoints(
     assert by_step["step-2"]["commit_hash"] == second["commit_hash"]
     assert missing.status_code == 404
     assert missing.json()["code"] == "workspace_not_found"
+
+
+def test_rollback_commit_route(tmp_path, monkeypatch) -> None:
+    workspace_root = tmp_path / "ws1"
+    workspace_root.mkdir()
+    (workspace_root / "a.txt").write_text("one\n", encoding="utf-8")
+    engine_mod = _reload_engine(monkeypatch, tmp_path)
+    _install_fake(monkeypatch, engine_mod, FakeDocker())
+    client = TestClient(engine_mod.app)
+
+    head = client.get(
+        "/internal/v1/workspaces/ws1/head", headers=_headers()
+    ).json()["commit_hash"]
+    (workspace_root / "a.txt").write_text("two\n", encoding="utf-8")
+
+    rolled = client.post(
+        "/internal/v1/workspaces/ws1/rollback_commit",
+        json={"commit_hash": head},
+        headers=_headers(),
+    )
+    bad = client.post(
+        "/internal/v1/workspaces/ws1/rollback_commit",
+        json={"commit_hash": "not-a-hash"},
+        headers=_headers(),
+    )
+    missing = client.post(
+        "/internal/v1/workspaces/absent/rollback_commit",
+        json={"commit_hash": head},
+        headers=_headers(),
+    )
+
+    assert rolled.status_code == 200
+    assert rolled.json() == {"rolled_back": True, "commit_hash": head}
+    assert (workspace_root / "a.txt").read_text(encoding="utf-8") == "one\n"
+    assert bad.status_code == 400
+    assert bad.json()["code"] == "invalid_argument"
+    assert missing.status_code == 404
+    assert missing.json()["code"] == "workspace_not_found"

@@ -117,6 +117,12 @@ class RollbackBody(BaseModel):
     step_id: str = Field(min_length=1, max_length=128)
 
 
+class RollbackCommitBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    commit_hash: str = Field(min_length=1)
+
+
 class KillPgidBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -658,6 +664,33 @@ def rollback(workspace_id: str, body: RollbackBody) -> dict[str, Any]:
                     "event": "rollback",
                     "workspace_id": workspace_id,
                     "step_id": body.step_id,
+                },
+            )
+            return {"rolled_back": True, "commit_hash": commit_hash}
+
+
+@app.post("/internal/v1/workspaces/{workspace_id}/rollback_commit")
+def rollback_commit(
+    workspace_id: str, body: RollbackCommitBody
+) -> dict[str, Any]:
+    """Restore an exact commit (TrajectoryReplayer snapshotter protocol)."""
+    _assert_workspace_id(workspace_id)
+    if not _HASH_RE.match(body.commit_hash):
+        raise HarnessError(
+            "invalid_argument",
+            "commit_hash must be 40 or 64 hex characters",
+        )
+    snapshotter = _snapshotter(workspace_id, create=False)
+    asyncio.run(_kill_active_execs(workspace_id))
+    with _workspace_lease(workspace_id, timeout=_ROLLBACK_LEASE_TIMEOUT):
+        with log_context(workspace_id=workspace_id):
+            snapshotter.rollback_to(body.commit_hash)
+            commit_hash = snapshotter.current_head()
+            logger.info(
+                "workspace rolled back to commit",
+                extra={
+                    "event": "rollback_commit",
+                    "workspace_id": workspace_id,
                 },
             )
             return {"rolled_back": True, "commit_hash": commit_hash}

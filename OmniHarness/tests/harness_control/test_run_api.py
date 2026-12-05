@@ -26,7 +26,7 @@ BAD_AUTH = {"Authorization": "Bearer wrong"}
 class FakeRuntime:
     """Runtime boundary fake for one workspace."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, aclose_fail: bool = False) -> None:
         self.started = asyncio.Event()
         self.release = asyncio.Event()
         self.calls: list[tuple] = []
@@ -35,6 +35,13 @@ class FakeRuntime:
         self.status_queries: list[str] = []
         self.status_gates: dict[str, asyncio.Event] = {}
         self.status_entered = asyncio.Event()
+        self.aclose_calls = 0
+        self.aclose_fail = aclose_fail
+
+    async def aclose(self):
+        self.aclose_calls += 1
+        if self.aclose_fail:
+            raise RuntimeError("sandbox close failed")
 
     async def start(self, task, config=None, *, run_id=None, trace_id=None):
         self.calls.append(("start", run_id, trace_id))
@@ -820,3 +827,98 @@ async def test_unhandled_create_error_returns_internal_error_envelope() -> None:
     body = response.json()
     assert body["code"] == "internal_error"
     assert set(body) == {"code", "message", "detail", "trace_id"}
+
+
+@pytest.mark.asyncio
+async def test_sandbox_closes_once_on_completion(control: Control) -> None:
+    async with control.client() as client:
+        run_id = (await control.create_run(client))["run_id"]
+        await control.finish(run_id)
+        assert control.runtime.aclose_calls == 1
+
+        await client.post(f"/api/v1/runs/{run_id}/cancel", headers=AUTH)
+
+    assert control.runtime.aclose_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_sandbox_closes_once_on_background_failure() -> None:
+    runtime = FailingRuntime()
+    service, _trace, client = build(runtime)
+    async with client:
+        created = await client.post(
+            "/api/v1/runs",
+            headers=AUTH,
+            json={"task": {}, "workspace_id": "demo-ws"},
+        )
+        run_id = created.json()["run_id"]
+        await asyncio.wait_for(runtime.started.wait(), 1)
+        with pytest.raises(RuntimeError):
+            await asyncio.wait_for(service.wait(run_id), 1)
+
+    assert runtime.aclose_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_sandbox_close_failure_keeps_completed_status() -> None:
+    runtime = FakeRuntime(aclose_fail=True)
+    service, _trace, client = build(runtime)
+    async with client:
+        created = await client.post(
+            "/api/v1/runs",
+            headers=AUTH,
+            json={"task": {}, "workspace_id": "demo-ws"},
+        )
+        run_id = created.json()["run_id"]
+        runtime.release.set()
+        await asyncio.wait_for(runtime.started.wait(), 1)
+        await asyncio.wait_for(service.wait(run_id), 1)
+
+        done = await client.get(f"/api/v1/runs/{run_id}", headers=AUTH)
+
+    assert done.json()["status"] == RunState.COMPLETED.value
+    assert runtime.aclose_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_sandbox_closes_once_after_resume() -> None:
+    runtime = SuspendedRuntime()
+    service, _trace, client = build(runtime)
+    async with client:
+        created = await client.post(
+            "/api/v1/runs",
+            headers=AUTH,
+            json={"task": {}, "workspace_id": "demo-ws"},
+        )
+        run_id = created.json()["run_id"]
+        runtime.release.set()
+        await asyncio.wait_for(runtime.started.wait(), 1)
+        await asyncio.wait_for(service.wait(run_id), 1)
+        assert runtime.aclose_calls == 0
+
+        await client.post(f"/api/v1/runs/{run_id}/resume", headers=AUTH)
+        assert runtime.aclose_calls == 1
+
+        await client.post(f"/api/v1/runs/{run_id}/cancel", headers=AUTH)
+
+    assert runtime.aclose_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_sandbox_closes_once_after_cancel() -> None:
+    runtime = SuspendedRuntime()
+    service, _trace, client = build(runtime)
+    async with client:
+        created = await client.post(
+            "/api/v1/runs",
+            headers=AUTH,
+            json={"task": {}, "workspace_id": "demo-ws"},
+        )
+        run_id = created.json()["run_id"]
+        runtime.release.set()
+        await asyncio.wait_for(runtime.started.wait(), 1)
+        await asyncio.wait_for(service.wait(run_id), 1)
+
+        await client.post(f"/api/v1/runs/{run_id}/cancel", headers=AUTH)
+
+    assert runtime.aclose_calls == 1

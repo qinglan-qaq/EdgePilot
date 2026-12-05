@@ -27,6 +27,7 @@ import httpx
 from fastapi import FastAPI
 
 from eval.recorder import TraceRecorder
+from eval.replayer import TrajectoryReplayer
 from runtime.engine import HarnessRuntime
 from runtime.models import HarnessError, LLMResponse
 from runtime.state_store import SQLiteStateStore
@@ -244,8 +245,50 @@ def build_runtime(workspace_id: str) -> HarnessRuntime:
         workspace, sandbox, workspace_id=workspace_id
     )
     llm = HttpLLM(llm_url, llm_token)
-    return HarnessRuntime(
+    runtime = HarnessRuntime(
         store, llm, tools, workspace, sandbox, tracer=recorder
+    )
+    # Control-plane shutdown hook: the service calls this once on terminal.
+    runtime.aclose = sandbox.close
+    return runtime
+
+
+def _build_replayer(
+    engine_url: str,
+    engine_token: str,
+    trace_root: str | Path,
+) -> TrajectoryReplayer:
+    """Assemble a replayer without touching the live trace recorder."""
+
+    def runtime_factory(*, tools, llm, workspace=None):
+        return HarnessRuntime(
+            store=_state_store(),
+            llm=llm,
+            tools=tools,
+            workspace=workspace,
+            sandbox=None,
+            tracer=None,
+        )
+
+    replay_workspace = EngineWorkspace(
+        engine_url, engine_token, "replay"
+    )
+    replay_sandbox = EngineSandbox(engine_url, engine_token, "replay")
+    tool_registry = SandboxToolRegistry(
+        replay_workspace, replay_sandbox, workspace_id="replay"
+    )
+    return TrajectoryReplayer(
+        trace_root=Path(trace_root),
+        runtime_factory=runtime_factory,
+        tool_registry=tool_registry,
+        sandbox_manager=replay_sandbox,
+        snapshotter_factory=lambda workspace_id: EngineWorkspace(
+            engine_url, engine_token, workspace_id
+        ),
+        llm_factory=lambda: HttpLLM(
+            _required_env("HARNESS_LLM_URL"),
+            os.environ.get("HARNESS_LLM_TOKEN", ""),
+        ),
     )
 
 
@@ -261,7 +304,9 @@ def create_production_app() -> FastAPI:
         lifecycle,
         trace_root=trace_root,
         workspace_ops=workspace_ops,
-        replayer_factory=None,
+        replayer_factory=lambda resolved_root: _build_replayer(
+            engine_url, engine_token, resolved_root
+        ),
     )
     return create_app(
         service, token=os.environ.get("HARNESS_CONTROL_TOKEN", "")

@@ -9,12 +9,15 @@ open a socket.
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 import httpx
 
 from runtime.models import HarnessError
 from workspace.models import ExecResult, SandboxSpec
+
+logger = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT_S = 30.0
 
@@ -119,6 +122,10 @@ class EngineWorkspace:
             )
         return commit
 
+    def init(self) -> None:
+        """TrajectoryReplayer snapshotter protocol: HTTP port needs no init."""
+        return None
+
     async def create_checkpoint(
         self, step_id: str, metadata: dict | None = None
     ) -> dict[str, Any]:
@@ -131,6 +138,14 @@ class EngineWorkspace:
     async def rollback_to_step(self, step_id: str) -> dict[str, Any]:
         return await self._json(
             "POST", "rollback", json={"step_id": step_id}
+        )
+
+    async def rollback_to(self, commit_hash: str) -> dict[str, Any]:
+        """TrajectoryReplayer snapshotter protocol: restore an exact commit."""
+        return await self._json(
+            "POST",
+            "rollback_commit",
+            json={"commit_hash": commit_hash},
         )
 
     async def get_diff(
@@ -233,9 +248,12 @@ class EngineSandbox:
         )
         return ExecResult.model_validate(body)
 
-    async def kill_process_group(self, pgid: int | None) -> dict[str, Any]:
+    async def kill_process_group(
+        self, sandbox_id: str | None = None, pgid: int | None = None
+    ) -> dict[str, Any]:
+        """Kill pgids on the lazily created sandbox; never create one."""
         if self._sandbox_id is None:
-            return {"killed": False, "pgid": pgid}
+            return {"killed": False, "pgid": None}
         return await self._json(
             "POST",
             f"/internal/v1/sandboxes/{self._sandbox_id}/kill_pgid",
@@ -249,6 +267,26 @@ class EngineSandbox:
         if sandbox_id == self._sandbox_id:
             self._sandbox_id = None
         return body
+
+    async def close(self) -> None:
+        """Best-effort kill-all + stop of the lazily created sandbox."""
+        sandbox_id = self._sandbox_id
+        if sandbox_id is None:
+            return
+        try:
+            await self.kill_process_group(None, None)
+        except Exception:  # noqa: BLE001 - cleanup is best effort
+            logger.warning(
+                "sandbox pgid kill failed for %s", sandbox_id, exc_info=True
+            )
+        try:
+            await self.stop(sandbox_id)
+        except Exception:  # noqa: BLE001 - cleanup is best effort
+            logger.warning(
+                "sandbox stop failed for %s", sandbox_id, exc_info=True
+            )
+        finally:
+            self._sandbox_id = None
 
 
 class EngineWorkspaceOps:
