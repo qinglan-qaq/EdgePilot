@@ -490,3 +490,32 @@ async def test_long_user_agent_does_not_break_create(
     )
     assert response.status_code == 200
     assert response.json()["data"]["run_id"] == "hr-1"
+
+
+async def test_control_workspace_key_is_tenant_namespaced(
+    client, admin_token, fake_client
+):
+    from app.services.harness_service import control_workspace_id
+
+    await _create_run(client, admin_token, workspace_id="demo-ws")
+    create_call = next(call for call in fake_client.calls if call[0] == "create_run")
+    control_key = create_call[1]["workspace_id"]
+    assert control_key == control_workspace_id(TENANT, "demo-ws")
+    assert control_key != "demo-ws"
+    assert len(control_key) == 64
+
+    headers = auth_headers(admin_token)
+    await client.get(
+        "/api/v1/harness/workspaces/demo-ws/checkpoints", headers=headers
+    )
+    await client.post(
+        "/api/v1/harness/workspaces/demo-ws/rollback",
+        json={"step_id": "cp-1"},
+        headers=headers,
+    )
+    forwarded = {
+        call[1]
+        for call in fake_client.calls
+        if call[0] in {"get_checkpoints", "rollback"}
+    }
+    assert forwarded == {control_key}

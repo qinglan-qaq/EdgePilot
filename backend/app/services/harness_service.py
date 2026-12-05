@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 
@@ -95,6 +96,18 @@ def _workflow_run_id(value: Any) -> int | None:
     if text.isdigit():
         return int(text)
     return None
+
+
+def control_workspace_id(tenant_id: Any, workspace_id: str) -> str:
+    """把 EdgePilot 的 tenant/workspace 映射成控制面全局唯一 key。
+
+    控制面 workspace 是全局键且没有租户概念；若直接透传 ``workspace_id``，
+    两个租户（或一个失败的 create 留下的孤儿 run）会共享同一工作区。
+    这里用确定性 64 位十六进制哈希做租户命名空间，既满足控制面
+    ``^[a-zA-Z0-9_-]{1,64}$``，也让同一租户的同一 workspace 稳定复用。
+    """
+    raw = f"{tenant_id}:{workspace_id}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 class HarnessService:
@@ -204,7 +217,15 @@ class HarnessService:
         # 复用也不能探查其存在，统一按不存在处理。
         if await self.repo.workspace_owned_by_other_tenant(workspace_id):
             raise NotFound("workspace_not_found")
-        data = await self._call(self.client.create_run(payload))
+        tenant_id = get_tenant_id()
+        control_payload = payload.model_copy(
+            update={
+                "workspace_id": control_workspace_id(
+                    tenant_id, workspace_id
+                )
+            }
+        )
+        data = await self._call(self.client.create_run(control_payload))
         if not isinstance(data, dict):
             data = {}
         run_id = str(data.get("run_id") or "")
@@ -227,7 +248,7 @@ class HarnessService:
                 detail={"code": "invalid_response"},
             )
         row = HarnessRun(
-            tenant_id=get_tenant_id(),
+            tenant_id=tenant_id,
             workflow_run_id=_workflow_run_id(
                 getattr(payload, "workflow_run_id", None)
             ),
@@ -461,7 +482,8 @@ class HarnessService:
         row = await self.repo.get_by_workspace_id(workspace_id)
         if row is None:
             raise NotFound("workspace_not_found")
-        return await self._call(self.client.get_checkpoints(workspace_id))
+        control_id = control_workspace_id(get_tenant_id(), workspace_id)
+        return await self._call(self.client.get_checkpoints(control_id))
 
     async def rollback(
         self,
@@ -476,7 +498,8 @@ class HarnessService:
         row = await self.repo.get_by_workspace_id(workspace_id)
         if row is None:
             raise NotFound("workspace_not_found")
-        data = await self._call(self.client.rollback(workspace_id, step_id))
+        control_id = control_workspace_id(get_tenant_id(), workspace_id)
+        data = await self._call(self.client.rollback(control_id, step_id))
         await self._audit(
             "harness.rollback",
             row,
