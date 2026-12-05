@@ -803,6 +803,10 @@ class TrajectoryReplayer:
             signature = inspect.signature(factory)
         except (TypeError, ValueError):
             return factory()
+        if llm_label is None:
+            # Preserve each factory's own default; never forward ``None`` as
+            # an explicit argument.
+            return factory()
         parameters = list(signature.parameters.values())
         accepts_positional = any(
             parameter.kind
@@ -816,8 +820,11 @@ class TrajectoryReplayer:
         if accepts_positional:
             return factory(llm_label)
         accepts_label_keyword = any(
-            parameter.kind is inspect.Parameter.KEYWORD_ONLY
-            and parameter.name == "label"
+            (
+                parameter.kind is inspect.Parameter.KEYWORD_ONLY
+                and parameter.name == "label"
+            )
+            or parameter.kind is inspect.Parameter.VAR_KEYWORD
             for parameter in parameters
         )
         if accepts_label_keyword:

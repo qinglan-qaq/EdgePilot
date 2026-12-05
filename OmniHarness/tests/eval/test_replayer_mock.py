@@ -276,6 +276,139 @@ async def test_mock_live_llm_factory_receives_label(
     assert seen["label"] == "candidate-v2"
 
 
+def _labeled_live_llm(label: str) -> ScriptedLLM:
+    """Live LLM whose token totals encode the label used to build it."""
+    tokens = len(label)
+    return ScriptedLLM(
+        [
+            LLMResponse(
+                tool_calls=[
+                    {"id": "l1", "name": "echo", "arguments": {"text": "hello"}}
+                ],
+                usage={"total_tokens": tokens},
+            ),
+            LLMResponse(
+                tool_calls=[
+                    {
+                        "id": "l2",
+                        "name": "write",
+                        "arguments": {"path": "notes.txt", "content": "recorded"},
+                    }
+                ],
+                usage={"total_tokens": tokens},
+            ),
+            LLMResponse(
+                content=f"live-done-{label}",
+                usage={"total_tokens": tokens},
+            ),
+        ]
+    )
+
+
+async def _replay_live_with_factory(
+    tmp_path: Path,
+    llm_factory,
+    *,
+    llm_mode: str = "live",
+    llm_label: str | None = None,
+) -> ReplayResult:
+    trace_root, snapshotter, _workspace_dir = _copy_fixture(
+        tmp_path, drop_tool_call_seq=None
+    )
+    store = SQLiteStateStore(tmp_path / "state.db")
+    try:
+        replayer = _build_replayer(
+            trace_root,
+            snapshotter,
+            store,
+            FakeTools(),
+            llm_factory=llm_factory,
+        )
+        return await replayer.replay(
+            "trace-mini",
+            ReplayMode.DETERMINISTIC_MOCK,
+            llm_mode=llm_mode,
+            llm_label=llm_label,
+        )
+    finally:
+        store.close()
+
+
+async def test_mock_live_llm_var_keyword_factory_receives_label(
+    tmp_path: Path,
+) -> None:
+    seen: dict = {}
+
+    def llm_factory(**kwargs):
+        seen.update(kwargs)
+        return _labeled_live_llm(kwargs["label"])
+
+    result = await _replay_live_with_factory(
+        tmp_path, llm_factory, llm_label="candidate-v2"
+    )
+
+    assert result.status == "ok", result.mismatches
+    assert seen == {"label": "candidate-v2"}
+    assert result.total_tokens == 3 * len("candidate-v2")
+
+
+async def test_mock_live_llm_keyword_only_label_factory_receives_label(
+    tmp_path: Path,
+) -> None:
+    seen: dict = {}
+
+    def llm_factory(*, label):
+        seen["label"] = label
+        return _labeled_live_llm(label)
+
+    result = await _replay_live_with_factory(
+        tmp_path, llm_factory, llm_label="baseline-v1"
+    )
+
+    assert result.status == "ok", result.mismatches
+    assert seen["label"] == "baseline-v1"
+    assert result.total_tokens == 3 * len("baseline-v1")
+
+
+async def test_mock_live_llm_none_label_keeps_factory_default(
+    tmp_path: Path,
+) -> None:
+    seen: dict = {}
+
+    def llm_factory(model="default"):
+        seen["model"] = model
+        return _labeled_live_llm(model)
+
+    result = await _replay_live_with_factory(
+        tmp_path, llm_factory, llm_label=None
+    )
+
+    assert result.status == "ok", result.mismatches
+    assert seen["model"] == "default"
+    assert result.total_tokens == 3 * len("default")
+
+
+async def test_recorded_mode_never_resolves_llm_factory(
+    tmp_path: Path,
+) -> None:
+    calls: list[dict] = []
+
+    def llm_factory(**kwargs):
+        calls.append(kwargs)
+        raise AssertionError("recorded mode must not resolve the factory")
+
+    result = await _replay_live_with_factory(
+        tmp_path,
+        llm_factory,
+        llm_mode="recorded",
+        llm_label="ignored-label",
+    )
+
+    assert result.status == "ok", result.mismatches
+    assert calls == []
+    assert result.total_tokens == 60
+
+
 async def test_missing_recorded_output_fails_loudly(tmp_path: Path) -> None:
     trace_root, snapshotter, workspace_dir = _copy_fixture(
         tmp_path, drop_tool_call_seq=2

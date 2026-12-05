@@ -78,14 +78,26 @@ def _fmt_int(value: float | None) -> str:
     return str(int(value)) if float(value).is_integer() else _fmt(value)
 
 
+def _escape_cell(value: Any) -> str:
+    """Make arbitrary text safe inside a Markdown table cell."""
+    text = str(value)
+    text = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    return text.replace("|", "\\|")
+
+
+_STATUS_SEVERITY = {"ok": 0, "mismatch": 1, "error": 2}
+
+
 def _case_mark(baseline: ReplayResult, candidate: ReplayResult) -> str:
     if baseline.final_state != candidate.final_state:
         if candidate.final_state == "COMPLETED":
             return "+"
         if baseline.final_state == "COMPLETED":
             return "-"
-    if (baseline.status == "error") != (candidate.status == "error"):
-        return "-" if candidate.status == "error" else "+"
+    baseline_severity = _STATUS_SEVERITY.get(baseline.status, 2)
+    candidate_severity = _STATUS_SEVERITY.get(candidate.status, 2)
+    if baseline_severity != candidate_severity:
+        return "+" if candidate_severity < baseline_severity else "-"
     for base_value, cand_value in (
         (baseline.tool_errors, candidate.tool_errors),
         (baseline.total_tokens, candidate.total_tokens),
@@ -106,6 +118,7 @@ def _summary_mark(metrics: dict[str, float | None]) -> str:
         ("tool_error_rate", True),
         ("total_tokens", True),
         ("avg_duration_ms", True),
+        ("avg_recovery_ms", True),
         ("total_cost", True),
     ):
         delta = metrics.get(f"delta_{key}")
@@ -168,7 +181,7 @@ def _markdown(
     ]
     for case in cases:
         lines.append(
-            f"| {case['trace_id']} | "
+            f"| {_escape_cell(case['trace_id'])} | "
             f"{_arm_cell(case['_baseline_result'])} | "
             f"{_arm_cell(case['_candidate_result'])} | "
             f"{case['_mark']} |"
@@ -264,7 +277,7 @@ class RegressionRunner:
 
         output_path = Path(output_md)
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(markdown, encoding="utf-8")
+        output_path.write_text(markdown, encoding="utf-8", newline="\n")
 
         return RegressionReport(
             baseline=baseline,

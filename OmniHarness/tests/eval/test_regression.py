@@ -47,6 +47,7 @@ class FakeReplayer:
     ) -> None:
         self.results = results
         self.errors = errors or {}
+        self.calls: list[tuple[str, str, str | None]] = []
 
     async def replay(
         self,
@@ -56,6 +57,8 @@ class FakeReplayer:
         llm_mode: str = "live",
         llm_label: str | None = None,
     ) -> ReplayResult:
+        self.calls.append((trace_id, llm_mode, llm_label))
+        assert llm_mode == "live", "RegressionRunner must request live LLMs"
         key = (trace_id, str(llm_label))
         if key in self.errors:
             raise self.errors[key]
@@ -133,6 +136,7 @@ async def test_regression_report_metrics_and_markdown(
     tmp_path: Path,
 ) -> None:
     runner = RegressionRunner(_dataset_replayer())
+    replayer = runner.replayer
     output_md = tmp_path / "reports" / "report.md"
     report = await runner.run(
         ["t1", "t2", "t3"],
@@ -188,7 +192,9 @@ async def test_regression_report_metrics_and_markdown(
     assert rows["t3"].strip().endswith("| = |")
     assert any(line.startswith("| **summary**") for line in lines)
 
-    assert output_md.read_text(encoding="utf-8") == report.markdown
+    assert output_md.read_bytes() == report.markdown.encode("utf-8")
+    assert {label for _, _, label in replayer.calls} == {"v1", "v2"}
+    assert {mode for _, mode, _ in replayer.calls} == {"live"}
 
 
 async def test_regression_cost_is_null_when_either_arm_missing(
@@ -240,6 +246,103 @@ async def test_regression_exception_becomes_error_case(
         first["candidate"]["mismatches"]
     )
     assert report.metrics["completion_rate"] == pytest.approx(0.5)
+
+
+async def test_regression_baseline_exception_keeps_candidate(
+    tmp_path: Path,
+) -> None:
+    replayer = FakeReplayer(
+        {("t1", "v2"): _result("t1", total_tokens=5)},
+        errors={("t1", "v1"): RuntimeError("baseline arm exploded")},
+    )
+    report = await RegressionRunner(replayer).run(
+        ["t1"],
+        baseline="v1",
+        candidate="v2",
+        output_md=tmp_path / "report.md",
+    )
+
+    assert ("t1", "live", "v2") in replayer.calls
+    case = report.cases[0]
+    assert case["baseline"]["status"] == "error"
+    assert case["baseline"]["final_state"] == "FAILED"
+    assert "baseline arm exploded" in str(case["baseline"]["mismatches"])
+    assert case["candidate"]["status"] == "ok"
+    assert case["candidate"]["total_tokens"] == 5
+    assert case["diff"]["status_change"] == "error->ok"
+
+
+async def test_regression_markdown_escapes_trace_id(tmp_path: Path) -> None:
+    trace_id = "bad|id\nsecond"
+    replayer = FakeReplayer(
+        {
+            (trace_id, "v1"): _result(trace_id),
+            (trace_id, "v2"): _result(trace_id),
+        }
+    )
+    report = await RegressionRunner(replayer).run(
+        [trace_id],
+        baseline="v1",
+        candidate="v2",
+        output_md=tmp_path / "report.md",
+    )
+
+    lines = report.markdown.splitlines()
+    # header, separator, one data row, summary row
+    assert len(lines) == 4
+    assert lines[0] == "| trace_id | baseline | candidate | diff |"
+    assert "bad\\|id second" in lines[2]
+    assert report.cases[0]["trace_id"] == trace_id
+
+
+async def test_regression_summary_mark_flags_worse_recovery(
+    tmp_path: Path,
+) -> None:
+    replayer = FakeReplayer(
+        {
+            ("t1", "v1"): _result("t1", recovery_ms=10),
+            ("t1", "v2"): _result("t1", recovery_ms=25),
+        }
+    )
+    report = await RegressionRunner(replayer).run(
+        ["t1"],
+        baseline="v1",
+        candidate="v2",
+        output_md=tmp_path / "report.md",
+    )
+
+    assert report.metrics["delta_avg_recovery_ms"] == pytest.approx(15)
+    summary = next(
+        line
+        for line in report.markdown.splitlines()
+        if line.startswith("| **summary**")
+    )
+    assert summary.strip().endswith("| - |")
+
+
+async def test_regression_case_mark_mismatch_to_ok_is_improvement(
+    tmp_path: Path,
+) -> None:
+    replayer = FakeReplayer(
+        {
+            ("t1", "v1"): _result("t1", status="mismatch"),
+            ("t1", "v2"): _result("t1", status="ok"),
+        }
+    )
+    report = await RegressionRunner(replayer).run(
+        ["t1"],
+        baseline="v1",
+        candidate="v2",
+        output_md=tmp_path / "report.md",
+    )
+
+    assert report.cases[0]["diff"]["status_change"] == "mismatch->ok"
+    row = next(
+        line
+        for line in report.markdown.splitlines()
+        if line.startswith("| t1 ")
+    )
+    assert row.strip().endswith("| + |")
 
 
 def test_regression_report_forbids_unknown_fields() -> None:
