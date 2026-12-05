@@ -352,9 +352,11 @@ flowchart LR
 - **目录布局**：`<trace_root>/<trace_id>/` 固定包含 `manifest.json`、`spans.jsonl`
   与 `artifacts/`；manifest 记录 `initial_commit`、`final_commit` 与终态，`spans.jsonl`
   每行一个 `SpanRecord`，超过阈值的长文本落 `artifacts/` 并在 JSONL 内保留指针。
-- **脱敏**：键名命中 `api_key|authorization|token|secret|password|cookie`，或值命中
-  `sk-...`、`Bearer ...` 时替换为 `[REDACTED]`；属性、输入/输出与落盘 artifact 走
-  同一套递归脱敏流程，artifact 写失败时只保留有界、已脱敏的截断标记，绝不回退明文。
+- **脱敏**：键名命中 `api_key|authorization|secret|password|cookie`，或 token 类键名
+  不带用量限定词（`max_tokens`、`prompt_tokens`、`completion_tokens`、`total_tokens`
+  等用量统计键保留），或值命中 `sk-...`、`Bearer ...` 时替换为 `[REDACTED]`；属性、
+  输入/输出与落盘 artifact 走同一套递归脱敏流程，artifact 写失败时只保留有界、已脱敏
+  的截断标记，绝不回退明文。
 - **异步写入与故障隔离**：每个 Trace 一条队列与 writer task，按 `batch_size` 或
   `flush_interval_ms` 批量 flush；待写字节超过预算时剥离大 `attributes` 并标记
   `trace_backpressure=true`，仍超限则丢弃该 Span。录制器自身的脱敏、序列化、队列与

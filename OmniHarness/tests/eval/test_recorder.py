@@ -493,10 +493,41 @@ async def test_write_failure_surfaces_typed_error_without_hanging(
     # The manifest is still finalized, and a duplicate close does not hang.
     manifest = _read_manifest(tmp_path, trace_id)
     assert manifest["status"] == "COMPLETED"
+    assert manifest["dropped_spans"] >= 1
     with pytest.raises(TraceRecorderError):
         await asyncio.wait_for(
             recorder.close(trace_id, "COMPLETED", "base"), timeout=2
         )
+
+
+async def test_close_flush_failure_accounts_for_every_buffered_span(
+    tmp_path: Path,
+) -> None:
+    def file_factory(path: Path) -> _FailingFlushStream:
+        return _FailingFlushStream(path.open("a", encoding="utf-8"))
+
+    recorder = TraceRecorder(
+        tmp_path,
+        batch_size=2,
+        flush_interval_ms=60_000,
+        file_factory=file_factory,
+    )
+    trace_id = await recorder.start_trace("run-1", "ws", "base")
+    async with recorder.span(trace_id, "TOOL_EXEC", "one"):
+        pass
+    async with recorder.span(trace_id, "TOOL_EXEC", "two"):
+        pass
+
+    with pytest.raises(TraceRecorderError):
+        await asyncio.wait_for(
+            recorder.close(trace_id, "COMPLETED", "base"), timeout=2
+        )
+
+    # Both buffered spans failed at the durability boundary; the manifest must
+    # not pretend the trace was fully flushed.
+    manifest = _read_manifest(tmp_path, trace_id)
+    assert manifest["status"] == "COMPLETED"
+    assert manifest["dropped_spans"] == 2
 
 
 async def test_writer_open_failure_counts_late_spans_as_dropped(

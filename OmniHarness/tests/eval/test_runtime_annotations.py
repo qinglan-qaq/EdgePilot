@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -388,3 +389,159 @@ async def test_empty_llm_usage_records_none_token_usage(
     )
     assert llm_span["token_usage"] is None
     assert llm_span["output"]["usage"] == {}
+
+
+async def test_tool_span_parent_is_the_tool_call_llm_span(
+    tmp_path: Path,
+) -> None:
+    recorder = TraceRecorder(tmp_path)
+    trace_id = await recorder.start_trace(
+        "run-parent", "ws-parent", "base"
+    )
+    store = SQLiteStateStore(tmp_path / "state.db")
+    workspace = FakeWorkspace()
+    try:
+        runtime = HarnessRuntime(
+            store=store,
+            llm=ScriptedLLM(
+                [
+                    LLMResponse(
+                        tool_calls=[
+                            {
+                                "id": "c0",
+                                "name": "echo",
+                                "arguments": {"text": "hello"},
+                            }
+                        ]
+                    ),
+                    LLMResponse(content="done"),
+                ]
+            ),
+            tools=FakeTools(),
+            workspace=workspace,
+            sandbox=object(),
+            tracer=recorder,
+        )
+        result = await runtime.start(
+            {"goal": "causal parent"},
+            run_id="run-parent",
+            trace_id=trace_id,
+        )
+        await recorder.close(
+            trace_id, "COMPLETED", workspace.current_head()
+        )
+    finally:
+        store.close()
+
+    assert result.status == RunState.COMPLETED
+    spans = _read_spans(tmp_path, trace_id)
+    llm_spans = [span for span in spans if span["type"] == "LLM_CALL"]
+    tool_call_llm = next(
+        span
+        for span in llm_spans
+        if (span.get("output") or {}).get("tool_calls")
+    )
+    final_llm = next(
+        span
+        for span in llm_spans
+        if (span.get("output") or {}).get("content") == "done"
+        and not (span.get("output") or {}).get("tool_calls")
+    )
+    tool_spans = [span for span in spans if span["type"] == "TOOL_EXEC"]
+
+    assert tool_spans
+    assert all(
+        span["parent_span_id"] is not None for span in tool_spans
+    )
+    assert all(
+        span["parent_span_id"] == tool_call_llm["span_id"]
+        for span in tool_spans
+    )
+    assert tool_spans[0]["parent_span_id"] != final_llm["span_id"]
+
+
+async def test_llm_span_records_context_size_and_pre_compaction_messages(
+    tmp_path: Path,
+) -> None:
+    recorder = TraceRecorder(tmp_path)
+    trace_id = await recorder.start_trace(
+        "run-context", "ws-context", "base"
+    )
+    store = SQLiteStateStore(tmp_path / "state.db")
+    goal = "measure the context window"
+    try:
+        runtime = HarnessRuntime(
+            store=store,
+            llm=ScriptedLLM([LLMResponse(content="done")]),
+            tools=FakeTools(),
+            workspace=FakeWorkspace(),
+            sandbox=object(),
+            tracer=recorder,
+        )
+        await runtime.start(
+            {"goal": goal},
+            run_id="run-context",
+            trace_id=trace_id,
+        )
+        await recorder.close(trace_id, "COMPLETED", "base-commit")
+    finally:
+        store.close()
+
+    llm_span = next(
+        span
+        for span in _read_spans(tmp_path, trace_id)
+        if span["type"] == "LLM_CALL"
+    )
+    assert llm_span["context_tokens_before"] is not None
+    assert llm_span["context_tokens_after"] is not None
+    assert llm_span["context_tokens_before"] > 0
+    assert llm_span["context_tokens_after"] > 0
+    assert {"role": "user", "content": goal} in llm_span["input"]["messages"]
+
+
+async def test_llm_span_uses_compactor_reported_token_counts(
+    tmp_path: Path,
+) -> None:
+    class _TokenCompactor:
+        async def compact(self, run_id: str, messages: list[dict]):
+            return SimpleNamespace(
+                tokens_before=100,
+                tokens_after=40,
+                dropped_span_ids=["old-span"],
+                summary_span_ids=["summary-span"],
+                messages=list(messages),
+            )
+
+    recorder = TraceRecorder(tmp_path)
+    trace_id = await recorder.start_trace(
+        "run-compact", "ws-compact", "base"
+    )
+    store = SQLiteStateStore(tmp_path / "state.db")
+    goal = "compact the context"
+    try:
+        runtime = HarnessRuntime(
+            store=store,
+            llm=ScriptedLLM([LLMResponse(content="done")]),
+            tools=FakeTools(),
+            workspace=FakeWorkspace(),
+            sandbox=object(),
+            compactor=_TokenCompactor(),
+            tracer=recorder,
+        )
+        await runtime.start(
+            {"goal": goal},
+            run_id="run-compact",
+            trace_id=trace_id,
+        )
+        await recorder.close(trace_id, "COMPLETED", "base-commit")
+    finally:
+        store.close()
+
+    llm_span = next(
+        span
+        for span in _read_spans(tmp_path, trace_id)
+        if span["type"] == "LLM_CALL"
+    )
+    assert llm_span["context_tokens_before"] == 100
+    assert llm_span["context_tokens_after"] == 40
+    assert {"role": "user", "content": goal} in llm_span["input"]["messages"]

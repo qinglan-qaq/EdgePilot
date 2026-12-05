@@ -1164,6 +1164,10 @@ class HarnessRuntime:
             # step as replayed.
             "completed_results": {},
             "completed_seqs": {},
+            # The most recent LLM_CALL span id, used as the parent of the
+            # TOOL_EXEC spans that answer its tool calls (spec §9.1 causal
+            # tree).  ``None`` until the first LLM span handle is recorded.
+            "last_llm_span_id": None,
         }
         self._runs[run_id] = run
         self._statuses[run_id] = RunState.INIT
@@ -1357,7 +1361,19 @@ class HarnessRuntime:
                         restart if restart is not None else step_index
                     )
                     continue
-            await self._compact_context(run_id, trace_id, messages)
+            # Snapshot the pre-compaction context so the LLM span can record
+            # what the model actually saw, not just the post-compaction view.
+            pre_compaction_messages = _json_safe(messages)
+            pre_compaction_tokens = _estimate_tokens(messages)
+            compacted_tokens = await self._compact_context(
+                run_id, trace_id, messages
+            )
+            if compacted_tokens is None:
+                # No compactor: the context the LLM sees is the snapshot.
+                context_tokens_before = pre_compaction_tokens
+                context_tokens_after = _estimate_tokens(messages)
+            else:
+                context_tokens_before, context_tokens_after = compacted_tokens
             await self._check_llm(run_id, messages)
             self._raise_if_stopped(run_id)
             resolution = await self._consume_pending_interrupt(
@@ -1386,6 +1402,9 @@ class HarnessRuntime:
                     "run_id": run_id,
                     "step_id": llm_step_id,
                     "message_count": len(messages),
+                    # Pre-compaction view: the exact context the runtime
+                    # built for this call before any compaction rewrite.
+                    "messages": pre_compaction_messages,
                 },
             ) as llm_span:
                 response = await self._call_tracked(
@@ -1405,6 +1424,21 @@ class HarnessRuntime:
                         self._annotate_llm_interrupted(llm_span)
                 elif llm_span is not None:
                     self._annotate_llm_span(llm_span, response)
+                if llm_span is not None:
+                    # Link the tool executions that answer this response back
+                    # to this span, and record the context window size.  The
+                    # trace seam is optional, so a handle without a concrete
+                    # span_id simply leaves tool children unparented.
+                    span_id = getattr(llm_span, "span_id", None)
+                    if span_id is not None:
+                        run["last_llm_span_id"] = span_id
+                    try:
+                        llm_span.context_tokens_before = context_tokens_before
+                        llm_span.context_tokens_after = context_tokens_after
+                    except Exception as exc:
+                        logger.warning(
+                            "trace annotation: llm context size failed: %s", exc
+                        )
             if response is _CALL_INTERRUPTED:
                 suspend, restart = await self._resume_after_interrupt(
                     run_id, run, step_index
@@ -1604,6 +1638,7 @@ class HarnessRuntime:
                     trace_id,
                     "tool",
                     call["name"],
+                    parent_span_id=run.get("last_llm_span_id"),
                     input={
                         "run_id": run_id,
                         "step_id": call["id"],
@@ -2775,9 +2810,18 @@ class HarnessRuntime:
 
     async def _compact_context(
         self, run_id: str, trace_id: str, messages: list[dict]
-    ) -> None:
+    ) -> tuple[int, int] | None:
+        """Compact in place and return ``(tokens_before, tokens_after)``.
+
+        ``None`` means no compactor is configured; the caller then records its
+        own estimates.  Compactor-reported token counts win when present,
+        otherwise the pre/post message estimates are used.  Event and trace
+        emission still only happens for a real change, so a no-op compactor
+        adds no noise while still reporting its context size.
+        """
         if self.compactor is None:
-            return
+            return None
+        estimated_before = _estimate_tokens(messages)
         original = list(messages)
         value = await self._call(self.compactor.compact, run_id, messages)
         compacted = _get(value, "messages")
@@ -2790,20 +2834,20 @@ class HarnessRuntime:
         compacted_messages = list(compacted) if compacted is not None else None
         if compacted_messages is not None:
             messages[:] = compacted_messages
+        if tokens_before is None:
+            tokens_before = estimated_before
+        if tokens_after is None:
+            tokens_after = _estimate_tokens(messages)
         # A no-op compactor must not add event/trace noise.  Any of these facts
         # means compaction really changed the live context.
         changed = bool(
             (compacted_messages is not None and compacted_messages != original)
             or dropped
             or summarized
-            or (
-                tokens_before is not None
-                and tokens_after is not None
-                and tokens_before != tokens_after
-            )
+            or tokens_before != tokens_after
         )
         if not changed:
-            return
+            return tokens_before, tokens_after
         payload = {
             "tokens_before": tokens_before,
             "tokens_after": tokens_after,
@@ -2813,6 +2857,7 @@ class HarnessRuntime:
         }
         await self._append(run_id, "CONTEXT_COMPACTED", payload)
         await self._trace_compaction(trace_id, payload)
+        return tokens_before, tokens_after
 
     async def _trace_compaction(self, trace_id: str, payload: dict) -> None:
         """Mirror a real compaction into the optional TracePort.

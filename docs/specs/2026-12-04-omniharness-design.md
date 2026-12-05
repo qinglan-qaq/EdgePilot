@@ -1927,9 +1927,7 @@ stateDiagram-v2
 ├── manifest.json          # trace 元信息、run_id、workspace_id、初始/最终 commit
 ├── spans.jsonl            # 每行一个 Span
 └── artifacts/
-    ├── <span_id>-stdout.log
-    ├── <span_id>-stderr.log
-    └── <span_id>-workspace.diff
+    └── <span_id>-<field>-<index>.log   # field: input|output|attributes；index 按字段从 0 递增
 ```
 
 Span 字段：
@@ -2098,7 +2096,7 @@ class RegressionReport(BaseModel):
   - 任务完成率 = `COMPLETED / total`；
   - 工具报错率 = `tool_errors / tool_calls`；
   - 平均延迟 = `sum(duration_ms) / total`；
-  - 平均恢复耗时 = `sum(recovery_ms) / total`，`recovery_ms` 为从 checkout 初始 commit 到任务首次进入 `PLANNING` 的耗时；
+  - 平均恢复耗时 = `sum(recovery_ms) / total`，`recovery_ms` 为回放准备耗时：Mock 模式为 snapshot restore，Live 模式为 detached Git worktree 的创建（含清理陈旧 worktree）；不含任务执行本身，也不以此测量首次进入 `PLANNING` 的时间；
   - 总 Token 成本 = `sum(total_tokens)` 与 `sum(total_cost)`。
 - 输出 Markdown 表格：每个 trace 一行，加汇总行；差异列标记 `+/-`。
 - 成本缺失时写 `null`，不估算。
@@ -2124,7 +2122,7 @@ class RegressionReport(BaseModel):
 4. `test_mock_replay_reuses_recorded_tool_outputs` → 落地 Mock 索引与代理 ToolRegistry；
 5. `test_missing_recorded_output_fails_loudly` → 落地未命中失败；
 6. `test_live_replay_restores_initial_commit` → 落地 Live 回放与清理；
-7. `test_regression_report_metrics` → 最后生成对比报告。
+7. `test_regression_report_metrics_and_markdown` → 最后生成对比报告。
 
 ### 9.6 Phase 4 验收命令
 
@@ -2142,7 +2140,7 @@ flowchart LR
     T[Trace JSONL] --> R[TrajectoryReplayer]
     R --> M{Mode}
     M -->|DETERMINISTIC_MOCK| P[Proxy ToolRegistry\n返回历史输出]
-    M -->|SANDBOX_LIVE| S[恢复 initial_commit\n新建沙箱]
+    M -->|SANDBOX_LIVE| S[恢复 initial_commit\n创建 detached Git worktree]
     P --> E[Runtime 重跑]
     S --> E
     E --> C[对比状态/工具/Token/产物]
@@ -2654,13 +2652,13 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4 → Phase 5
 | P3-R11 | LLM/Tool Protocol，可接 MCP | §8.7 | 代码评审 + 单测 | P/T | PARTIAL |
 | P3-R12 | `tests/runtime` 覆盖打断/熔断 | §8.8 | `pytest tests/runtime` | P/T/A | DONE |
 | P3-R13 | `InterruptRequest` 多模态字段与 API 严格一致 | §8.4、§10.2 | `test_interrupt_contract.py` | P/T | DONE |
-| P4-R1 | Trace→Span 因果树，6 类 Span | §9.1 | `test_records_span_tree_with_commits`、`test_nested_spans_preserve_parent_ids`、`test_record_event_appears_as_typed_span`、`test_unknown_span_type_rejects_span` | T/A | DONE |
-| P4-R2 | 记录 commit before/after、token、I/O | §9.1、§9.2 | `test_records_span_tree_with_commits`、`test_runtime_annotates_tool_and_llm_spans`、`test_empty_llm_usage_records_none_token_usage`、`test_total_cost_is_summed_only_when_every_usage_has_cost` | T/A | DONE |
+| P4-R1 | Trace→Span 因果树，6 类 Span | §9.1 | `test_records_span_tree_with_commits`、`test_nested_spans_preserve_parent_ids`、`test_record_event_appears_as_typed_span`、`test_unknown_span_type_rejects_span`、`test_tool_span_parent_is_the_tool_call_llm_span` | T/A | DONE |
+| P4-R2 | 记录 commit before/after、token、I/O | §9.1、§9.2 | `test_records_span_tree_with_commits`、`test_runtime_annotates_tool_and_llm_spans`、`test_empty_llm_usage_records_none_token_usage`、`test_total_cost_is_summed_only_when_every_usage_has_cost`、`test_llm_span_records_context_size_and_pre_compaction_messages`、`test_llm_span_uses_compactor_reported_token_counts` | T/A | DONE |
 | P4-R3 | 异步批量落盘、脱敏、故障隔离 | §9.2 | `test_batch_size_triggers_flush`、`test_flush_interval_triggers_flush`、`test_redacts_secrets_in_span_input`、`test_recorder_failure_does_not_block_runtime`、`test_backpressure_strips_large_attributes`、`test_write_failure_surfaces_typed_error_without_hanging` | T/A | DONE |
 | P4-R4 | DETERMINISTIC_MOCK 回放 | §9.3 | `test_mock_replay_reuses_recorded_tool_outputs`、`test_missing_recorded_output_fails_loudly`、`test_replay_uses_sanitized_tool_args_hash` | T/A | DONE |
 | P4-R5 | SANDBOX_LIVE 恢复 commit 真实重跑 | §9.3 | `test_live_replay_restores_initial_commit`、`test_live_resolves_final_commit_tree`、`test_live_failure_cleans_up_temp_worktree` | T/A | PARTIAL |
-| P4-R6 | RegressionRunner 六项指标 + Markdown | §9.4 | `test_regression_report_metrics_and_markdown`、`test_regression_cost_is_null_when_either_arm_missing`、`test_regression_exception_becomes_error_case` | T/A | DONE |
-| P4-R7 | `tests/eval` 覆盖录制 + 双模式回放 | §9.5 | `pytest tests/eval -q`（连续 3 次 92 passed） | T/A | DONE |
+| P4-R6 | RegressionRunner 六项指标 + Markdown | §9.4 | `test_regression_report_metrics_and_markdown`、`test_regression_cost_is_null_when_either_arm_missing`、`test_regression_exception_becomes_error_case`（`avg_recovery_ms` 为回放准备耗时） | T/A | DONE |
+| P4-R7 | `tests/eval` 覆盖录制 + 双模式回放 | §9.5 | `pytest tests/eval -q`（96 passed） | T/A | DONE |
 | P5-R1 | EdgePilot 接入 Sandbox/Daemon/Runtime | §10.1–10.2 | `test_harness_*` | P/T | TODO |
 | P5-R2 | 保留 Vue3 前端，Inspector 看 Trace/Diff | §10.3 | `test_harness_inspector.spec.ts` | P/T | TODO |
 | P5-R3 | 4 场景混沌演示 | §10.5 | `e2e_showcase.py` | P/T/A | TODO |

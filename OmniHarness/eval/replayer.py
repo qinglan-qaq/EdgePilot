@@ -651,8 +651,8 @@ class TrajectoryReplayer:
             llm = RecordedLLM(_recorded_llm_responses(spans))
             total_cost = _recorded_cost(spans)
 
-        # recovery_ms is a proxy for "checkout initial_commit -> first
-        # PLANNING": it measures only the snapshot restore performed here.
+        # recovery_ms is the replay preparation time: the snapshot restore
+        # from initial_commit, excluding task execution.
         restore_started = time.monotonic()
         snapshotter = self.snapshotter_factory(manifest.workspace_id)
         init = getattr(snapshotter, "init", None)
@@ -1064,9 +1064,10 @@ class TrajectoryReplayer:
                         f"final_commit {manifest.final_commit} has no tree",
                     )
 
+            # recovery_ms is the replay preparation time: stale worktree
+            # removal plus detached `git worktree add` from initial_commit,
+            # excluding task execution.
             recovery_started = time.monotonic()
-            # recovery_ms is a documented proxy: elapsed time for stale
-            # worktree removal + `git worktree add` (restore-to-run start).
             try:
                 registered = self._registered_worktrees(snapshotter)
             except Exception as exc:

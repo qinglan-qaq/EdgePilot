@@ -988,7 +988,7 @@ class TraceRecorder:
                         )
                 except asyncio.TimeoutError:
                     try:
-                        self._flush_buffer(handle, buffer)
+                        self._flush_buffer(state, handle, buffer)
                     except Exception as exc:
                         self._record_writer_error(state, exc)
                         break
@@ -1002,14 +1002,14 @@ class TraceRecorder:
                         # Break unconditionally: close must never wait on a
                         # writer that is trying to write a broken sink.
                         try:
-                            self._flush_buffer(handle, buffer)
+                            self._flush_buffer(state, handle, buffer)
                         except Exception as exc:
                             self._record_writer_error(state, exc)
                         break
                     if isinstance(item, _Barrier):
                         barrier_error: BaseException | None = None
                         try:
-                            self._flush_buffer(handle, buffer)
+                            self._flush_buffer(state, handle, buffer)
                         except BaseException as exc:
                             self._record_writer_error(state, exc)
                             barrier_error = exc
@@ -1032,7 +1032,7 @@ class TraceRecorder:
                     try:
                         buffer.append(item.model_dump_json())
                         if len(buffer) >= self.batch_size:
-                            self._flush_buffer(handle, buffer)
+                            self._flush_buffer(state, handle, buffer)
                     except Exception as exc:
                         self._record_writer_error(state, exc)
                         break
@@ -1051,7 +1051,7 @@ class TraceRecorder:
                 )
             if handle is not None:
                 try:
-                    self._flush_buffer(handle, buffer)
+                    self._flush_buffer(state, handle, buffer)
                 except Exception as exc:
                     self._record_writer_error(state, exc)
                 finally:
@@ -1104,12 +1104,21 @@ class TraceRecorder:
             future.exception()
 
     @staticmethod
-    def _flush_buffer(handle: TextIO, buffer: list[str]) -> None:
+    def _flush_buffer(
+        state: _TraceState, handle: TextIO, buffer: list[str]
+    ) -> None:
         if not buffer:
             return
         try:
             handle.write("".join(f"{line}\n" for line in buffer))
             handle.flush()
+        except BaseException:
+            # The buffered records never reached the sink.  Account for them
+            # before the buffer is cleared; a failed flush must not leave the
+            # manifest claiming the trace was fully written.  Records already
+            # dropped by ``_discard_pending`` were never in this buffer.
+            state.dropped_spans += len(buffer)
+            raise
         finally:
             # Clear after the attempt even when write/flush fails: a partial
             # write must never be replayed and grow an unbounded buffer.
