@@ -232,7 +232,7 @@ func TestIgnoresInternalAndBuildFiles(t *testing.T) {
 		}
 	}
 	ignoredFiles := []string{
-		".git/HEAD", ".harness_git/HEAD", "node_modules/pkg/index.js",
+		".git/HEAD", ".git/config", ".harness_git/HEAD", "node_modules/pkg/index.js",
 		"__pycache__/module.pyc", ".venv/bin/python", "dist/out.js",
 		"build/out.js", "logs/a/b/debug.txt", "secret1/key.txt",
 	}
@@ -246,7 +246,7 @@ func TestIgnoresInternalAndBuildFiles(t *testing.T) {
 		}
 	}
 
-	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte("*.cache\nlogs/**/debug.txt\nsecret?/\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte("*.cache\nlogs/**/debug.txt\nsecret?/\n!.git/config\n!build/out.js\n!a.py.local.conflict\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(root, ".harnessignore"), []byte("# local noise\n*.tmp\n!keep.tmp\n"), 0o644); err != nil {

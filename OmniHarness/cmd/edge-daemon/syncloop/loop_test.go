@@ -246,6 +246,20 @@ func TestInboundIgnoredPathIsAckedWithoutApplying(t *testing.T) {
 	if got := readFile(t, local, path); !bytes.Equal(got, sentinel) {
 		t.Fatalf("ignored delete removed the local file: %q", got)
 	}
+	if _, found, err := st.GetFile(path); err != nil || found {
+		t.Fatalf("ignored delete changed the store: found=%v err=%v", found, err)
+	}
+	pending, err = st.Pending()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 0 {
+		t.Fatalf("ignored delete created pending events: %#v", pending)
+	}
+	acks = ft.find("SYNC_ACK", "")
+	if len(acks) != 2 || acks[1]["ack_msg_id"] != del["msg_id"] {
+		t.Fatalf("ignored delete was not ACKed: %#v", acks)
+	}
 }
 
 func TestManifestSkipsIgnoredTombstones(t *testing.T) {

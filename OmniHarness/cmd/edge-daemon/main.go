@@ -73,11 +73,17 @@ func run(args []string, getenv func(string) string) error {
 	// current debounce window before Run returns, so the channel is closed only
 	// after that flush.
 	events := make(chan watcher.Event, 256)
+	var loop *syncloop.Loop
 	w, err := watcher.New(
 		cfg.LocalDir,
 		time.Duration(cfg.DebounceMS)*time.Millisecond,
 		nil,
 		func(event watcher.Event) { events <- event },
+		watcher.WithNeedsFullReconcile(func() {
+			if loop != nil {
+				loop.RequestReconcile()
+			}
+		}),
 	)
 	if err != nil {
 		return fmt.Errorf("start watcher: %w", err)
@@ -89,7 +95,7 @@ func run(args []string, getenv func(string) string) error {
 		WorkspaceID: cfg.WorkspaceID,
 		DeviceID:    "local",
 	}
-	loop, err := syncloop.New(syncloop.Config{
+	loop, err = syncloop.New(syncloop.Config{
 		WorkspaceID: cfg.WorkspaceID,
 		DeviceID:    "local",
 		LocalDir:    cfg.LocalDir,
@@ -121,6 +127,26 @@ func run(args []string, getenv func(string) string) error {
 		defer close(eventDone)
 		for event := range events {
 			loop.HandleEvent(event)
+			if len(events) == 0 {
+				loop.MaybeReconcile()
+			}
+		}
+	}()
+
+	// An overflow can fire with no queued event to piggyback on; poll while the
+	// channel is drained so the reconcile HELLO is not starved.
+	go func() {
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if len(events) == 0 {
+					loop.MaybeReconcile()
+				}
+			}
 		}
 	}()
 

@@ -47,6 +47,7 @@ type Store interface {
 	Pending() ([]store.Event, error)
 	GetFile(string) (store.FileState, bool, error)
 	MarkAck(eventID string, revision uint64, sha string) error
+	DropEvent(eventID string) error
 	GetMeta() (store.Meta, error)
 	PutMeta(store.Meta) error
 	PutConflict(store.Conflict) error
@@ -95,9 +96,10 @@ type chunkBuffer struct {
 type Loop struct {
 	cfg Config
 
-	mu    sync.Mutex
-	exact map[string]time.Time // path + NUL + sha -> expiry
-	sent  map[string]*tracked
+	mu               sync.Mutex
+	exact            map[string]time.Time // path + NUL + sha -> expiry
+	sent             map[string]*tracked
+	reconcilePending bool
 
 	chunkMu sync.Mutex
 	chunks  map[string]*chunkBuffer
@@ -358,6 +360,7 @@ func (l *Loop) handleError(msg map[string]any) {
 	retryable, _ := msg["retryable"].(bool)
 	ackID := stringField(msg, "ack_msg_id")
 	eventID := stringField(msg, "event_id")
+	now := time.Now()
 
 	l.mu.Lock()
 	if ackID != "" {
@@ -366,7 +369,23 @@ func (l *Loop) handleError(msg map[string]any) {
 		}
 	}
 	storeBacked := false
-	if !retryable && eventID != "" {
+	if retryable {
+		// Transient failures must keep the frames tracked so the ACK-timeout
+		// loop retries them.  Chunk uploads have several msg_ids per event.
+		for _, entry := range l.sent {
+			if eventID != "" && entry.eventID != eventID {
+				continue
+			}
+			if ackID != "" && eventID == "" && entry != l.sent[ackID] {
+				continue
+			}
+			entry.deadline = now.Add(l.cfg.AckTimeout)
+		}
+		l.mu.Unlock()
+		l.cfg.Logger.Printf("syncloop: retryable cloud error %s: %s", code, message)
+		return
+	}
+	if eventID != "" {
 		// A chunked upload has many msg_ids sharing one event_id. A permanent
 		// rejection of any frame must clear every sibling, or the rest keep
 		// resending forever.
@@ -387,23 +406,72 @@ func (l *Loop) handleError(msg map[string]any) {
 	}
 	l.mu.Unlock()
 
-	if !retryable {
-		if eventID != "" {
-			l.chunkMu.Lock()
-			delete(l.chunks, eventID)
-			l.chunkMu.Unlock()
-		}
-		if storeBacked && eventID != "" {
-			// Clearing the pending event leaves the next HELLO/RECONCILE to
-			// resolve the path; the empty base makes both sides look changed
-			// rather than silently synced.
-			if err := l.cfg.Store.MarkAck(eventID, 0, ""); err != nil &&
-				!errors.Is(err, store.ErrUnknownEvent) {
-				l.cfg.Logger.Printf("syncloop: clear rejected event %s: %v", eventID, err)
-			}
+	if eventID != "" {
+		l.chunkMu.Lock()
+		delete(l.chunks, eventID)
+		l.chunkMu.Unlock()
+	}
+	if storeBacked && eventID != "" {
+		// Drop the pending event without touching last_synced_sha256: the
+		// event was not applied, and a reconcile must compare against the
+		// trusted base.  A sync_conflict explicitly requests that reconcile.
+		if err := l.cfg.Store.DropEvent(eventID); err != nil &&
+			!errors.Is(err, store.ErrUnknownEvent) {
+			l.cfg.Logger.Printf("syncloop: drop rejected event %s: %v", eventID, err)
 		}
 	}
+	if code == "sync_conflict" {
+		l.RequestReconcile()
+	}
 	l.cfg.Logger.Printf("syncloop: cloud error %s: %s", code, message)
+}
+
+// RequestReconcile persists the full-reconcile flag and schedules a fresh HELLO
+// after the watcher batch currently being drained. MaybeReconcile sends it.
+func (l *Loop) RequestReconcile() {
+	meta, err := l.cfg.Store.GetMeta()
+	if err != nil {
+		l.cfg.Logger.Printf("syncloop: read meta for reconcile: %v", err)
+		return
+	}
+	if !meta.NeedsFullReconcile {
+		meta.NeedsFullReconcile = true
+		if err := l.cfg.Store.PutMeta(meta); err != nil {
+			l.cfg.Logger.Printf("syncloop: persist needs_full_reconcile: %v", err)
+		}
+	}
+	l.mu.Lock()
+	l.reconcilePending = true
+	l.mu.Unlock()
+}
+
+// MaybeReconcile sends HELLO when a reconcile was requested and the watcher
+// batch has drained. It is a no-op otherwise.
+func (l *Loop) MaybeReconcile() {
+	l.mu.Lock()
+	pending := l.reconcilePending
+	l.mu.Unlock()
+	if !pending {
+		return
+	}
+	hello, err := l.Hello()
+	if err != nil {
+		l.cfg.Logger.Printf("syncloop: build reconcile HELLO: %v", err)
+		return
+	}
+	msgID, err := newUUID()
+	if err != nil {
+		return
+	}
+	hello["msg_id"] = msgID
+	hello["operation"] = "HELLO"
+	if err := l.cfg.Transport.Send(hello); err != nil {
+		l.cfg.Logger.Printf("syncloop: send reconcile HELLO: %v", err)
+		return
+	}
+	l.mu.Lock()
+	l.reconcilePending = false
+	l.mu.Unlock()
 }
 
 func (l *Loop) resendExpired() {
@@ -595,11 +663,15 @@ func (l *Loop) handleReconcile(msg map[string]any) {
 	meta, _ := l.cfg.Store.GetMeta()
 	if revision := asUint(msg["revision"]); revision > meta.LastServerRevision {
 		meta.LastServerRevision = revision
-		meta.NeedsFullReconcile = false
-		if err := l.cfg.Store.PutMeta(meta); err != nil {
-			l.cfg.Logger.Printf("syncloop: update reconcile meta: %v", err)
-		}
 	}
+	// A successful RECONCILE is the only place the full-reconcile flag clears.
+	meta.NeedsFullReconcile = false
+	if err := l.cfg.Store.PutMeta(meta); err != nil {
+		l.cfg.Logger.Printf("syncloop: update reconcile meta: %v", err)
+	}
+	l.mu.Lock()
+	l.reconcilePending = false
+	l.mu.Unlock()
 
 	for _, path := range plan.ToUpload {
 		entry := local.Entries[path]
@@ -716,6 +788,14 @@ func (l *Loop) ensureEvent(path, sha string) string {
 
 // --- inbound ----------------------------------------------------------------
 
+func (l *Loop) trustedBase(path string) (string, bool) {
+	state, found, err := l.cfg.Store.GetFile(path)
+	if err != nil || !found || state.LastSyncedSHA256 == "" {
+		return "", false
+	}
+	return state.LastSyncedSHA256, true
+}
+
 func (l *Loop) handleInboundUpsert(msg map[string]any) {
 	path, err := validateRelPath(stringField(msg, "path"))
 	if err != nil {
@@ -773,20 +853,32 @@ func (l *Loop) handleInboundUpsert(msg map[string]any) {
 		base = *chunkBase
 		hasBase = base != ""
 	}
+	if !hasBase {
+		base, hasBase = l.trustedBase(path)
+	}
 	conflictInfo, hasConflict := parseConflict(msg["conflict"])
 	if hasConflict && conflictInfo.Path != path {
 		l.cfg.Logger.Printf("syncloop: conflict path %q does not match envelope %q", conflictInfo.Path, path)
 		return
 	}
-	if !hasConflict && hasBase && base != current && sha != current {
-		conflictInfo = conflictRecord(path, current, sha, base)
-		hasConflict = true
+	if !hasConflict {
+		switch {
+		case hasBase && base != current && sha != current:
+			conflictInfo = conflictRecord(path, current, sha, base)
+			hasConflict = true
+		case !hasBase && current != "" && current != sha:
+			// No trustworthy base and an existing local file: create-only would
+			// lose local content, so preserve it as a conflict.
+			conflictInfo = conflictRecord(path, current, sha, "")
+			hasConflict = true
+		}
 	}
+	effective := conflictInfo
 	conflictPath := ""
+	materialised := false
 	if hasConflict {
-		var err error
-		conflictPath, err = l.materialiseInboundConflict(
-			path, conflictInfo, current, sha, stringField(msg, "event_id"),
+		effective, conflictPath, materialised, err = l.preserveInboundConflict(
+			path, current, sha, conflictInfo, stringField(msg, "event_id"),
 		)
 		if err != nil {
 			l.cfg.Logger.Printf("syncloop: inbound conflict %s: %v", path, err)
@@ -800,8 +892,8 @@ func (l *Loop) handleInboundUpsert(msg map[string]any) {
 	}
 	l.markSuppressed(path, sha)
 	l.recordInbound(msg, path, sha)
-	if hasConflict {
-		l.sendConflict(conflictInfo, msg, conflictPath)
+	if materialised {
+		l.sendConflict(effective, msg, conflictPath)
 	}
 	if len(pendingACKs) > 0 {
 		for _, ackMsgID := range pendingACKs {
@@ -825,20 +917,32 @@ func (l *Loop) handleInboundDelete(msg map[string]any) {
 	current, exists := l.currentHash(path)
 	base, hasBase := msg["base_sha256"].(string)
 	hasBase = hasBase && base != ""
+	if !hasBase {
+		base, hasBase = l.trustedBase(path)
+	}
 	conflictInfo, hasConflict := parseConflict(msg["conflict"])
 	if hasConflict && conflictInfo.Path != path {
 		l.cfg.Logger.Printf("syncloop: conflict path %q does not match envelope %q", conflictInfo.Path, path)
 		return
 	}
-	if !hasConflict && hasBase && exists && base != current {
-		conflictInfo = conflictRecord(path, current, "", base)
-		hasConflict = true
+	if !hasConflict {
+		switch {
+		case hasBase && exists && base != current:
+			conflictInfo = conflictRecord(path, current, "", base)
+			hasConflict = true
+		case !hasBase && exists:
+			// Absent base means absent-only DELETE. A local file exists, so the
+			// delete cannot be trusted; preserve it.
+			conflictInfo = conflictRecord(path, current, "", "")
+			hasConflict = true
+		}
 	}
+	effective := conflictInfo
 	conflictPath := ""
+	materialised := false
 	if hasConflict {
-		var err error
-		conflictPath, err = l.materialiseInboundConflict(
-			path, conflictInfo, current, "", stringField(msg, "event_id"),
+		effective, conflictPath, materialised, err = l.preserveInboundConflict(
+			path, current, "", conflictInfo, stringField(msg, "event_id"),
 		)
 		if err != nil {
 			l.cfg.Logger.Printf("syncloop: delete conflict %s: %v", path, err)
@@ -854,46 +958,57 @@ func (l *Loop) handleInboundDelete(msg map[string]any) {
 	}
 	l.markSuppressed(path, "")
 	l.recordInbound(msg, path, "")
-	if hasConflict {
-		l.sendConflict(conflictInfo, msg, conflictPath)
+	if materialised {
+		l.sendConflict(effective, msg, conflictPath)
 	}
 	l.sendAck(stringField(msg, "msg_id"), msg)
 }
 
-func (l *Loop) materialiseInboundConflict(
-	path string,
-	conflict reconciler.Conflict,
-	current, remoteSHA, eventID string,
-) (string, error) {
-	if current == "" || conflict.LocalSHA == "" || current != conflict.LocalSHA {
-		// The local version is already gone (an earlier delivery renamed it) or
-		// does not match the reported conflict; never rename the cloud bytes.
-		return "", nil
+// preserveInboundConflict materialises whatever local version currently exists
+// before the cloud version is written. A local edit after HELLO has a different
+// hash than the conflict metadata; it still gets a fresh .local.conflict rather
+// than being overwritten.
+func (l *Loop) preserveInboundConflict(
+	path, current, incomingSHA string,
+	declared reconciler.Conflict,
+	eventID string,
+) (reconciler.Conflict, string, bool, error) {
+	if current == "" || (incomingSHA != "" && current == incomingSHA) {
+		return declared, "", false, nil
 	}
-	renamed, err := reconciler.ApplyConflict(l.cfg.LocalDir, conflict)
+	effective := declared
+	if declared.LocalSHA != current {
+		effective = reconciler.Conflict{
+			Path:      path,
+			LocalSHA:  current,
+			RemoteSHA: incomingSHA,
+			BaseSHA:   declared.BaseSHA,
+		}
+	}
+	renamed, err := reconciler.ApplyConflict(l.cfg.LocalDir, effective)
 	if err != nil {
 		if errors.Is(err, reconciler.ErrLocalFileMissing) {
-			return "", nil
+			return effective, "", false, nil
 		}
-		return "", err
+		return effective, "", false, err
 	}
 	l.markSuppressed(path, "")
-	l.markSuppressed(renamed, conflict.LocalSHA)
+	l.markSuppressed(renamed, current)
 	if eventID == "" {
 		eventID, _ = newUUID()
 	}
 	record := store.Conflict{
 		EventID:           eventID,
 		Path:              path,
-		LocalSHA256:       conflict.LocalSHA,
-		RemoteSHA256:      remoteSHA,
-		BaseSHA256:        conflict.BaseSHA,
+		LocalSHA256:       effective.LocalSHA,
+		RemoteSHA256:      incomingSHA,
+		BaseSHA256:        effective.BaseSHA,
 		LocalConflictPath: renamed,
 	}
 	if err := l.cfg.Store.PutConflict(record); err != nil {
 		l.cfg.Logger.Printf("syncloop: record inbound conflict %s: %v", path, err)
 	}
-	return renamed, nil
+	return effective, renamed, true, nil
 }
 
 func (l *Loop) sendConflict(c reconciler.Conflict, inbound map[string]any, conflictPath string) {
@@ -1286,8 +1401,8 @@ func parseManifest(raw any) (reconciler.Manifest, error) {
 }
 
 func decodeFull(content map[string]any, expected string) ([]byte, error) {
-	encoded, _ := content["data_b64"].(string)
-	if encoded == "" {
+	encoded, ok := content["data_b64"].(string)
+	if !ok {
 		return nil, errors.New("full content requires data_b64")
 	}
 	data, err := base64.StdEncoding.DecodeString(encoded)

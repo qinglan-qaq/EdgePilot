@@ -289,3 +289,44 @@ func TestOpenFailsWhileDatabaseIsLocked(t *testing.T) {
 	}
 	defer reopened.Close()
 }
+
+func TestReplayedOlderAckDoesNotRegressLastSynced(t *testing.T) {
+	s := openStore(t)
+	base := "1111111111111111111111111111111111111111111111111111111111111111"
+	first := "2222222222222222222222222222222222222222222222222222222222222222"
+	second := "3333333333333333333333333333333333333333333333333333333333333333"
+	if err := s.Append(store.Event{EventID: "base", Path: "a.py", Op: "WRITE", SHA256: base}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkAck("base", 1, base); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(store.Event{EventID: "e1", Path: "a.py", Op: "WRITE", SHA256: first}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(store.Event{EventID: "e2", Path: "a.py", Op: "WRITE", SHA256: second}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkAck("e2", 2, second); err != nil {
+		t.Fatal(err)
+	}
+	// e1's ACK was lost; a replayed rev1 ACK must remove the pending event but
+	// must not regress the trusted base from e2.
+	if err := s.MarkAck("e1", 1, first); err != nil {
+		t.Fatal(err)
+	}
+	state, found, err := s.GetFile("a.py")
+	if err != nil || !found {
+		t.Fatalf("GetFile: %v found=%v", err, found)
+	}
+	if state.LastSyncedSHA256 != second {
+		t.Fatalf("last_synced = %s, want %s", state.LastSyncedSHA256, second)
+	}
+	if state.AckRevision != 2 {
+		t.Fatalf("ack revision = %d, want 2", state.AckRevision)
+	}
+	pending, err := s.Pending()
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("pending = %#v err=%v", pending, err)
+	}
+}

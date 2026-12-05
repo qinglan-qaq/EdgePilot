@@ -76,6 +76,7 @@ type Watcher struct {
 	debounce             time.Duration
 	emit                 func(Event)
 	rules                []ignoreRule
+	hardRules            []ignoreRule
 	rulesMu              sync.RWMutex
 	extraRules           []string
 	onNeedsFullReconcile func()
@@ -118,6 +119,7 @@ func New(root string, debounce time.Duration, ignoreRules []string, emit func(Ev
 		knownFiles:  make(map[string]struct{}),
 		watchedDirs: make(map[string]struct{}),
 	}
+	w.hardRules = loadHardRules()
 	w.setRules(w.loadRules(w.extraRules))
 	for _, opt := range opts {
 		opt(w)
@@ -559,8 +561,20 @@ type ignoreRule struct {
 	re     *regexp.Regexp
 }
 
+func loadHardRules() []ignoreRule {
+	rules := make([]ignoreRule, 0, len(builtinIgnoreRules))
+	for _, line := range builtinIgnoreRules {
+		if rule, ok := parseIgnoreRule(line); ok {
+			// Hard denies are evaluated after user rules and cannot be negated.
+			rule.negate = false
+			rules = append(rules, rule)
+		}
+	}
+	return rules
+}
+
 func (w *Watcher) loadRules(extra []string) []ignoreRule {
-	lines := append([]string{}, builtinIgnoreRules...)
+	var lines []string
 	for _, name := range []string{".gitignore", ".harnessignore"} {
 		data, err := os.ReadFile(filepath.Join(w.root, name))
 		if err != nil {
@@ -599,6 +613,11 @@ func (w *Watcher) ignored(rel string) bool {
 	w.rulesMu.RLock()
 	rules := w.rules
 	w.rulesMu.RUnlock()
+	for _, rule := range w.hardRules {
+		if rule.re.MatchString(rel) {
+			return true
+		}
+	}
 	ignored := false
 	for _, rule := range rules {
 		if rule.re.MatchString(rel) {

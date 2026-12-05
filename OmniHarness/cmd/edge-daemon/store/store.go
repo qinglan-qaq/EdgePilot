@@ -75,6 +75,7 @@ type Event struct {
 type FileState struct {
 	SHA256           string    `json:"sha256"`
 	LastSyncedSHA256 string    `json:"last_synced_sha256"`
+	AckRevision      uint64    `json:"ack_revision"`
 	Size             int64     `json:"size"`
 	Mode             uint32    `json:"mode"`
 	UpdatedAt        time.Time `json:"updated_at"`
@@ -264,7 +265,14 @@ func (s *Store) MarkAck(eventID string, revision uint64, sha string) error {
 			if err != nil {
 				return err
 			}
-			state.LastSyncedSHA256 = sha
+			// A replayed older ACK must not regress the trusted base.  Revision
+			// 0 is the explicit clear path (it is never an applied data ACK).
+			if revision == 0 || revision >= state.AckRevision {
+				state.LastSyncedSHA256 = sha
+				if revision > state.AckRevision {
+					state.AckRevision = revision
+				}
+			}
 			if err := writeFileState(files, event.Path, state); err != nil {
 				return err
 			}
@@ -285,6 +293,27 @@ func (s *Store) MarkAck(eventID string, revision uint64, sha string) error {
 			return putMetaTx(tx, meta)
 		}
 		return nil
+	})
+}
+
+// DropEvent removes a pending event without recording an ACK and without
+// touching the file's trusted last_synced_sha256. It is used when a permanent
+// cloud rejection must force a reconcile instead of pretending the event was
+// applied.
+func (s *Store) DropEvent(eventID string) error {
+	if eventID == "" {
+		return ErrUnknownEvent
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		events := tx.Bucket([]byte(bucketEvents))
+		seq, _, found, err := findPendingEvent(events, eventID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return ErrUnknownEvent
+		}
+		return events.Delete(seq)
 	})
 }
 
