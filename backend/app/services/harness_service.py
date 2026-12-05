@@ -485,6 +485,37 @@ class HarnessService:
         control_id = control_workspace_id(get_tenant_id(), workspace_id)
         return await self._call(self.client.get_checkpoints(control_id))
 
+    async def checkpoint(
+        self,
+        workspace_id: str,
+        step_id: str,
+        *,
+        user: Any = None,
+        ip: str | None = None,
+        user_agent: str | None = None,
+    ) -> Any:
+        self._enabled()
+        row = await self.repo.get_by_workspace_id(workspace_id)
+        if row is None:
+            raise NotFound("workspace_not_found")
+        control_id = control_workspace_id(get_tenant_id(), workspace_id)
+        data = await self._call(
+            self.client.create_checkpoint(control_id, step_id)
+        )
+        await self._audit(
+            "harness.checkpoint",
+            row,
+            detail={
+                "workspace_id": workspace_id,
+                "step_id": step_id,
+                "harness_run_id": row.harness_run_id,
+            },
+            user=user,
+            ip=ip,
+            user_agent=user_agent,
+        )
+        return data
+
     async def rollback(
         self,
         workspace_id: str,

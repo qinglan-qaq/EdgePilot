@@ -57,6 +57,14 @@ class ReplayRequest(BaseModel):
     llm_mode: Literal["live", "recorded"] = "recorded"
 
 
+class CheckpointRequest(BaseModel):
+    """Body of ``POST /api/v1/workspaces/{workspace_id}/checkpoints``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    step_id: str = Field(min_length=1, max_length=128)
+
+
 class RollbackRequest(BaseModel):
     """Body of ``POST /api/v1/workspaces/{workspace_id}/rollback``."""
 
@@ -94,6 +102,7 @@ class TraceView(BaseModel):
 
 __all__ = [
     "WORKSPACE_ID_PATTERN",
+    "CheckpointRequest",
     "CreateRunRequest",
     "ReplayRequest",
     "ResumeRequest",

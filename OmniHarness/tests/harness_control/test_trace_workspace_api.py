@@ -74,6 +74,7 @@ class FakeWorkspaceOps:
     def __init__(self) -> None:
         self.diff_calls: list[tuple] = []
         self.checkpoint_calls: list[str] = []
+        self.create_calls: list[tuple] = []
         self.rollback_calls: list[tuple] = []
 
     async def diff(self, workspace_id, from_hash, to_hash):
@@ -83,6 +84,10 @@ class FakeWorkspaceOps:
     async def checkpoints(self, workspace_id):
         self.checkpoint_calls.append(workspace_id)
         return [{"step_id": "step-1", "commit_hash": "abc"}]
+
+    async def create_checkpoint(self, workspace_id, step_id):
+        self.create_calls.append((workspace_id, step_id))
+        return {"step_id": step_id, "commit_hash": "def"}
 
     async def rollback(self, workspace_id, step_id):
         self.rollback_calls.append((workspace_id, step_id))
@@ -381,6 +386,16 @@ async def test_diff_checkpoints_and_rollback_forward(
         checkpoints = await client.get(
             "/api/v1/workspaces/demo-ws/checkpoints", headers=AUTH
         )
+        checkpoint = await client.post(
+            "/api/v1/workspaces/demo-ws/checkpoints",
+            headers=AUTH,
+            json={"step_id": "step-2"},
+        )
+        bad_checkpoint = await client.post(
+            "/api/v1/workspaces/demo-ws/checkpoints",
+            headers=AUTH,
+            json={"step_id": "step-2", "extra": True},
+        )
         rollback = await client.post(
             "/api/v1/workspaces/demo-ws/rollback",
             headers=AUTH,
@@ -401,6 +416,13 @@ async def test_diff_checkpoints_and_rollback_forward(
         "checkpoints": [{"step_id": "step-1", "commit_hash": "abc"}]
     }
     assert ops.checkpoint_calls == ["demo-ws"]
+
+    assert checkpoint.status_code == 200
+    assert checkpoint.json() == {"step_id": "step-2", "commit_hash": "def"}
+    assert ops.create_calls == [("demo-ws", "step-2")]
+
+    assert bad_checkpoint.status_code == 422
+    assert bad_checkpoint.json()["code"] == "invalid_argument"
 
     assert rollback.status_code == 200
     assert rollback.json() == {"rolled_back": True, "commit_hash": "abc"}

@@ -11,7 +11,15 @@ import json
 import re
 from typing import Any
 
-NODE_TYPES = ("start", "agent", "tool", "condition", "approval", "end")
+NODE_TYPES = (
+    "start",
+    "agent",
+    "tool",
+    "condition",
+    "approval",
+    "harness_task",
+    "end",
+)
 ROLES = ("viewer", "operator", "admin")
 
 # 节点 id 必须是合法标识符，便于表达式 ``$<node_id>.output`` 无歧义引用。

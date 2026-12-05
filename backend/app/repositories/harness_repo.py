@@ -33,6 +33,18 @@ class HarnessRepo(BaseRepository[HarnessRun]):
             )
         )
 
+    async def get_by_workflow_run_id(
+        self, workflow_run_id: int
+    ) -> HarnessRun | None:
+        """租户内按工作流运行查最近关联的 Harness 运行。"""
+        return await self.session.scalar(
+            self.select(
+                self.model.workflow_run_id == workflow_run_id
+            ).order_by(
+                self.model.created_at.desc(), self.model.id.desc()
+            )
+        )
+
     async def workspace_owned_by_other_tenant(
         self, workspace_id: str
     ) -> bool:

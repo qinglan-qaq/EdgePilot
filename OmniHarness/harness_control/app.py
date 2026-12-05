@@ -21,6 +21,7 @@ from runtime.barge_in import InterruptRequest
 from runtime.models import HarnessError
 
 from .models import (
+    CheckpointRequest,
     CreateRunRequest,
     ReplayRequest,
     ResumeRequest,
@@ -206,6 +207,15 @@ def create_app(
         if isinstance(data, dict):
             return data
         return {"checkpoints": data}
+
+    @application.post(
+        "/api/v1/workspaces/{workspace_id}/checkpoints",
+        dependencies=[Depends(require_auth)],
+    )
+    async def create_checkpoint(
+        workspace_id: str, body: CheckpointRequest
+    ) -> Any:
+        return await service.checkpoint(workspace_id, body.step_id)
 
     @application.post(
         "/api/v1/workspaces/{workspace_id}/rollback",

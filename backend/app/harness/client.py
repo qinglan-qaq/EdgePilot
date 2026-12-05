@@ -151,6 +151,15 @@ class HarnessControlClient:
             "GET", f"/api/v1/workspaces/{workspace_id}/checkpoints"
         )
 
+    async def create_checkpoint(
+        self, workspace_id: str, step_id: str
+    ) -> Any:
+        return await self._request(
+            "POST",
+            f"/api/v1/workspaces/{workspace_id}/checkpoints",
+            json={"step_id": step_id},
+        )
+
     async def rollback(self, workspace_id: str, step_id: str) -> Any:
         return await self._request(
             "POST",

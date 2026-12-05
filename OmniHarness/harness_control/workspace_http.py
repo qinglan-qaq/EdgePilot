@@ -326,6 +326,11 @@ class EngineWorkspaceOps:
     ) -> list[dict[str, Any]]:
         return await self._workspace(workspace_id).list_checkpoints()
 
+    async def create_checkpoint(
+        self, workspace_id: str, step_id: str
+    ) -> dict[str, Any]:
+        return await self._workspace(workspace_id).create_checkpoint(step_id)
+
     async def rollback(
         self, workspace_id: str, step_id: str
     ) -> dict[str, Any]:

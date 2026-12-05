@@ -142,6 +142,34 @@ async def test_engine_workspace_maps_plain_5xx_to_retryable_error() -> None:
 
 
 @pytest.mark.asyncio
+async def test_engine_workspace_ops_create_checkpoint_posts_step_id() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(
+            200, json={"step_id": "step-2", "commit_hash": "def"}
+        )
+
+    ops = EngineWorkspaceOps(
+        BASE, "t", transport=httpx.MockTransport(handler)
+    )
+
+    result = await ops.create_checkpoint("ws", "step-2")
+
+    assert result == {"step_id": "step-2", "commit_hash": "def"}
+    assert seen[0].method == "POST"
+    assert (
+        seen[0].url.path
+        == "/internal/v1/workspaces/ws/checkpoints"
+    )
+    assert json.loads(seen[0].content) == {
+        "step_id": "step-2",
+        "metadata": {},
+    }
+
+
+@pytest.mark.asyncio
 async def test_engine_sandbox_lazy_create_exec_kill_and_stop() -> None:
     creates: list[dict] = []
     execs: list[dict] = []

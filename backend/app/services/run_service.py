@@ -373,7 +373,8 @@ class RunService:
         关键节点：
             1. 先锁运行行、再锁等待节点行，串行化并发审批；
             2. 当前角色必须显式出现在节点 ``approvers`` 中，管理员不隐式通过；
-            3. 批准后以 ``resume_node_id`` 重新入队，拒绝则收口整个运行。
+            3. 批准后以 ``resume_node_id`` 重新入队，拒绝则先回滚关联 Harness
+               run（失败即 409），再收口整个运行。
 
         Args:
             run_id: 运行主键，必须在当前租户内。
@@ -432,6 +433,17 @@ class RunService:
         if not isinstance(approvers, list) or role not in approvers:
             # 管理员不是隐式审批人：必须显式出现在 approvers 里。
             raise Forbidden("当前角色无权审批该节点")
+
+        # 拒绝前先回滚关联 Harness run；失败抛 Conflict 且不写任何审批状态，
+        # 运行保持 waiting_approval，允许修复后重试。
+        if not approve:
+            from app.harness.approval import (
+                rollback_harness_for_workflow_run,
+            )
+
+            await rollback_harness_for_workflow_run(
+                self.session, run, node.node_id
+            )
 
         now = datetime.now(timezone.utc)
         decided = dict(approval)

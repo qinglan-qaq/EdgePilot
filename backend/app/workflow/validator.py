@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import heapq
+import re
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -35,6 +36,7 @@ from app.workflow.expression import ExpressionError, compile_expression
 MAX_TIMEOUT_MS = 86_400_000
 
 _SCALAR_TYPES = (str, int, float, bool, type(None))
+_HARNESS_WORKSPACE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
 
 @dataclass
@@ -606,7 +608,47 @@ def _validate_node_semantics(
                     node_id,
                 )
 
-        if node_type in ("agent", "tool"):
+        elif node_type == "harness_task":
+            task = node.get("task")
+            if not isinstance(task, dict) or not task:
+                report.add_error(
+                    "invalid_harness_task_node",
+                    f"harness_task 节点 {node_id} 必须包含非空 task 对象",
+                    node_id,
+                )
+            workspace_id = node.get("workspace_id")
+            if (
+                not isinstance(workspace_id, str)
+                or _HARNESS_WORKSPACE_ID_RE.fullmatch(workspace_id) is None
+            ):
+                report.add_error(
+                    "invalid_harness_task_node",
+                    f"harness_task 节点 {node_id} 的 workspace_id 必须匹配 "
+                    f"^[a-zA-Z0-9_-]{{1,64}}$",
+                    node_id,
+                )
+            tools = node.get("tools")
+            if tools is not None and (
+                not isinstance(tools, list)
+                or not all(
+                    isinstance(item, str) and item.strip()
+                    for item in tools
+                )
+            ):
+                report.add_error(
+                    "invalid_harness_task_node",
+                    f"harness_task 节点 {node_id} 的 tools 必须是非空字符串列表",
+                    node_id,
+                )
+            config = node.get("config")
+            if config is not None and not isinstance(config, dict):
+                report.add_error(
+                    "invalid_harness_task_node",
+                    f"harness_task 节点 {node_id} 的 config 必须是对象",
+                    node_id,
+                )
+
+        if node_type in ("agent", "tool", "harness_task"):
             _validate_input_map(report, node_id, node)
 
 
@@ -657,7 +699,7 @@ def _iter_node_expressions(node: dict[str, Any]) -> Iterator[tuple[str, str]]:
         expression = node.get("expression")
         if isinstance(expression, str):
             yield expression, "expression"
-    elif node_type in ("agent", "tool"):
+    elif node_type in ("agent", "tool", "harness_task"):
         input_map = node.get("input_map")
         if isinstance(input_map, dict):
             for key, value in input_map.items():

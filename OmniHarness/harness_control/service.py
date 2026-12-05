@@ -217,6 +217,13 @@ class HarnessControlService:
         result = await self._resolve(ops.checkpoints(workspace_id))
         return self._jsonable(result)
 
+    async def checkpoint(self, workspace_id: str, step_id: str) -> Any:
+        ops = self._require_workspace_ops()
+        result = await self._resolve(
+            ops.create_checkpoint(workspace_id, step_id)
+        )
+        return self._jsonable(result)
+
     async def rollback(self, workspace_id: str, step_id: str) -> Any:
         ops = self._require_workspace_ops()
         result = await self._resolve(ops.rollback(workspace_id, step_id))
