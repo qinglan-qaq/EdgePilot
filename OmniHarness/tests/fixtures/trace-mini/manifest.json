@@ -1,0 +1,12 @@
+{
+  "trace_id": "trace-mini",
+  "run_id": "fixture-run",
+  "workspace_id": "fixture-workspace",
+  "initial_commit": "fixture-base",
+  "final_commit": "fixture-final",
+  "start_time": "2026-01-01T00:00:00+00:00",
+  "end_time": "2026-01-01T00:00:05+00:00",
+  "status": "COMPLETED",
+  "omni_version": "0.1.0",
+  "redaction": "default"
+}

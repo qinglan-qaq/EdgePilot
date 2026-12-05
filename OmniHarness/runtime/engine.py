@@ -19,6 +19,7 @@ module importing them.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
@@ -144,6 +145,13 @@ def _canonical_json(value: Any) -> str:
         separators=(",", ":"),
         default=str,
     )
+
+
+def _args_hash(args: Any) -> str:
+    """Stable replay key for tool arguments (spec §9.3)."""
+    return hashlib.sha256(
+        _canonical_json(args if args is not None else {}).encode("utf-8")
+    ).hexdigest()
 
 
 def _estimate_tokens(messages: list[dict]) -> int:
@@ -277,6 +285,8 @@ class HarnessRuntime:
         # interrupt on such a run must be consumed before a second interrupt can
         # apply; a seeded/suspended run without a loop does not wait.
         self._active_loops: set[str] = set()
+        # Trace-global executed-tool ordinal per trace (spec §9.3 replay key).
+        self._tool_call_seqs: dict[str, int] = {}
 
     # -- public API --------------------------------------------------------
 
@@ -1379,7 +1389,7 @@ class HarnessRuntime:
                     "step_id": llm_step_id,
                     "message_count": len(messages),
                 },
-            ):
+            ) as llm_span:
                 response = await self._call_tracked(
                     run_id,
                     "llm",
@@ -1392,6 +1402,8 @@ class HarnessRuntime:
                         step_id=llm_step_id,
                     ),
                 )
+                if response is not _CALL_INTERRUPTED:
+                    self._annotate_llm_span(llm_span, response)
             if response is _CALL_INTERRUPTED:
                 suspend, restart = await self._resume_after_interrupt(
                     run_id, run, step_index
@@ -1597,7 +1609,9 @@ class HarnessRuntime:
                         "tool": call["name"],
                         "arguments": call["arguments"],
                     },
-                ):
+                ) as tool_span:
+                    tool_call_seq = self._next_tool_call_seq(trace_id)
+                    commit_before = await self._workspace_head()
                     result = await self._call_tracked(
                         run_id,
                         "tool",
@@ -1607,6 +1621,16 @@ class HarnessRuntime:
                         ),
                         tool=call["name"],
                     )
+                    if result is not _CALL_INTERRUPTED:
+                        commit_after = await self._workspace_head()
+                        self._annotate_tool_span(
+                            tool_span,
+                            call,
+                            result,
+                            tool_call_seq=tool_call_seq,
+                            commit_before=commit_before,
+                            commit_after=commit_after,
+                        )
                 if result is _CALL_INTERRUPTED:
                     suspend, restart = await self._resume_after_interrupt(
                         run_id, run, step_index
@@ -3180,6 +3204,83 @@ class HarnessRuntime:
         if inspect.isawaitable(value):
             return await value
         return value
+
+    # -- trace annotation (spec §9.1/§9.3) --------------------------------
+
+    def _next_tool_call_seq(self, trace_id: str) -> int:
+        """Return the 1-based trace-global executed-tool ordinal."""
+        seq = self._tool_call_seqs.get(trace_id, 0) + 1
+        self._tool_call_seqs[trace_id] = seq
+        return seq
+
+    async def _workspace_head(self) -> str | None:
+        """Best-effort HEAD lookup; annotation must never fail the run."""
+        head = getattr(self.workspace, "current_head", None)
+        if not callable(head):
+            return None
+        try:
+            value = await self._call(head)
+        except Exception as exc:
+            logger.warning(
+                "trace annotation: workspace.current_head failed: %s", exc
+            )
+            return None
+        return value if isinstance(value, str) and value else None
+
+    def _annotate_llm_span(self, handle, response: LLMResponse) -> None:
+        """Attach the recorded response to an LLM_CALL span (never raises)."""
+        if handle is None:
+            return
+        try:
+            handle.output = _json_safe(
+                {
+                    "content": response.content,
+                    "tool_calls": response.tool_calls,
+                    "usage": response.usage,
+                    "model": response.model,
+                    "raw": response.raw,
+                }
+            )
+            handle.token_usage = _json_safe(dict(response.usage or {}))
+        except Exception as exc:
+            logger.warning(
+                "trace annotation: llm span output failed: %s", exc
+            )
+
+    def _annotate_tool_span(
+        self,
+        handle,
+        call: dict,
+        result: Any,
+        *,
+        tool_call_seq: int,
+        commit_before: str | None,
+        commit_after: str | None,
+    ) -> None:
+        """Attach the tool identity/output/commits to a TOOL_EXEC span."""
+        if handle is None:
+            return
+        try:
+            if isinstance(result, ToolResult):
+                output = _json_safe(result.model_dump(mode="json"))
+            else:
+                output = _json_safe(result)
+            attributes = dict(getattr(handle, "attributes", None) or {})
+            attributes.update(
+                {
+                    "step_id": call.get("id"),
+                    "tool_call_seq": tool_call_seq,
+                    "args_hash": _args_hash(call.get("arguments")),
+                }
+            )
+            handle.attributes = attributes
+            handle.output = output
+            handle.workspace_commit_before = commit_before
+            handle.workspace_commit_after = commit_after
+        except Exception as exc:
+            logger.warning(
+                "trace annotation: tool span output failed: %s", exc
+            )
 
     @asynccontextmanager
     async def _span(

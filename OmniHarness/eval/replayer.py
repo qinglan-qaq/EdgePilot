@@ -1,0 +1,535 @@
+"""Offline trajectory replay (spec §9.3).
+
+``DETERMINISTIC_MOCK`` re-runs the real runtime against the recorded trace:
+
+* tool calls are served from a recorded index keyed by
+  ``(tool_call_seq, tool_name, args_hash)``; a miss raises
+  ``HarnessError("replay_tool_output_missing")`` and never fabricates output;
+* the workspace is restored to ``manifest.initial_commit`` through the real
+  ``snapshotter_factory`` before the run;
+* LLM calls are replayed from the recorded ``LLM_CALL`` spans in order
+  (``llm_mode="recorded"``) or delegated to ``llm_factory`` (``"live"``);
+* the final state, final output, tool sequence and token total are compared
+  against the trace.  Wall-clock fields are never compared.
+
+``SANDBOX_LIVE`` belongs to Phase 4 Task 4 and raises a typed
+``replay_mode_not_implemented`` error for now instead of silently degrading to
+the mock path.
+
+Runtime factory contract::
+
+    runtime_factory(*, tools, llm, workspace=None) -> HarnessRuntime
+
+The replayer always passes keyword arguments.  In mock mode ``workspace`` is
+the restored real snapshotter so the runtime's ``current_head`` /
+checkpoint seam keeps working; a factory that ignores it must still accept the
+keyword.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import inspect
+import json
+import logging
+import time
+from enum import Enum
+from pathlib import Path
+from typing import Any, Callable, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from runtime.models import HarnessError, LLMResponse, ToolResult
+
+from .models import SpanRecord
+
+logger = logging.getLogger(__name__)
+
+_COST_KEYS = ("cost", "total_cost", "cost_usd")
+
+
+class ReplayMode(str, Enum):
+    DETERMINISTIC_MOCK = "DETERMINISTIC_MOCK"
+    SANDBOX_LIVE = "SANDBOX_LIVE"
+
+
+class ReplayResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    trace_id: str
+    mode: ReplayMode
+    status: Literal["ok", "mismatch", "error"]
+    final_state: str
+    final_workspace_commit: str | None = None
+    tool_calls: int = 0
+    tool_errors: int = 0
+    total_tokens: int = 0
+    total_cost: float | None = None
+    duration_ms: int = 0
+    recovery_ms: int = 0
+    mismatches: list[dict] = Field(default_factory=list)
+
+
+class _TraceManifest(BaseModel):
+    """§9.1 manifest fields needed for replay; extra keys are tolerated."""
+
+    model_config = ConfigDict(extra="allow")
+
+    trace_id: str
+    run_id: str | None = None
+    workspace_id: str
+    initial_commit: str
+    final_commit: str | None = None
+    status: str = "COMPLETED"
+
+
+def _canonical_args(args: Any) -> str:
+    return json.dumps(
+        args if args is not None else {},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+
+
+def _args_hash(args: Any) -> str:
+    return hashlib.sha256(_canonical_args(args).encode("utf-8")).hexdigest()
+
+
+def _usage_total(usage: Any) -> int:
+    if not isinstance(usage, dict):
+        return 0
+    total = usage.get("total_tokens")
+    if total is None:
+        total = int(usage.get("input_tokens") or 0) + int(
+            usage.get("output_tokens") or 0
+        )
+    return int(total or 0)
+
+
+def _usage_cost(usage: Any) -> float | None:
+    if not isinstance(usage, dict):
+        return None
+    for key in _COST_KEYS:
+        value = usage.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+    return None
+
+
+async def _invoke(fn: Callable[..., Any], *args: Any) -> Any:
+    """Call a sync or async seam without knowing which one it is."""
+    if inspect.iscoroutinefunction(fn):
+        return await fn(*args)
+    value = fn(*args)
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
+def _load_trace(
+    trace_root: Path, trace_id: str
+) -> tuple[_TraceManifest, list[SpanRecord]]:
+    directory = trace_root / trace_id
+    try:
+        raw_manifest = json.loads(
+            (directory / "manifest.json").read_text(encoding="utf-8")
+        )
+    except FileNotFoundError as exc:
+        raise HarnessError(
+            "replay_manifest_missing",
+            f"trace {trace_id} has no manifest.json",
+        ) from exc
+    except (OSError, json.JSONDecodeError) as exc:
+        raise HarnessError(
+            "replay_manifest_invalid",
+            f"trace {trace_id} manifest is unreadable: {exc}",
+        ) from exc
+    try:
+        manifest = _TraceManifest.model_validate(raw_manifest)
+    except ValidationError as exc:
+        raise HarnessError(
+            "replay_manifest_invalid",
+            f"trace {trace_id} manifest failed validation",
+            detail={"errors": exc.errors()},
+        ) from exc
+    if manifest.trace_id != trace_id:
+        raise HarnessError(
+            "replay_manifest_invalid",
+            f"manifest trace_id {manifest.trace_id!r} != {trace_id!r}",
+        )
+
+    try:
+        text = (directory / "spans.jsonl").read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise HarnessError(
+            "replay_spans_missing",
+            f"trace {trace_id} has no spans.jsonl",
+        ) from exc
+    spans: list[SpanRecord] = []
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            span = SpanRecord.model_validate(json.loads(line))
+        except (json.JSONDecodeError, ValidationError) as exc:
+            raise HarnessError(
+                "replay_span_invalid",
+                f"trace {trace_id} spans.jsonl line {line_number} is invalid",
+                detail={"line": line_number},
+            ) from exc
+        if span.trace_id != trace_id:
+            raise HarnessError(
+                "replay_span_invalid",
+                f"span {span.span_id} belongs to {span.trace_id!r}",
+                detail={"line": line_number},
+            )
+        spans.append(span)
+    return manifest, spans
+
+
+def _tool_index(
+    spans: list[SpanRecord],
+) -> dict[tuple[int, str, str], dict]:
+    index: dict[tuple[int, str, str], dict] = {}
+    for span in spans:
+        if span.type != "TOOL_EXEC":
+            continue
+        attributes = span.attributes or {}
+        seq = attributes.get("tool_call_seq")
+        digest = attributes.get("args_hash")
+        if not isinstance(seq, int) or isinstance(seq, bool):
+            raise HarnessError(
+                "replay_span_invalid",
+                f"TOOL_EXEC span {span.span_id} has no integer tool_call_seq",
+            )
+        if not isinstance(digest, str) or not digest:
+            raise HarnessError(
+                "replay_span_invalid",
+                f"TOOL_EXEC span {span.span_id} has no args_hash",
+            )
+        key = (seq, span.name, digest)
+        if key in index:
+            raise HarnessError(
+                "replay_trace_invalid",
+                f"duplicate recorded tool output for {key}",
+            )
+        if span.output is None:
+            raise HarnessError(
+                "replay_trace_invalid",
+                f"TOOL_EXEC span {span.span_id} has no output",
+            )
+        index[key] = span.output
+    return index
+
+
+def _recorded_llm_responses(spans: list[SpanRecord]) -> list[LLMResponse]:
+    responses: list[LLMResponse] = []
+    for span in spans:
+        if span.type != "LLM_CALL":
+            continue
+        output = span.output or {}
+        usage = output.get("usage")
+        responses.append(
+            LLMResponse(
+                content=output.get("content"),
+                tool_calls=list(output.get("tool_calls") or []),
+                usage=dict(usage) if isinstance(usage, dict) else {},
+                model=str(output.get("model") or ""),
+                raw=output.get("raw") if isinstance(output.get("raw"), dict) else None,
+            )
+        )
+    return responses
+
+
+def _recorded_tokens(spans: list[SpanRecord]) -> int:
+    total = 0
+    for span in spans:
+        if span.type != "LLM_CALL":
+            continue
+        usage = span.token_usage
+        if not isinstance(usage, dict):
+            usage = (span.output or {}).get("usage")
+        total += _usage_total(usage)
+    return total
+
+
+def _recorded_cost(spans: list[SpanRecord]) -> float | None:
+    costs: list[float] = []
+    for span in spans:
+        if span.type != "LLM_CALL":
+            continue
+        usage = span.token_usage
+        if not isinstance(usage, dict):
+            usage = (span.output or {}).get("usage")
+        cost = _usage_cost(usage)
+        if cost is not None:
+            costs.append(cost)
+    return sum(costs) if costs else None
+
+
+def _recorded_final_output(spans: list[SpanRecord]) -> Any:
+    final: Any = None
+    for span in spans:
+        if span.type != "LLM_CALL":
+            continue
+        output = span.output or {}
+        if not output.get("tool_calls"):
+            final = output.get("content")
+    return final
+
+
+def _recorded_tool_sequence(
+    spans: list[SpanRecord],
+) -> list[tuple[int, str, str]]:
+    sequence: list[tuple[int, str, str]] = []
+    for span in spans:
+        if span.type != "TOOL_EXEC":
+            continue
+        attributes = span.attributes or {}
+        sequence.append(
+            (
+                attributes.get("tool_call_seq"),
+                span.name,
+                attributes.get("args_hash"),
+            )
+        )
+    sequence.sort(key=lambda item: item[0])
+    return sequence
+
+
+class RecordedTools:
+    """Proxy registry serving recorded TOOL_EXEC outputs by trace ordinal."""
+
+    def __init__(
+        self,
+        registry: Any,
+        index: dict[tuple[int, str, str], dict],
+    ) -> None:
+        self.registry = registry
+        self.index = index
+        self.seq = 0
+        # Public-observable replay sequence, compared against the trace.
+        self.calls: list[tuple[int, str, str]] = []
+        self.tool_errors = 0
+
+    async def list_tools(self, agent_tools=None):
+        lister = getattr(self.registry, "list_tools", None)
+        if not callable(lister):
+            return []
+        return list(await _invoke(lister, agent_tools) or [])
+
+    async def execute(self, name: str, args: dict, ctx):
+        self.seq += 1
+        key = (self.seq, name, _args_hash(args))
+        recorded = self.index.get(key)
+        if recorded is None:
+            raise HarnessError(
+                "replay_tool_output_missing",
+                f"no recorded output for tool_call_seq={self.seq} "
+                f"name={name}",
+                detail={
+                    "tool_call_seq": self.seq,
+                    "tool_name": name,
+                    "args_hash": key[2],
+                },
+            )
+        # Never delegate to the base registry: replay must not repeat a side
+        # effect.  The recorded output is the only source of truth.
+        result = ToolResult.model_validate(recorded)
+        self.calls.append(key)
+        if not result.ok:
+            self.tool_errors += 1
+        return result
+
+
+class RecordedLLM:
+    """Replay recorded LLM_CALL responses in trace order."""
+
+    def __init__(self, responses: list[LLMResponse]) -> None:
+        self.responses = list(responses)
+        self.position = 0
+
+    async def complete(self, messages, tools, *, run_id: str, step_id: str):
+        if self.position >= len(self.responses):
+            raise HarnessError(
+                "replay_llm_output_missing",
+                f"no recorded LLM output for call {self.position + 1}",
+                detail={"step_id": step_id, "run_id": run_id},
+            )
+        response = self.responses[self.position]
+        self.position += 1
+        return response
+
+
+class TrajectoryReplayer:
+    def __init__(
+        self,
+        *,
+        trace_root: Path,
+        runtime_factory: Callable[..., Any],
+        tool_registry: Any,
+        sandbox_manager: Any,
+        snapshotter_factory: Callable[[str], Any],
+        llm_factory: Callable[[], Any],
+    ) -> None:
+        self.trace_root = Path(trace_root)
+        self.runtime_factory = runtime_factory
+        self.tool_registry = tool_registry
+        self.sandbox_manager = sandbox_manager
+        self.snapshotter_factory = snapshotter_factory
+        self.llm_factory = llm_factory
+
+    async def replay(
+        self,
+        trace_id: str,
+        mode: ReplayMode,
+        *,
+        llm_mode: Literal["live", "recorded"] = "live",
+    ) -> ReplayResult:
+        if mode != ReplayMode.DETERMINISTIC_MOCK:
+            raise HarnessError(
+                "replay_mode_not_implemented",
+                f"mode {mode.value} is not implemented in this task",
+                detail={"mode": mode.value},
+            )
+        if llm_mode not in ("live", "recorded"):
+            raise HarnessError(
+                "replay_llm_mode_invalid",
+                f"unknown llm_mode: {llm_mode!r}",
+            )
+
+        started = time.monotonic()
+        manifest, spans = _load_trace(self.trace_root, trace_id)
+        index = _tool_index(spans)
+        expected_sequence = _recorded_tool_sequence(spans)
+        expected_tokens = _recorded_tokens(spans)
+        expected_output = _recorded_final_output(spans)
+        total_cost = _recorded_cost(spans)
+
+        tools = RecordedTools(self.tool_registry, index)
+        if llm_mode == "recorded":
+            llm = RecordedLLM(_recorded_llm_responses(spans))
+        else:
+            llm = self.llm_factory()
+
+        # recovery_ms is a proxy for "checkout initial_commit -> first
+        # PLANNING": it measures only the snapshot restore performed here.
+        restore_started = time.monotonic()
+        snapshotter = self.snapshotter_factory(manifest.workspace_id)
+        init = getattr(snapshotter, "init", None)
+        if callable(init):
+            await _invoke(init)
+        rollback = getattr(snapshotter, "rollback_to", None)
+        if not callable(rollback):
+            raise HarnessError(
+                "replay_snapshotter_invalid",
+                "snapshotter_factory result has no rollback_to()",
+            )
+        await _invoke(rollback, manifest.initial_commit)
+        recovery_ms = max(
+            0, int((time.monotonic() - restore_started) * 1000)
+        )
+
+        runtime = self.runtime_factory(
+            tools=tools, llm=llm, workspace=snapshotter
+        )
+        run_result = await runtime.start(
+            {
+                "goal": f"replay:{trace_id}",
+                "workspace_id": manifest.workspace_id,
+            }
+        )
+
+        if run_result.error_code == "replay_tool_output_missing":
+            raise HarnessError(
+                "replay_tool_output_missing",
+                "recorded tool output is missing during replay",
+                detail={"trace_id": trace_id},
+            )
+        if run_result.error_code == "replay_llm_output_missing":
+            raise HarnessError(
+                "replay_llm_output_missing",
+                "recorded LLM output is missing during replay",
+                detail={"trace_id": trace_id},
+            )
+
+        mismatches: list[dict] = []
+        actual_state = run_result.status.value
+        if actual_state != manifest.status:
+            mismatches.append(
+                {
+                    "field": "final_state",
+                    "expected": manifest.status,
+                    "actual": actual_state,
+                }
+            )
+        if run_result.final_output != expected_output:
+            mismatches.append(
+                {
+                    "field": "final_output",
+                    "expected": expected_output,
+                    "actual": run_result.final_output,
+                }
+            )
+        observed_sequence = list(tools.calls)
+        if observed_sequence != expected_sequence:
+            mismatches.append(
+                {
+                    "field": "tool_sequence",
+                    "expected": [
+                        list(key) for key in expected_sequence
+                    ],
+                    "actual": [list(key) for key in observed_sequence],
+                }
+            )
+        if run_result.total_tokens != expected_tokens:
+            mismatches.append(
+                {
+                    "field": "total_tokens",
+                    "expected": expected_tokens,
+                    "actual": run_result.total_tokens,
+                }
+            )
+
+        final_commit = None
+        head = getattr(snapshotter, "current_head", None)
+        if callable(head):
+            try:
+                value = await _invoke(head)
+                final_commit = value if isinstance(value, str) else None
+            except Exception as exc:  # metadata only, never fail the replay
+                logger.warning(
+                    "replay: final workspace HEAD lookup failed: %s", exc
+                )
+
+        if mismatches:
+            status: Literal["ok", "mismatch", "error"] = "mismatch"
+            if run_result.status.value == "FAILED":
+                status = "error"
+                mismatches.append(
+                    {
+                        "field": "run_error",
+                        "error_code": run_result.error_code,
+                    }
+                )
+        else:
+            status = "ok"
+
+        return ReplayResult(
+            trace_id=trace_id,
+            mode=mode,
+            status=status,
+            final_state=actual_state,
+            final_workspace_commit=final_commit,
+            tool_calls=run_result.tool_calls,
+            tool_errors=tools.tool_errors,
+            total_tokens=run_result.total_tokens,
+            total_cost=total_cost,
+            duration_ms=max(
+                0, int((time.monotonic() - started) * 1000)
+            ),
+            recovery_ms=recovery_ms,
+            mismatches=mismatches,
+        )
