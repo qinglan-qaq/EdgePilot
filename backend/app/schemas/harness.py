@@ -41,6 +41,7 @@ class RunStatusResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     run_id: str
+    workspace_id: str
     trace_id: str
     status: RunStateName
     current_step_id: str | None = None

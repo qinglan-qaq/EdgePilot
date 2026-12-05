@@ -5,6 +5,7 @@ import { useAuthStore } from '@/stores/auth'
 
 import AppLayout from '@/layouts/AppLayout.vue'
 import Forbidden from '@/views/Forbidden.vue'
+import HarnessInspector from '@/views/HarnessInspector.vue'
 import Login from '@/views/Login.vue'
 import ModulePending from '@/views/ModulePending.vue'
 import PlatformAgents from '@/views/Agents.vue'
@@ -135,6 +136,16 @@ const routes: RouteRecordRaw[] = [
         component: RunDetail,
         meta: {
           title: '运行详情',
+          roles: ALL_ROLES,
+          activeMenu: '/runs',
+        },
+      },
+      {
+        path: 'harness/runs/:id',
+        name: 'harness-inspector',
+        component: HarnessInspector,
+        meta: {
+          title: 'Harness 运行',
           roles: ALL_ROLES,
           activeMenu: '/runs',
         },

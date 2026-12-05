@@ -146,6 +146,7 @@ class HarnessService:
             status = row.status
         return RunStatusResponse(
             run_id=str(payload.get("run_id") or row.harness_run_id),
+            workspace_id=row.workspace_id,
             trace_id=str(payload.get("trace_id") or row.trace_id or ""),
             status=status,
             current_step_id=(

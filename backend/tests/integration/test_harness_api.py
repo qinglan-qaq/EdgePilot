@@ -125,6 +125,7 @@ async def test_lifecycle_over_http_maps_status_and_writes_audit(
 ):
     created = await _create_run(client, admin_token)
     assert created["run_id"] == "hr-1"
+    assert created["workspace_id"] == "demo-ws"
     assert created["status"] == "INIT"
     assert created["trace_id"] == "tr-1"
 
@@ -133,6 +134,7 @@ async def test_lifecycle_over_http_maps_status_and_writes_audit(
     )
     assert got.status_code == 200
     assert got.json()["data"]["status"] == "COMPLETED"
+    assert got.json()["data"]["workspace_id"] == "demo-ws"
 
     paused = await client.post(
         "/api/v1/harness/runs/hr-1/pause", headers=auth_headers(admin_token)
