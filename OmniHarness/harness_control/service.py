@@ -425,15 +425,43 @@ class HarnessControlService:
         roots: list[SpanNode] = []
         for span in spans:
             node = nodes[span.span_id]
+            if (
+                span.parent_span_id is not None
+                and span.parent_span_id == span.span_id
+            ):
+                raise HarnessError(
+                    "trace_corrupt",
+                    f"span {span.span_id} is its own parent",
+                    detail={"trace_id": trace_id, "span_id": span.span_id},
+                )
             parent = (
                 nodes.get(span.parent_span_id)
                 if span.parent_span_id
                 else None
             )
-            if parent is not None and parent is not node:
+            if parent is not None:
                 parent.children.append(node)
             else:
                 roots.append(node)
+
+        # Every validated span must be reachable from a root.  With a single
+        # parent per span this is what rejects cyclic components; the walk is
+        # iterative so a deeply nested tree cannot exhaust the Python stack.
+        reachable: set[str] = set()
+        stack: list[SpanNode] = list(roots)
+        while stack:
+            current = stack.pop()
+            if current.span_id in reachable:
+                continue
+            reachable.add(current.span_id)
+            stack.extend(current.children)
+        if len(reachable) != len(nodes):
+            unreachable = sorted(set(nodes) - reachable)
+            raise HarnessError(
+                "trace_corrupt",
+                f"trace {trace_id} has a cyclic span graph",
+                detail={"trace_id": trace_id, "span_ids": unreachable},
+            )
 
         self._sort_tree(roots)
         manifest_trace_id = manifest.get("trace_id")
@@ -449,9 +477,11 @@ class HarnessControlService:
 
     @classmethod
     def _sort_tree(cls, nodes: list[SpanNode]) -> None:
-        nodes.sort(key=lambda node: (node.start_time, node.span_id))
-        for node in nodes:
-            cls._sort_tree(node.children)
+        groups: list[list[SpanNode]] = [nodes]
+        while groups:
+            group = groups.pop()
+            group.sort(key=lambda node: (node.start_time, node.span_id))
+            groups.extend(node.children for node in group)
 
     @staticmethod
     def _validate_config(

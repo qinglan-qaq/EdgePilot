@@ -220,6 +220,69 @@ def write_trace(
     )
 
 
+async def get_trace_response(
+    tmp_path: Path,
+    *,
+    spans: list[dict] | None = None,
+    raw_lines: list[str] | None = None,
+) -> httpx.Response:
+    write_trace(tmp_path, spans=spans, raw_lines=raw_lines)
+    control = make_control(tmp_path)
+    async with control.client() as client:
+        run_id = await control.create(client)
+        return await client.get(
+            f"/api/v1/runs/{run_id}/trace", headers=AUTH
+        )
+
+
+@pytest.mark.asyncio
+async def test_two_span_cycle_is_trace_corrupt(tmp_path: Path) -> None:
+    response = await get_trace_response(
+        tmp_path,
+        spans=[
+            span("span-a", parent="span-b"),
+            span("span-b", parent="span-a"),
+        ],
+    )
+
+    assert response.status_code == 500
+    body = response.json()
+    assert body["code"] == "trace_corrupt"
+    assert "tree" not in body
+
+
+@pytest.mark.asyncio
+async def test_self_parent_span_is_trace_corrupt(tmp_path: Path) -> None:
+    response = await get_trace_response(
+        tmp_path,
+        spans=[span("span-self", parent="span-self")],
+    )
+
+    assert response.status_code == 500
+    body = response.json()
+    assert body["code"] == "trace_corrupt"
+    assert "tree" not in body
+
+
+@pytest.mark.asyncio
+async def test_root_plus_isolated_cycle_is_trace_corrupt(
+    tmp_path: Path,
+) -> None:
+    response = await get_trace_response(
+        tmp_path,
+        spans=[
+            span("span-root", start=0),
+            span("span-a", parent="span-b", start=1),
+            span("span-b", parent="span-a", start=2),
+        ],
+    )
+
+    assert response.status_code == 500
+    body = response.json()
+    assert body["code"] == "trace_corrupt"
+    assert "tree" not in body
+
+
 @pytest.mark.asyncio
 async def test_trace_tree_groups_by_parent_and_orders_by_start(
     tmp_path: Path,
