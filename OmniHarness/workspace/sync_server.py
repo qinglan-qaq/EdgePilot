@@ -1804,7 +1804,9 @@ def create_app(
                         _error_envelope(
                             HarnessError(
                                 "internal_error", "internal server error"
-                            )
+                            ),
+                            msg.get("msg_id") if isinstance(msg, dict) else None,
+                            msg.get("event_id") if isinstance(msg, dict) else None,
                         ),
                     )
                 else:

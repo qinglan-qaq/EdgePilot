@@ -418,6 +418,40 @@ async def test_chunked_upload_stale_base_is_a_conflict(store: SyncStore) -> None
     assert conflicts[0]["path"] == "big.bin"
 
 
+def test_generic_error_envelope_correlates_message_and_event(
+    store: SyncStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = create_app(store=store, engine=FakeEngine())
+    gateway = app.state.sync_gateway
+
+    async def boom(workspace_id: str, msg: dict) -> dict:
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(gateway, "handle_message", boom)
+    client = TestClient(app)
+    msg = {
+        "msg_id": "00000000-0000-4000-8000-000000000a01",
+        "event_id": "00000000-0000-4000-8000-000000000a02",
+        "workspace_id": WORKSPACE,
+        "device_id": "edge-1",
+        "revision": 0,
+        "operation": "UPSERT",
+        "path": "a.py",
+        "sha256": "a" * 64,
+        "timestamp": TIMESTAMP,
+    }
+
+    with client.websocket_connect(f"/ws/sync/{WORKSPACE}") as websocket:
+        websocket.send_json(msg)
+        error = websocket.receive_json()
+
+    assert error["operation"] == "ERROR"
+    assert error["code"] == "internal_error"
+    assert error["ack_msg_id"] == msg["msg_id"]
+    assert error["event_id"] == msg["event_id"]
+    assert error.get("retryable") is not True
+
+
 def test_create_app_token_override_does_not_need_env(
     store: SyncStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:

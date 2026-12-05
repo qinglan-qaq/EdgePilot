@@ -234,6 +234,10 @@ func (l *Loop) Hello() (map[string]any, error) {
 // BuildManifest scans the local directory and merges store metadata. Paths the
 // store knows but the disk no longer has become Deleted tombstones; without
 // those a reconnect would silently resurrect them.
+func (l *Loop) ignored(path string) bool {
+	return l.cfg.Ignore != nil && l.cfg.Ignore(path)
+}
+
 func (l *Loop) BuildManifest() (reconciler.Manifest, error) {
 	snapshot, err := l.cfg.Store.Snapshot()
 	if err != nil {
@@ -254,7 +258,7 @@ func (l *Loop) BuildManifest() (reconciler.Manifest, error) {
 		if rel == "." {
 			return nil
 		}
-		if l.cfg.Ignore != nil && l.cfg.Ignore(rel) {
+		if l.ignored(rel) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -288,7 +292,7 @@ func (l *Loop) BuildManifest() (reconciler.Manifest, error) {
 		if _, ok := entries[p]; ok {
 			continue
 		}
-		if l.cfg.Ignore != nil && l.cfg.Ignore(p) {
+		if l.ignored(p) {
 			// Ignored paths (temp files, conflict copies, WAL files) must never
 			// become Deleted tombstones: doing so would make RECONCILE delete
 			// the cloud copy of an intentionally local-only file.
@@ -718,6 +722,13 @@ func (l *Loop) handleInboundUpsert(msg map[string]any) {
 		l.cfg.Logger.Printf("syncloop: reject inbound path: %v", err)
 		return
 	}
+	if l.ignored(path) {
+		// The path is local-only by rule (temp files, conflict copies, build
+		// output). A cloud frame for it must be acknowledged and ignored, not
+		// written or recorded, or it can overwrite/delete local ignored files.
+		l.sendAck(stringField(msg, "msg_id"), msg)
+		return
+	}
 	sha := strings.ToLower(stringField(msg, "sha256"))
 	if !isHex64(sha) {
 		l.cfg.Logger.Printf("syncloop: reject inbound upsert %s: invalid sha256", path)
@@ -805,6 +816,10 @@ func (l *Loop) handleInboundDelete(msg map[string]any) {
 	path, err := validateRelPath(stringField(msg, "path"))
 	if err != nil {
 		l.cfg.Logger.Printf("syncloop: reject inbound delete path: %v", err)
+		return
+	}
+	if l.ignored(path) {
+		l.sendAck(stringField(msg, "msg_id"), msg)
 		return
 	}
 	current, exists := l.currentHash(path)

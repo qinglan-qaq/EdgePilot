@@ -206,6 +206,48 @@ func TestManifestIncludesStoreTombstones(t *testing.T) {
 	}
 }
 
+func TestInboundIgnoredPathIsAckedWithoutApplying(t *testing.T) {
+	loop, st, local, ft := newTestLoop(t, 2*time.Second)
+	path := "x.local.conflict"
+	sentinel := []byte("local sentinel\n")
+	writeFile(t, local, path, sentinel)
+	msg := upsertMessage("00000000-0000-4000-8000-000000000901", path, []byte("cloud bytes\n"), "")
+
+	loop.HandleMessage(msg)
+
+	if got := readFile(t, local, path); !bytes.Equal(got, sentinel) {
+		t.Fatalf("ignored path was overwritten: %q", got)
+	}
+	if _, found, err := st.GetFile(path); err != nil || found {
+		t.Fatalf("ignored path entered the store: found=%v err=%v", found, err)
+	}
+	pending, err := st.Pending()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 0 {
+		t.Fatalf("ignored path created pending events: %#v", pending)
+	}
+	acks := ft.find("SYNC_ACK", "")
+	if len(acks) != 1 || acks[0]["ack_msg_id"] != msg["msg_id"] {
+		t.Fatalf("ignored upsert was not ACKed: %#v", acks)
+	}
+
+	del := map[string]any{
+		"msg_id":       "00000000-0000-4000-8000-000000000902",
+		"event_id":     "00000000-0000-4000-8000-000000000903",
+		"workspace_id": workspaceID,
+		"device_id":    "cloud-gateway",
+		"revision":     float64(1),
+		"operation":    "DELETE",
+		"path":         path,
+	}
+	loop.HandleMessage(del)
+	if got := readFile(t, local, path); !bytes.Equal(got, sentinel) {
+		t.Fatalf("ignored delete removed the local file: %q", got)
+	}
+}
+
 func TestManifestSkipsIgnoredTombstones(t *testing.T) {
 	loop, st, _, _ := newTestLoop(t, 100*time.Millisecond)
 	for index, path := range []string{"x.local.conflict", "x.local.conflict.1"} {
@@ -669,16 +711,11 @@ func TestChunkedPermanentErrorStopsSiblingResends(t *testing.T) {
 				}
 			}
 
-			content, _ := msg["patch_or_content"].(map[string]any)
-			index, _ := content["chunk_index"].(float64)
-			countFrames, _ := content["chunk_count"].(float64)
-			_ = index
-			_ = countFrames
-			// The frame sequence metadata lives on the envelope for chunks
+			// Frame sequence metadata lives on the envelope for chunks
 			// produced by this daemon.
-			envelopeIndex, _ := msg["chunk_index"].(float64)
-			envelopeCount, _ := msg["chunk_count"].(float64)
-			if envelopeCount > 0 && envelopeIndex == envelopeCount-1 {
+			frameIndex, _ := msg["chunk_index"].(float64)
+			frameCount, _ := msg["chunk_count"].(float64)
+			if frameCount > 0 && frameIndex == frameCount-1 {
 				finalOnce.Do(func() { close(state.final) })
 				ack := map[string]any{
 					"msg_id":       "00000000-0000-4000-8000-000000000801",
@@ -704,13 +741,14 @@ func TestChunkedPermanentErrorStopsSiblingResends(t *testing.T) {
 		WorkspaceID: workspaceID,
 		DeviceID:    "local",
 	}
+	ackTimeout := 200 * time.Millisecond
 	loop, err := syncloop.New(syncloop.Config{
 		WorkspaceID: workspaceID,
 		LocalDir:    local,
 		Store:       st,
 		Transport:   client,
 		Ignore:      func(string) bool { return false },
-		AckTimeout:  200 * time.Millisecond,
+		AckTimeout:  ackTimeout,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -737,12 +775,12 @@ func TestChunkedPermanentErrorStopsSiblingResends(t *testing.T) {
 		return len(pending) == 0
 	})
 
-	// No sibling frame may be resent after the permanent rejection. Observe a
-	// bounded window well beyond the 200ms ACK timeout.
+	// No sibling frame may be resent after the permanent rejection. Observe
+	// four ACK timeouts so even a late scheduler wakeup cannot hide a resend.
 	select {
 	case msgID := <-state.dupes:
 		t.Fatalf("frame %s was resent after a permanent rejection", msgID)
-	case <-time.After(600 * time.Millisecond):
+	case <-time.After(4 * ackTimeout):
 	}
 }
 
