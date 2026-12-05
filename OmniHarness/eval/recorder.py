@@ -347,14 +347,34 @@ class TraceRecorder:
     async def _finalize_trace(
         self, state: _TraceState, status: str, final_commit: str | None
     ) -> None:
+        cancelled = False
         state.queue.put_nowait(_SENTINEL)
         if state.task is not None:
             try:
                 await state.task
+            except asyncio.CancelledError:
+                # Cancellation belongs to the caller.  Stop the writer, mark
+                # the trace as cancelled (never COMPLETED), then re-raise after
+                # the best-effort manifest write below.
+                cancelled = True
+                if not state.task.done():
+                    state.task.cancel()
             except BaseException as exc:
                 # Writer errors are recorded, not allowed to skip manifest
                 # finalization or leave a closing caller waiting.
                 self._record_writer_error(state, exc)
+
+        # A dead writer may have left spans (enqueued after it stopped) in the
+        # queue.  Drain them so close neither retains the queue nor reports a
+        # successful finalization while spans were dropped.
+        dropped = self._discard_pending(state)
+        if dropped:
+            self._record_writer_error(
+                state,
+                TraceRecorderError(
+                    f"{dropped} span(s) dropped after writer stopped"
+                ),
+            )
 
         manifest_error: BaseException | None = None
         try:
@@ -363,8 +383,8 @@ class TraceRecorder:
             )
             manifest.update(
                 {
-                    "status": status,
-                    "final_commit": final_commit,
+                    "status": "CANCELLED" if cancelled else status,
+                    "final_commit": None if cancelled else final_commit,
                     "end_time": _utc_now().isoformat(),
                 }
             )
@@ -372,6 +392,9 @@ class TraceRecorder:
         except BaseException as exc:
             manifest_error = exc
             self._record_writer_error(state, exc)
+
+        if cancelled:
+            raise asyncio.CancelledError()
 
         failure = state.error or manifest_error
         if failure is not None:
@@ -398,6 +421,7 @@ class TraceRecorder:
         try:
             record.input = copy.deepcopy(record.input)
             record.output = copy.deepcopy(record.output)
+            record.token_usage = copy.deepcopy(record.token_usage)
             record.attributes = copy.deepcopy(record.attributes)
         except Exception as exc:
             logger.warning(
@@ -513,7 +537,14 @@ class TraceRecorder:
         except BaseException as exc:
             self._record_writer_error(state, exc)
         finally:
-            self._discard_pending(state)
+            dropped = self._discard_pending(state)
+            if dropped:
+                self._record_writer_error(
+                    state,
+                    TraceRecorderError(
+                        f"{dropped} span(s) dropped when writer stopped"
+                    ),
+                )
             if handle is not None:
                 try:
                     self._flush_buffer(handle, buffer)
@@ -525,7 +556,8 @@ class TraceRecorder:
                     except Exception as exc:
                         self._record_writer_error(state, exc)
 
-    def _discard_pending(self, state: _TraceState) -> None:
+    def _discard_pending(self, state: _TraceState) -> int:
+        dropped = 0
         while True:
             try:
                 item = state.queue.get_nowait()
@@ -542,8 +574,10 @@ class TraceRecorder:
                         )
                 elif item is not _SENTINEL:
                     state.dropped_spans += 1
+                    dropped += 1
             finally:
                 state.queue.task_done()
+        return dropped
 
     def _record_writer_error(
         self, state: _TraceState, exc: BaseException

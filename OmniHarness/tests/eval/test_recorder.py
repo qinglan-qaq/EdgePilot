@@ -44,6 +44,26 @@ class _FailingFlushStream:
         self._raw.close()
 
 
+class _CancellingFlushStream:
+    """File wrapper that cancels the close task from the writer's flush."""
+
+    def __init__(self, raw, close_task_holder: dict) -> None:
+        self._raw = raw
+        self._close_task_holder = close_task_holder
+
+    def write(self, data: str) -> int:
+        return self._raw.write(data)
+
+    def flush(self) -> None:
+        self._raw.flush()
+        task = self._close_task_holder.get("task")
+        if task is not None and not task.done():
+            task.cancel()
+
+    def close(self) -> None:
+        self._raw.close()
+
+
 def _read_spans(root: Path, trace_id: str) -> list[dict]:
     text = (root / trace_id / "spans.jsonl").read_text(encoding="utf-8")
     return [json.loads(line) for line in text.splitlines() if line.strip()]
@@ -289,11 +309,18 @@ async def test_p3_lowercase_span_types_are_canonicalized(tmp_path: Path) -> None
 
     aliases = [
         ("llm", "LLM_CALL"),
+        ("llm_call", "LLM_CALL"),
         ("tool", "TOOL_EXEC"),
+        ("tool_exec", "TOOL_EXEC"),
+        ("state", "STATE_TRANSITION"),
+        ("state_transition", "STATE_TRANSITION"),
         ("context", "STATE_TRANSITION"),
-        ("interrupt", "INTERRUPT"),
+        ("compaction", "STATE_TRANSITION"),
         ("sync", "SYNC_EVENT"),
+        ("sync_event", "SYNC_EVENT"),
+        ("interrupt", "INTERRUPT"),
         ("merge", "MERGE_VERIFY"),
+        ("merge_verify", "MERGE_VERIFY"),
     ]
     for alias, _ in aliases:
         async with recorder.span(trace_id, alias, f"span-{alias}"):
@@ -336,21 +363,25 @@ async def test_payloads_are_deep_copied_at_enqueue(tmp_path: Path) -> None:
 
     span_input = {"x": 1}
     span_output = {"ok": True}
+    span_tokens = {"prompt_tokens": 1}
     span_attributes = {"phase": "plan"}
     async with recorder.span(
         trace_id, "TOOL_EXEC", "echo", input=span_input
     ) as span:
         span.output = span_output
+        span.token_usage = span_tokens
         span.attributes = span_attributes
 
     span_input["x"] = 99
     span_output["ok"] = False
+    span_tokens["prompt_tokens"] = 99
     span_attributes["phase"] = "mutated"
 
     await recorder.close(trace_id, "COMPLETED", "base")
     record = _read_spans(tmp_path, trace_id)[0]
     assert record["input"] == {"x": 1}
     assert record["output"] == {"ok": True}
+    assert record["token_usage"] == {"prompt_tokens": 1}
     assert record["attributes"] == {"phase": "plan"}
 
 
@@ -459,4 +490,70 @@ async def test_write_failure_surfaces_typed_error_without_hanging(
         await asyncio.wait_for(
             recorder.close(trace_id, "COMPLETED", "base"), timeout=2
         )
+
+
+async def test_writer_open_failure_counts_late_spans_as_dropped(
+    tmp_path: Path,
+) -> None:
+    open_failed = asyncio.Event()
+
+    def file_factory(path: Path):
+        open_failed.set()
+        raise OSError("injected open failure")
+
+    recorder = TraceRecorder(
+        tmp_path,
+        flush_interval_ms=60_000,
+        file_factory=file_factory,
+    )
+    trace_id = await recorder.start_trace("run-1", "ws", "base")
+    await asyncio.wait_for(open_failed.wait(), timeout=2)
+
+    # Wait until the writer has actually stopped before enqueueing a span.
+    with pytest.raises(TraceRecorderError):
+        await asyncio.wait_for(recorder.flush(), timeout=2)
+
+    async with recorder.span(trace_id, "TOOL_EXEC", "late"):
+        pass
+
+    with pytest.raises(TraceRecorderError, match="dropped") as excinfo:
+        await asyncio.wait_for(
+            recorder.close(trace_id, "COMPLETED", "base"), timeout=2
+        )
+    assert "1 spans dropped" in str(excinfo.value)
+    assert _read_manifest(tmp_path, trace_id)["end_time"] is not None
+
+
+async def test_caller_cancellation_finalizes_as_cancelled_and_reraises(
+    tmp_path: Path,
+) -> None:
+    close_task_holder: dict = {}
+
+    def file_factory(path: Path) -> _CancellingFlushStream:
+        return _CancellingFlushStream(
+            path.open("a", encoding="utf-8"), close_task_holder
+        )
+
+    recorder = TraceRecorder(
+        tmp_path,
+        batch_size=100,
+        flush_interval_ms=60_000,
+        file_factory=file_factory,
+    )
+    trace_id = await recorder.start_trace("run-1", "ws", "base")
+    async with recorder.span(trace_id, "TOOL_EXEC", "echo"):
+        pass
+
+    close_task = asyncio.create_task(
+        recorder.close(trace_id, "COMPLETED", "after")
+    )
+    close_task_holder["task"] = close_task
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(close_task, timeout=2)
+
+    manifest = _read_manifest(tmp_path, trace_id)
+    assert manifest["status"] == "CANCELLED"
+    assert manifest["final_commit"] is None
+    assert manifest["end_time"] is not None
 
