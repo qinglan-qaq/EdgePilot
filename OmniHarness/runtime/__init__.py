@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .idempotency import IdempotentToolWrapper
 from .models import (
     HarnessError,
     LLMResponse,
@@ -17,6 +18,7 @@ from .state_store import SQLiteStateStore, StateStore
 
 __all__ = [
     "HarnessError",
+    "IdempotentToolWrapper",
     "LLMResponse",
     "Message",
     "RunResult",

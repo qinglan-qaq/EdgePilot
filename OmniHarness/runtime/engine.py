@@ -209,7 +209,8 @@ class HarnessRuntime:
     input=None)`` returning an async context manager.  Runtime fields such as
     ``run_id`` and ``step_id`` travel inside ``input``.  ``tools`` may be a plain ``ToolRegistryProtocol``
     or an ``IdempotentToolWrapper``; the wrapper is detected from its
-    ``execute`` signature.
+    ``execute`` signature.  ``tool_specs`` optionally injects the ToolSpec list
+    (or name map); otherwise it is read once per run from ``list_tools()``.
     """
 
     def __init__(
@@ -223,6 +224,7 @@ class HarnessRuntime:
         budget=None,
         compactor=None,
         tracer=None,
+        tool_specs=None,
     ) -> None:
         self.store = store
         self.llm = llm
@@ -232,6 +234,10 @@ class HarnessRuntime:
         self.budget = budget
         self.compactor = compactor
         self.tracer = tracer
+        # Optional ToolSpec seam (Task 5): a list of ToolSpec or a
+        # name -> ToolSpec map.  When absent the specs are read once per run
+        # from ``tools.list_tools()`` (or the wrapped registry).
+        self.tool_specs = tool_specs
         self._runs: dict[str, dict[str, Any]] = {}
         self._statuses: dict[str, RunState] = {}
         self._controls: dict[str, _RunControl] = {}
@@ -632,6 +638,10 @@ class HarnessRuntime:
                             "result": prior.get("result"),
                             "error": prior.get("error"),
                             "error_code": prior.get("error_code"),
+                            "attempts": int(prior.get("attempts", 1) or 1),
+                            "idempotent_reused": bool(
+                                prior.get("idempotent_reused", False)
+                            ),
                             "replayed": True,
                             "stale": False,
                         },
@@ -687,6 +697,10 @@ class HarnessRuntime:
                         "result": _get(result, "data"),
                         "error": _get(result, "error"),
                         "error_code": _get(result, "error_code"),
+                        "attempts": int(_get(result, "attempts", 1) or 1),
+                        "idempotent_reused": bool(
+                            _get(result, "idempotent_reused", False)
+                        ),
                     },
                 )
                 await self._transition(run_id, RunState.OBSERVING)
@@ -1172,6 +1186,10 @@ class HarnessRuntime:
     # -- optional seams ----------------------------------------------------
 
     async def _load_tool_specs(self) -> list[Any]:
+        if self.tool_specs is not None:
+            if isinstance(self.tool_specs, dict):
+                return list(self.tool_specs.values())
+            return list(self.tool_specs)
         lister = getattr(self.tools, "list_tools", None)
         if not callable(lister):
             # IdempotentToolWrapper seam: expose the wrapped registry's specs.
