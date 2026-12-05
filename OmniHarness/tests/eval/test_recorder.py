@@ -1283,3 +1283,48 @@ async def test_flush_waits_for_inflight_large_enqueue(
     assert names == ["big"]
     await recorder.close(trace_id, "COMPLETED", "base")
 
+
+async def test_cancelled_close_before_finalization_finalizes_cancelled(
+    tmp_path: Path,
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    recorder = TraceRecorder(
+        tmp_path,
+        artifact_threshold_bytes=1024,
+        flush_interval_ms=60_000,
+        artifact_writer=_blocking_artifact_writer(started, release),
+    )
+    trace_id = await recorder.start_trace("run-1", "ws", "base")
+    large = "q" * (1024 * 1024)
+
+    async def run_span() -> None:
+        async with recorder.span(
+            trace_id, "TOOL_EXEC", "big", input={"large": large}
+        ):
+            pass
+
+    span_task = asyncio.create_task(run_span())
+    try:
+        assert await asyncio.to_thread(started.wait, 10)
+
+        close_task = asyncio.create_task(
+            recorder.close(trace_id, "COMPLETED", "base")
+        )
+        await _wait_until(lambda: not recorder.has_trace(trace_id))
+        close_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await close_task
+    finally:
+        release.set()
+
+    await span_task
+
+    manifest = _read_manifest(tmp_path, trace_id)
+    assert manifest["status"] == "CANCELLED"
+    assert manifest["final_commit"] is None
+    assert manifest["end_time"] is not None
+    assert _read_spans(tmp_path, trace_id) == []
+    with pytest.raises(asyncio.CancelledError):
+        await recorder.close(trace_id, "COMPLETED", "base")
+

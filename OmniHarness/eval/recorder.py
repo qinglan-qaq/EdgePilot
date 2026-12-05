@@ -512,11 +512,46 @@ class TraceRecorder:
             async with state.enqueue_lock:
                 state.closed = True
                 await self._finalize_trace(state, status, final_commit)
+        except asyncio.CancelledError as exc:
+            # Cancellation may land before `_finalize_trace` gets a chance to
+            # write its CANCELLED manifest (for example while waiting for an
+            # artifact-bound enqueue to drain).  Close the admission gate and
+            # finalize a terminal manifest best-effort so the trace cannot be
+            # left RUNNING with a live writer and an unrecoverable close_event.
+            state.close_error = exc
+            if not state.closed:
+                state.closed = True
+                if state.task is not None and not state.task.done():
+                    state.task.cancel()
+                self._write_cancelled_manifest(state)
+            raise
         except BaseException as exc:
             state.close_error = exc
             raise
         finally:
             state.close_event.set()
+
+    def _write_cancelled_manifest(self, state: _TraceState) -> None:
+        """Best-effort terminal manifest when close itself is cancelled."""
+        try:
+            manifest = json.loads(
+                (state.directory / "manifest.json").read_text(encoding="utf-8")
+            )
+            manifest.update(
+                {
+                    "status": "CANCELLED",
+                    "final_commit": None,
+                    "end_time": _utc_now().isoformat(),
+                    "dropped_spans": state.dropped_spans,
+                }
+            )
+            self._write_manifest(state.directory, manifest)
+        except BaseException as exc:
+            logger.warning(
+                "trace_recorder_error: cancelled close manifest failed for %s: %s",
+                state.trace_id,
+                exc,
+            )
 
     async def _finalize_trace(
         self, state: _TraceState, status: str, final_commit: str | None
@@ -642,6 +677,12 @@ class TraceRecorder:
                         )
                         return
 
+                if state.closed:
+                    # close() may have been cancelled while this enqueue was
+                    # awaiting artifact processing.  Never put a record behind
+                    # a sentinel that has already been consumed.
+                    self._drop_record(state, "trace closed during enqueue")
+                    return
                 try:
                     state.queue.put_nowait(record)
                 except Exception as exc:
