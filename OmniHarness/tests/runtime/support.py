@@ -55,6 +55,9 @@ class FakeTools:
     ) -> None:
         self.specs = list(specs or [])
         self.fail_with = fail_with
+        # Boundary-observable execution counter: recovery tests must prove a
+        # side effect was not repeated, not merely that an event was written.
+        self.executions: list[str] = []
 
     async def list_tools(self, agent_tools=None):
         return list(self.specs)
@@ -63,6 +66,7 @@ class FakeTools:
         assert isinstance(ctx, ToolContext)
         if self.fail_with is not None:
             raise self.fail_with
+        self.executions.append(name)
         return ToolResult(
             ok=True,
             data={

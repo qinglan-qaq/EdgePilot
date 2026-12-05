@@ -122,6 +122,18 @@ def _usage_tokens(usage: dict | None) -> int:
     return int(total or 0)
 
 
+def _coerce_arguments(value: object) -> object:
+    """Match the live tool-call path: decode JSON strings before storage."""
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return value
+    if value is None:
+        return {}
+    return value
+
+
 def _assistant_message(payload: dict) -> dict:
     return {
         "role": "assistant",
@@ -132,7 +144,9 @@ def _assistant_message(payload: dict) -> dict:
                 "type": "function",
                 "function": {
                     "name": call.get("name"),
-                    "arguments": _canonical_json(call.get("arguments") or {}),
+                    "arguments": _canonical_json(
+                        _coerce_arguments(call.get("arguments"))
+                    ),
                 },
             }
             for call in (payload.get("tool_calls") or [])
@@ -299,6 +313,11 @@ class HarnessRuntime:
         if run["status"] in _TERMINAL_STATES:
             return self._replay_result(run, replay)
 
+        # Settle requests that crashed mid-tool as interrupted results before
+        # any new planning happens.  They are recorded once, never executed.
+        for interrupted in replay["interrupted_results"]:
+            await self._append(run_id, "TOOL_RESULT", interrupted)
+
         trace_id = replay["trace_id"]
         started = replay["started_at"]
         try:
@@ -442,6 +461,7 @@ class HarnessRuntime:
                             "name": call["name"],
                             "ok": bool(prior.get("ok", True)),
                             "result": prior.get("result"),
+                            "error": prior.get("error"),
                             "error_code": prior.get("error_code"),
                             "replayed": True,
                             "stale": False,
@@ -491,6 +511,7 @@ class HarnessRuntime:
                         "name": call["name"],
                         "ok": bool(_get(result, "ok", False)),
                         "result": _get(result, "data"),
+                        "error": _get(result, "error"),
                         "error_code": _get(result, "error_code"),
                     },
                 )
@@ -736,12 +757,14 @@ class HarnessRuntime:
                     used_step_ids.add(step_id)
             if event_type == "TOOL_RESULT":
                 step_id = payload.get("step_id")
-                if isinstance(step_id, str) and step_id:
+                # Stale interrupt results never entered state (Task 8 owns the
+                # full barge-in cleanup path).
+                if (
+                    isinstance(step_id, str)
+                    and step_id
+                    and not payload.get("stale")
+                ):
                     completed_results[step_id] = payload
-            elif event_type == "CHECKPOINT_CREATED":
-                commit = payload.get("workspace_commit")
-                if isinstance(commit, str) and commit:
-                    workspace_commit = commit
             elif event_type == "PAUSE":
                 previous = _coerce_state(payload.get("previous_state"))
                 if previous is not None:
@@ -750,6 +773,18 @@ class HarnessRuntime:
         finished = False
         finish_payload: dict | None = None
         last_final_output: str | None = None
+        interrupted_results: list[dict] = []
+
+        # A request without a result in the replay window crashed inside the
+        # tool: the call is ambiguous but must not leave a dangling assistant
+        # tool_calls message.  Synthesize a failed, non-executed result instead
+        # of re-running the side effect.
+        resolved_requests = {
+            str((event.get("payload") or {}).get("step_id"))
+            for event in tail
+            if event["type"] == "TOOL_RESULT"
+            and (event.get("payload") or {}).get("step_id")
+        }
 
         for event in tail:
             event_type = event["type"]
@@ -768,7 +803,8 @@ class HarnessRuntime:
                 finished = True
                 finish_payload = {
                     "status": RunState.FAILED.value,
-                    "error_code": payload.get("reason") or "cancelled",
+                    "error_code": "cancelled",
+                    "reason": payload.get("reason"),
                 }
             elif event_type == "RUN_FINISHED":
                 target = _coerce_state(payload.get("status"))
@@ -776,17 +812,50 @@ class HarnessRuntime:
                     status = target
                 finished = True
                 finish_payload = payload
+            elif event_type == "CHECKPOINT_CREATED":
+                # Only checkpoints after snapshot_seq may move the head.  A
+                # checkpoint older than the snapshot was already folded into
+                # the snapshot's newer workspace_commit.
+                commit = payload.get("workspace_commit")
+                if isinstance(commit, str) and commit:
+                    workspace_commit = commit
             elif event_type == "LLM_RESPONSE":
                 total_tokens += _usage_tokens(payload.get("usage"))
                 if payload.get("tool_calls"):
                     messages.append(_assistant_message(payload))
                 elif payload.get("content") is not None:
                     last_final_output = payload.get("content")
+            elif event_type == "TOOL_REQUEST":
+                step_id = payload.get("step_id")
+                if step_id and step_id not in resolved_requests:
+                    interrupted = {
+                        "step_id": step_id,
+                        "name": payload.get("name"),
+                        "ok": False,
+                        "result": None,
+                        "data": None,
+                        "error": None,
+                        "error_code": "interrupted",
+                    }
+                    used_step_ids.add(step_id)
+                    tool_calls += 1
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": step_id,
+                            "content": self._tool_content_from_payload(
+                                interrupted
+                            ),
+                        }
+                    )
+                    interrupted_results.append(interrupted)
             elif event_type == "TOOL_RESULT":
                 step_id = payload.get("step_id")
-                if step_id and not payload.get("replayed") and not payload.get(
-                    "stale"
-                ):
+                if payload.get("stale"):
+                    # Do not reconstruct discarded interrupt results; Task 8
+                    # handles the full stale-result semantics.
+                    continue
+                if step_id and not payload.get("replayed"):
                     tool_calls += 1
                 if step_id:
                     messages.append(
@@ -805,8 +874,8 @@ class HarnessRuntime:
                 if event["type"] == "CANCEL":
                     finish_payload = {
                         "status": RunState.FAILED.value,
-                        "error_code": (event.get("payload") or {}).get("reason")
-                        or "cancelled",
+                        "error_code": "cancelled",
+                        "reason": (event.get("payload") or {}).get("reason"),
                     }
                     break
 
@@ -834,6 +903,7 @@ class HarnessRuntime:
             "run": run,
             "next_step": int(next_step),
             "completed_results": completed_results,
+            "interrupted_results": interrupted_results,
             "previous_state": previous_state,
             "finish_payload": finish_payload,
             "last_final_output": last_final_output,
@@ -1137,6 +1207,9 @@ class HarnessRuntime:
             return result
         if result is not None:
             return _canonical_json(result)
+        error = payload.get("error")
+        if error is not None:
+            return _canonical_json(error)
         error_code = payload.get("error_code")
         return "" if error_code is None else str(error_code)
 
