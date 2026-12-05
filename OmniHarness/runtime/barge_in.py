@@ -355,6 +355,7 @@ class DuplexInterruptController:
                 await self.runtime.resolve_interrupt(run_id, outcome)
             except Exception:  # pragma: no cover - last resort cleanup
                 self.runtime.abandon_interrupt(run_id)
+            self.runtime.clear_interrupted_rollback(run_id)
 
     # -- per-run bookkeeping ----------------------------------------------
 

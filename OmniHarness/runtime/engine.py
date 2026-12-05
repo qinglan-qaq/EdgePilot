@@ -387,18 +387,17 @@ class HarnessRuntime:
 
     # -- barge-in / duplex interrupt (spec §8.4) ---------------------------
 
-    async def interrupt(self, run_id: str, request) -> None:
+    async def interrupt(self, run_id: str, request) -> dict[str, Any]:
         """Public duplex-interrupt seam (spec §8.2).
 
-        Delegates to a lazily created ``DuplexInterruptController`` so callers
-        holding only the runtime can inject an interrupt.  The controller owns
-        intent routing and the per-run high-priority queue.
+        Delegates to a lazily created ``DuplexInterruptController`` and returns
+        the structured outcome (applied/rejected) instead of discarding it.
         """
         if self.interrupt_controller is None:
             from .barge_in import DuplexInterruptController
 
             self.interrupt_controller = DuplexInterruptController(self)
-        await self.interrupt_controller.interrupt(run_id, request)
+        return await self.interrupt_controller.interrupt(run_id, request)
 
     async def begin_interrupt(self, run_id: str, request) -> dict[str, Any]:
         """Persist INTERRUPT_REQUESTED, then cancel the in-flight work.
@@ -409,6 +408,10 @@ class HarnessRuntime:
         checkpoint, stale count and the run's sandbox id).
         """
         run = await self._load_run(run_id)
+        # A rollback marker belongs to one interrupt only.  A later interrupt
+        # (APPEND or a rejected REWIND) must never make a subsequent REWIND skip
+        # a real rollback.
+        run.pop("interrupted_rollback_step", None)
         if run.get("finished") or run["status"] in _TERMINAL_STATES:
             return {
                 "terminal": True,
@@ -608,11 +611,14 @@ class HarnessRuntime:
         order = list(run.get("checkpoint_order") or [])
         if target_step_id in order:
             index = order.index(target_step_id)
-            later = set(order[index + 1 :])
+            # The checkpoint precedes the target tool call, so the target id
+            # must be available again to the replanning LLM (and later ids are
+            # stale as well).
+            stale = set(order[index:])
             order = order[: index + 1]
             used = run.get("used_step_ids")
             if isinstance(used, set):
-                used.difference_update(later)
+                used.difference_update(stale)
         run["checkpoint_order"] = order
         run.pop("interrupted_rollback_step", None)
 
@@ -623,6 +629,7 @@ class HarnessRuntime:
             "target_step_id": target_step_id,
             "branch": branch,
             "workspace_commit": record["commit"],
+            "checkpoint_seq": int(record.get("seq") or 0),
             "messages": _json_safe(run.get("messages") or []),
             "checkpoint_order": list(order),
             "step": int(run.get("step") or 0),
@@ -779,6 +786,12 @@ class HarnessRuntime:
             interrupt["outcome"] = {"action": "waiting_approval"}
             interrupt["event"].set()
             interrupt["consumed"].set()
+
+    def clear_interrupted_rollback(self, run_id: str) -> None:
+        """Consume the one-shot tool rollback marker for this interrupt."""
+        run = self._runs.get(run_id)
+        if run is not None:
+            run.pop("interrupted_rollback_step", None)
 
     async def _interrupt_pending(self, run_id: str) -> bool:
         run = self._runs.get(run_id)
@@ -1005,6 +1018,7 @@ class HarnessRuntime:
                         else len(order) - 1
                     ),
                     "tool_calls": int(payload.get("tool_calls") or 0),
+                    "seq": int(event["seq"]),
                     "messages": None,
                 }
         return None
@@ -1915,6 +1929,8 @@ class HarnessRuntime:
         # Seed ids from the whole stream (not only the tail): snapshot step_ids
         # may already cover everything before snapshot_seq.
         completed_results: dict[str, dict] = {}
+        result_seqs: dict[str, int] = {}
+        checkpoint_seqs: dict[str, int] = {}
         previous_state: RunState | None = None
         last_budget_error_code: str | None = None
         tool_progress_since_budget = False
@@ -1928,26 +1944,34 @@ class HarnessRuntime:
                     used_step_ids.add(step_id)
             if event_type == "CHECKPOINT_CREATED":
                 step_id = payload.get("step_id")
-                if (
-                    isinstance(step_id, str)
-                    and step_id
-                    and step_id not in checkpoint_order
-                ):
-                    checkpoint_order.append(step_id)
+                if isinstance(step_id, str) and step_id:
+                    checkpoint_seqs[step_id] = int(event["seq"])
+                    if step_id not in checkpoint_order:
+                        checkpoint_order.append(step_id)
             if event_type == "REWIND":
-                # A rewind truncates the replayed history: later checkpoints,
-                # settled results and plan steps no longer belong to the run.
+                # A rewind truncates the replayed history: only results whose
+                # TOOL_RESULT precedes the checkpoint's event seq belong to the
+                # restored state.  The target tool's own result is after the
+                # checkpoint, so it must be re-executed if replanned.
+                checkpoint_seq = int(
+                    payload.get("checkpoint_seq")
+                    or checkpoint_seqs.get(payload.get("target_step_id"), 0)
+                )
+                completed_results = {
+                    key: value
+                    for key, value in completed_results.items()
+                    if result_seqs.get(key, 0) < checkpoint_seq
+                }
+                result_seqs = {
+                    key: seq
+                    for key, seq in result_seqs.items()
+                    if seq < checkpoint_seq
+                }
                 checkpoint_order = [
                     str(value)
                     for value in (payload.get("checkpoint_order") or [])
                     if isinstance(value, str) and value
                 ]
-                keep = set(checkpoint_order)
-                completed_results = {
-                    key: value
-                    for key, value in completed_results.items()
-                    if key in keep
-                }
                 restored_used = payload.get("used_step_ids") or []
                 used_step_ids = {
                     str(value)
@@ -1974,6 +1998,7 @@ class HarnessRuntime:
                     and not payload.get("suspended")
                 ):
                     completed_results[step_id] = payload
+                    result_seqs[step_id] = int(event["seq"])
                     # A replayed result is history reconstruction, not new
                     # progress since the last suspension.
                     if not payload.get("replayed"):
@@ -1991,19 +2016,22 @@ class HarnessRuntime:
         last_final_output: str | None = None
         interrupted_results: list[dict] = []
 
-        # A request without a result in the replay window crashed inside the
+        # A request without a result in its replay segment crashed inside the
         # tool: the call is ambiguous but must not leave a dangling assistant
-        # tool_calls message.  Synthesize a failed, non-executed result instead
-        # of re-running the side effect.
-        resolved_requests = {
-            str((event.get("payload") or {}).get("step_id"))
-            for event in tail
-            if event["type"] == "TOOL_RESULT"
-            and (event.get("payload") or {}).get("step_id")
-            # Stale results settle the assistant tool_calls block (their tool
-            # message is reconstructed below) but are excluded from
-            # ``completed_results`` and the tool-call count.
-        }
+        # tool_calls message.  Results are scoped per REWIND segment so a
+        # pre-rewind stale result cannot settle a post-rewind request with the
+        # same step id.
+        resolved_segments: list[set[str]] = [set()]
+        for event in tail:
+            if event["type"] == "REWIND":
+                resolved_segments.append(set())
+                continue
+            if event["type"] == "TOOL_RESULT":
+                step_id = (event.get("payload") or {}).get("step_id")
+                if step_id:
+                    resolved_segments[-1].add(str(step_id))
+        segment_index = 0
+        resolved_requests = resolved_segments[0]
 
         for event in tail:
             event_type = event["type"]
@@ -2029,6 +2057,8 @@ class HarnessRuntime:
             elif event_type == "REWIND":
                 # Event-sourced rewind: restore exactly the state recorded at
                 # the checkpoint instead of deriving it from earlier events.
+                segment_index += 1
+                resolved_requests = resolved_segments[segment_index]
                 restored_messages = payload.get("messages")
                 if isinstance(restored_messages, list):
                     messages = _json_safe(restored_messages)
@@ -2493,7 +2523,7 @@ class HarnessRuntime:
             "tool_calls": int(run.get("tool_calls") or 0),
             "step": int(run.get("step") or 0),
         }
-        await self._append(
+        seq = await self._append(
             run_id,
             "CHECKPOINT_CREATED",
             {
@@ -2504,6 +2534,7 @@ class HarnessRuntime:
                 "tool_calls": int(run.get("tool_calls") or 0),
             },
         )
+        checkpoints[call["id"]]["seq"] = int(seq)
 
     async def _execute_tool(
         self,

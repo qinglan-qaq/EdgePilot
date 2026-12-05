@@ -572,6 +572,13 @@ async def test_interrupt_after_completed_is_rejected_without_events(
     assert not events_of(store, "run-done", "INTERRUPT_REQUESTED")
     assert not events_of(store, "run-done", "INTERRUPT_REJECTED")
 
+    runtime_outcome = await runtime.interrupt(
+        "run-done", InterruptRequest(instruction="still too late")
+    )
+    assert isinstance(runtime_outcome, dict)
+    assert runtime_outcome["status"] == "rejected"
+    assert store.load_events("run-done") == before
+
 
 @pytest.mark.asyncio
 async def test_interrupt_after_concurrent_finish_is_rejected(
@@ -722,6 +729,127 @@ async def test_interrupt_settles_every_call_in_assistant_turn(
 
 
 @pytest.mark.asyncio
+async def test_append_rollback_marker_does_not_skip_later_rewind(
+    store: SQLiteStateStore,
+) -> None:
+    """A stale one-shot rollback marker from APPEND must not skip a later REWIND."""
+    workspace = FakeWorkspace()
+    tools = BlockingTools(block_at=1)
+    llm = GatedLLM(
+        [
+            tool_response("step-1"),
+            LLMResponse(content="done"),
+            LLMResponse(content="done-again"),
+        ],
+        gate_on_call=2,
+    )
+    runtime = make_runtime(store, llm, tools, workspace, FakeSandbox())
+    controller = DuplexInterruptController(runtime)
+    run_id = "run-marker"
+
+    task = asyncio.create_task(
+        runtime.start({"goal": "marker", "sandbox_id": "sb-mk"}, run_id=run_id)
+    )
+    await wait_for(tools.blocked.is_set)
+    await controller.interrupt(
+        run_id,
+        InterruptRequest(
+            instruction="append first", mode=InterruptMode.APPEND_CONSTRAINT
+        ),
+    )
+    await wait_for(llm.entered.is_set)
+
+    await controller.interrupt(
+        run_id,
+        InterruptRequest(
+            instruction="重来",
+            mode=InterruptMode.REWIND_AND_BRANCH,
+            target_step_id="step-1",
+        ),
+    )
+    result = await task
+
+    assert result.status == RunState.COMPLETED
+    # First rollback belongs to the tool interrupt; the second proves the later
+    # REWIND did not reuse the stale marker and skip the real rollback.
+    assert workspace.rollback_calls == ["step-1", "step-1"]
+
+
+@pytest.mark.asyncio
+async def test_rewind_replay_reexecutes_target_tool(store: SQLiteStateStore) -> None:
+    """After restart, a reissued checkpoint step id executes instead of replaying."""
+    workspace = FakeWorkspace()
+    tools = BlockingTools(block_at=3)
+    llm = GatedLLM(
+        [
+            tool_response("step-1"),
+            tool_response("step-2"),
+            tool_response("step-3"),
+            LLMResponse(content="first-final"),
+        ],
+        gate_on_call=4,
+    )
+    runtime = make_runtime(store, llm, tools, workspace, FakeSandbox())
+    controller = DuplexInterruptController(runtime)
+    run_id = "run-reexecute"
+
+    task = asyncio.create_task(
+        runtime.start({"goal": "reexecute", "sandbox_id": "sb-rx"}, run_id=run_id)
+    )
+    await wait_for(tools.blocked.is_set)
+    await controller.interrupt(
+        run_id,
+        InterruptRequest(
+            instruction="重来",
+            mode=InterruptMode.REWIND_AND_BRANCH,
+            target_step_id="step-2",
+        ),
+    )
+    await wait_for(llm.entered.is_set)
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
+
+    fresh_tools = FakeTools()
+    fresh = make_runtime(
+        store,
+        ScriptedLLM(
+            [tool_response("step-2"), LLMResponse(content="done")]
+        ),
+        fresh_tools,
+        workspace,
+        FakeSandbox(),
+    )
+    resumed = await fresh.resume(run_id)
+
+    assert resumed.status == RunState.COMPLETED
+    assert fresh_tools.executions == ["write"]
+    assert resumed.tool_calls == 2
+    rewind_seq = events_of(store, run_id, "REWIND")[0]["seq"]
+    later = [
+        event
+        for event in store.load_events(run_id)
+        if event["seq"] > rewind_seq
+    ]
+    requests = [
+        event["payload"]
+        for event in later
+        if event["type"] == "TOOL_REQUEST"
+        and event["payload"].get("step_id") == "step-2"
+    ]
+    assert len(requests) == 1
+    results = [
+        event["payload"]
+        for event in later
+        if event["type"] == "TOOL_RESULT"
+        and event["payload"].get("step_id") == "step-2"
+        and not event["payload"].get("replayed")
+        and not event["payload"].get("stale")
+    ]
+    assert len(results) == 1
+
+
+@pytest.mark.asyncio
 async def test_rewind_is_event_sourced_and_resumes_after_restart(
     store: SQLiteStateStore,
 ) -> None:
@@ -765,6 +893,8 @@ async def test_rewind_is_event_sourced_and_resumes_after_restart(
     rewind_payload = rewind_events[0]["payload"]
     assert rewind_payload["target_step_id"] == "step-2"
     assert rewind_payload["step"] == 1
+    assert rewind_payload["tool_calls"] == 1
+    assert rewind_payload["checkpoint_seq"] > 0
     assert rewind_payload["checkpoint_order"] == ["step-1", "step-2"]
     restored = json.dumps(rewind_payload["messages"], ensure_ascii=False)
     assert "step-1" in restored
