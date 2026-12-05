@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -128,6 +129,20 @@ class GatedLLM:
         return self.response
 
 
+class GatedTools(FakeTools):
+    """Tool boundary fake that blocks inside ``execute`` until released."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = asyncio.Event()
+        self.gate = asyncio.Event()
+
+    async def execute(self, name: str, args: dict, ctx):
+        self.started.set()
+        await self.gate.wait()
+        return await super().execute(name, args, ctx)
+
+
 class SlowBudgetExceededStore(SQLiteStateStore):
     """Real store whose first BUDGET_EXCEEDED append blocks in a thread."""
 
@@ -170,6 +185,80 @@ def assert_tool_history_balanced(messages: list[dict]) -> None:
                 f"assistant tool_call {call_id!r} has no tool message"
             )
     assert tool_ids <= assistant_ids
+
+
+def seed_paused_after_llm_response(
+    store: SQLiteStateStore, run_id: str, *, usage_tokens: int = 100
+) -> None:
+    """Seed a paused run whose snapshot lags a persisted LLM_RESPONSE.
+
+    The snapshot is taken at PLANNING (budget consumed 0).  The LLM_RESPONSE
+    event then records ``usage_tokens`` and a PAUSE follows; no snapshot is
+    written after the response, exactly like a real pause between the response
+    append and the next transition.
+    """
+    config = RuntimeConfig().model_dump(mode="json")
+    task = {"goal": "seeded paused run"}
+    store.append_event(
+        run_id,
+        "RUN_CREATED",
+        {
+            "task": task,
+            "config": config,
+            "status": "INIT",
+            "trace_id": "trace-reconcile",
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "budget_started_at": 0.0,
+        },
+    )
+    planning_seq = store.append_event(
+        run_id, "STATE_CHANGED", {"from": "INIT", "to": "PLANNING"}
+    )
+    store.save_snapshot(
+        run_id,
+        planning_seq,
+        {
+            "run_id": run_id,
+            "state": "PLANNING",
+            "status": "PLANNING",
+            "messages": [{"role": "user", "content": task["goal"]}],
+            "tool_calls": 0,
+            "tokens": 0,
+            "config": config,
+            "task": task,
+            "step": 0,
+            "workspace_id": run_id,
+            "workspace_commit": None,
+            "step_ids": [],
+            "budget": {
+                "consumed": 0,
+                "reserved": 0,
+                "tool_calls": 0,
+                "started_at": 0.0,
+            },
+            "budget_started_at": 0.0,
+        },
+        None,
+    )
+    store.append_event(
+        run_id,
+        "LLM_REQUEST",
+        {"step_id": f"{run_id}:plan-0", "message_count": 1},
+    )
+    store.append_event(
+        run_id,
+        "LLM_RESPONSE",
+        {
+            "step_id": f"{run_id}:plan-0",
+            "usage": {"total_tokens": usage_tokens},
+            "content": "partial",
+            "tool_calls": [],
+            "model": "",
+        },
+    )
+    store.append_event(
+        run_id, "PAUSE", {"previous_state": "PLANNING", "reason": "paused"}
+    )
 
 
 @pytest.fixture
@@ -920,3 +1009,96 @@ async def test_concurrent_cancel_wins_over_budget_suspension(
         assert events[-1]["payload"]["error_code"] == "cancelled"
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_resume_reconciles_paused_tool_count_from_events(
+    store: SQLiteStateStore,
+) -> None:
+    """A pause after admission but before TOOL_RESULT must survive resume."""
+    run_id = "run-pause-tool-count"
+    guard = BudgetGuard(BudgetConfig(), clock=lambda: 0.0)
+    tools = GatedTools()
+    llm = ScriptedLLM([LLMResponse(tool_calls=[tool_call("c0")])])
+    runtime = make_runtime(store, llm, tools, budget=guard)
+    task = asyncio.create_task(
+        runtime.start({"goal": "pause in tool"}, run_id=run_id)
+    )
+
+    await wait_for(tools.started.is_set)
+    await runtime.pause(run_id)
+    tools.gate.set()
+    paused = await task
+
+    assert paused.status == RunState.INTERRUPTED
+    snapshot = store.load_latest_snapshot(run_id)
+    # The last snapshot is the pre-admission EXECUTING_TOOL transition.
+    assert snapshot["budget"]["tool_calls"] == 0
+    assert len(events_of(store, run_id, "TOOL_REQUEST")) == 1
+    assert events_of(store, run_id, "TOOL_RESULT") == []
+
+    fresh_guard = BudgetGuard(BudgetConfig(), clock=lambda: 0.0)
+    fresh = make_runtime(
+        store,
+        ScriptedLLM([LLMResponse(content="done")]),
+        FakeTools(),
+        budget=fresh_guard,
+    )
+    resumed = await fresh.resume(run_id)
+
+    assert resumed.status == RunState.COMPLETED
+    # The replay projection (interrupted TOOL_REQUEST) counts one admitted
+    # call even though the snapshot still says zero.
+    assert fresh_guard.snapshot(run_id)["tool_calls"] == 1
+
+
+@pytest.mark.asyncio
+async def test_resume_reconciles_consumed_tokens_from_replay(
+    store: SQLiteStateStore,
+) -> None:
+    run_id = "run-pause-consumed"
+    seed_paused_after_llm_response(store, run_id, usage_tokens=100)
+
+    snapshot = store.load_latest_snapshot(run_id)
+    assert snapshot["budget"]["consumed"] == 0
+    events = events_of(store, run_id, "LLM_RESPONSE")
+    assert events[0]["payload"]["usage"]["total_tokens"] == 100
+
+    fresh_guard = BudgetGuard(BudgetConfig(), clock=lambda: 0.0)
+    fresh = make_runtime(
+        store,
+        ScriptedLLM([LLMResponse(content="done")]),
+        FakeTools(),
+        budget=fresh_guard,
+    )
+    resumed = await fresh.resume(run_id)
+
+    assert resumed.status == RunState.COMPLETED
+    assert resumed.total_tokens == 100
+    # Snapshot lag (0) is reconciled against the replayed usage (100).
+    assert fresh_guard.snapshot(run_id)["consumed"] == 100
+    assert fresh_guard.snapshot(run_id)["reserved"] == 0
+
+
+@pytest.mark.asyncio
+async def test_cancelled_start_task_releases_llm_reservation(
+    store: SQLiteStateStore,
+) -> None:
+    """Cancelling the enclosing task must release via the finally path."""
+    run_id = "run-task-cancel"
+    guard = BudgetGuard(BudgetConfig(), clock=lambda: 0.0)
+    llm = GatedLLM(LLMResponse(content="unused"))
+    runtime = make_runtime(store, llm, FakeTools(), budget=guard)
+    task = asyncio.create_task(
+        runtime.start({"goal": "task cancelled"}, run_id=run_id)
+    )
+
+    await wait_for(llm.started.is_set)
+    assert guard.snapshot(run_id)["reserved"] == 4_096
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # No _fail/_RunCancelled handler ran; only the start() finally path did.
+    assert guard.snapshot(run_id)["reserved"] == 0

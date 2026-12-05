@@ -1472,11 +1472,22 @@ class HarnessRuntime:
         started_at = replay.get("budget_started_at")
         if started_at is None:
             started_at = state.get("started_at")
+        # A pause does not write a snapshot, so the latest snapshot can lag the
+        # replayed event stream.  Never let it under-count a hard cap: the
+        # counter is the larger of the snapshot and the replayed projection.
+        consumed_tokens = max(
+            int(state.get("consumed") or 0),
+            int(run.get("total_tokens") or 0),
+        )
+        tool_calls = max(
+            int(state.get("tool_calls") or 0),
+            int(run.get("tool_calls") or 0),
+        )
         try:
             restore(
                 run_id,
-                consumed_tokens=state.get("consumed", run["total_tokens"]),
-                tool_calls=state.get("tool_calls", run["tool_calls"]),
+                consumed_tokens=consumed_tokens,
+                tool_calls=tool_calls,
                 started_at=started_at,
             )
         except Exception as exc:
@@ -1498,7 +1509,12 @@ class HarnessRuntime:
         )
         if callable(release):
             try:
-                await self._call(release, run_id)
+                # Call a sync seam synchronously so this cleanup also works in
+                # a task that is unwinding from asyncio.CancelledError (the
+                # finally path must not depend on a new worker thread/future).
+                value = release(run_id)
+                if inspect.isawaitable(value):
+                    await value
             except Exception as exc:
                 logger.warning(
                     "budget reservation release failed for %s: %s",
