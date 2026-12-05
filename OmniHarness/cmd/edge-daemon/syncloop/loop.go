@@ -1,0 +1,1334 @@
+// Package syncloop connects the edge daemon's watcher, WAL and transport.
+//
+// It owns the live sync behaviours that the individual layers deliberately do
+// not: manifest construction with delete tombstones, watcher echo suppression,
+// ACK tracking and timeout resend, atomic application of cloud UPSERT/DELETE
+// frames, conflict materialisation, and the RECONCILE plan.
+package syncloop
+
+import (
+	"bytes"
+	"context"
+	cryptorand "crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/edgepilot/omniharness/edge-daemon/reconciler"
+	"github.com/edgepilot/omniharness/edge-daemon/store"
+	"github.com/edgepilot/omniharness/edge-daemon/watcher"
+)
+
+const (
+	defaultAckTimeout     = 5 * time.Second
+	defaultSuppressWindow = 2 * time.Second
+	chunkSize             = 262144
+	chunksPerFrame        = 18
+	// maxFullBytes keeps a full-content UPSERT under the 8 MiB JSON frame
+	// limit after base64 expansion (4/3) and envelope overhead.
+	maxFullBytes = 5 * 1024 * 1024
+	maxFileBytes = 100 * 1024 * 1024
+)
+
+// Store is the bbolt seam used by the loop.
+type Store interface {
+	Append(store.Event) error
+	Pending() ([]store.Event, error)
+	GetFile(string) (store.FileState, bool, error)
+	MarkAck(eventID string, revision uint64, sha string) error
+	GetMeta() (store.Meta, error)
+	PutMeta(store.Meta) error
+	PutConflict(store.Conflict) error
+	Snapshot() (store.StoreSnapshot, error)
+}
+
+// Transport is the outbound WebSocket seam. transport.Client satisfies it.
+type Transport interface {
+	Send(map[string]any) error
+}
+
+// Config is the resolved loop configuration.
+type Config struct {
+	WorkspaceID    string
+	DeviceID       string
+	LocalDir       string
+	Store          Store
+	Transport      Transport
+	Ignore         func(string) bool
+	AckTimeout     time.Duration
+	SuppressWindow time.Duration
+	Logger         *log.Logger
+}
+
+type tracked struct {
+	msg         map[string]any
+	eventID     string
+	sha         string
+	storeBacked bool
+	deadline    time.Time
+	attempts    int
+}
+
+type chunkBuffer struct {
+	path      string
+	fullSHA   string
+	totalSize int64
+	chunks    map[int64][]byte
+	msgIDs    []string
+	revision  uint64
+	base      *string
+}
+
+// Loop is the single-writer sync coordinator for one local directory.
+type Loop struct {
+	cfg Config
+
+	mu       sync.Mutex
+	suppress map[string]time.Time // path -> expiry (all hashes)
+	exact    map[string]time.Time // path + NUL + sha -> expiry
+	sent     map[string]*tracked
+
+	chunkMu sync.Mutex
+	chunks  map[string]*chunkBuffer
+}
+
+// New validates the configuration and returns a ready loop.
+func New(cfg Config) (*Loop, error) {
+	if strings.TrimSpace(cfg.WorkspaceID) == "" {
+		return nil, errors.New("syncloop: workspace id is required")
+	}
+	if strings.TrimSpace(cfg.LocalDir) == "" {
+		return nil, errors.New("syncloop: local dir is required")
+	}
+	if cfg.Store == nil {
+		return nil, errors.New("syncloop: store is required")
+	}
+	if cfg.Transport == nil {
+		return nil, errors.New("syncloop: transport is required")
+	}
+	if cfg.DeviceID == "" {
+		cfg.DeviceID = "local"
+	}
+	if cfg.AckTimeout <= 0 {
+		cfg.AckTimeout = defaultAckTimeout
+	}
+	if cfg.SuppressWindow <= 0 {
+		cfg.SuppressWindow = defaultSuppressWindow
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = log.Default()
+	}
+	abs, err := filepath.Abs(cfg.LocalDir)
+	if err != nil {
+		return nil, fmt.Errorf("syncloop: resolve local dir: %w", err)
+	}
+	cfg.LocalDir = abs
+	return &Loop{
+		cfg:      cfg,
+		suppress: make(map[string]time.Time),
+		exact:    make(map[string]time.Time),
+		sent:     make(map[string]*tracked),
+		chunks:   make(map[string]*chunkBuffer),
+	}, nil
+}
+
+// Run resends unacknowledged data messages until ctx is canceled.
+func (l *Loop) Run(ctx context.Context) error {
+	interval := l.cfg.AckTimeout / 2
+	if interval <= 0 {
+		interval = 10 * time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			l.resendExpired()
+		}
+	}
+}
+
+// HandleEvent is the watcher emit callback. Suppressed cloud-applied writes are
+// dropped here instead of being uploaded back as local changes.
+func (l *Loop) HandleEvent(e watcher.Event) {
+	if l.isSuppressed(e.Path, e.SHA256) {
+		return
+	}
+	sha := e.SHA256
+	if isDeleteOp(e.Op) {
+		sha = ""
+	}
+	eventID, err := newUUID()
+	if err != nil {
+		l.cfg.Logger.Printf("syncloop: generate event id: %v", err)
+		return
+	}
+	if err := l.cfg.Store.Append(store.Event{
+		EventID: eventID,
+		Path:    e.Path,
+		Op:      e.Op,
+		SHA256:  sha,
+	}); err != nil {
+		l.cfg.Logger.Printf("syncloop: append event for %s: %v", e.Path, err)
+		return
+	}
+	l.sendPath(e.Path, eventID, sha, false)
+}
+
+// Hello builds the HELLO frame sent on every connection.
+func (l *Loop) Hello() (map[string]any, error) {
+	manifest, err := l.BuildManifest()
+	if err != nil {
+		return nil, err
+	}
+	meta, err := l.cfg.Store.GetMeta()
+	if err != nil {
+		return nil, err
+	}
+	entries := make([]any, 0, len(manifest.Entries))
+	paths := make([]string, 0, len(manifest.Entries))
+	for p := range manifest.Entries {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		entry := manifest.Entries[p]
+		item := map[string]any{
+			"path":               p,
+			"sha256":             entry.SHA256,
+			"last_synced_sha256": entry.LastSyncedSHA256,
+			"deleted":            entry.Deleted,
+		}
+		if info, statErr := os.Stat(filepath.Join(l.cfg.LocalDir, filepath.FromSlash(p))); statErr == nil && !entry.Deleted {
+			item["size"] = info.Size()
+			item["mode"] = uint32(info.Mode().Perm())
+		} else {
+			item["size"] = 0
+			item["mode"] = uint32(0)
+		}
+		entries = append(entries, item)
+	}
+	return map[string]any{
+		"workspace_id":  l.cfg.WorkspaceID,
+		"device_id":     l.cfg.DeviceID,
+		"revision":      meta.LocalRevision,
+		"operation":     "HELLO",
+		"manifest_root": reconciler.ManifestRoot(manifest),
+		"manifest":      entries,
+		"timestamp":     time.Now().UTC().Format(time.RFC3339),
+	}, nil
+}
+
+// BuildManifest scans the local directory and merges store metadata. Paths the
+// store knows but the disk no longer has become Deleted tombstones; without
+// those a reconnect would silently resurrect them.
+func (l *Loop) BuildManifest() (reconciler.Manifest, error) {
+	snapshot, err := l.cfg.Store.Snapshot()
+	if err != nil {
+		return reconciler.Manifest{}, err
+	}
+	entries := make(map[string]reconciler.Entry)
+	err = filepath.WalkDir(l.cfg.LocalDir, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if d != nil && d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, ok := l.relPath(path)
+		if !ok {
+			return nil
+		}
+		if rel == "." {
+			return nil
+		}
+		if l.cfg.Ignore != nil && l.cfg.Ignore(rel) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		data, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return nil
+		}
+		sum := sha256.Sum256(data)
+		entry := reconciler.Entry{SHA256: hex.EncodeToString(sum[:])}
+		if state, ok := snapshot.Files[rel]; ok {
+			entry.LastSyncedSHA256 = state.LastSyncedSHA256
+		}
+		entries[rel] = entry
+		return nil
+	})
+	if err != nil {
+		return reconciler.Manifest{}, err
+	}
+	for p, state := range snapshot.Files {
+		if _, ok := entries[p]; ok {
+			continue
+		}
+		entries[p] = reconciler.Entry{Deleted: true, LastSyncedSHA256: state.LastSyncedSHA256}
+	}
+	return reconciler.Manifest{Entries: entries}, nil
+}
+
+// HandleMessage is the transport OnMessage callback.
+func (l *Loop) HandleMessage(msg map[string]any) {
+	op, _ := msg["operation"].(string)
+	switch op {
+	case "SYNC_ACK":
+		l.handleAck(msg)
+	case "RECONCILE":
+		l.handleReconcile(msg)
+	case "UPSERT":
+		l.handleInboundUpsert(msg)
+	case "DELETE":
+		l.handleInboundDelete(msg)
+	case "ERROR":
+		l.handleError(msg)
+	default:
+		l.cfg.Logger.Printf("syncloop: ignoring inbound operation %q", op)
+	}
+}
+
+func (l *Loop) handleAck(msg map[string]any) {
+	ackID, _ := msg["ack_msg_id"].(string)
+	revision := asUint(msg["applied_revision"])
+	needsFull, _ := msg["needs_full"].(bool)
+
+	l.mu.Lock()
+	entry := l.sent[ackID]
+	if entry != nil {
+		delete(l.sent, ackID)
+	}
+	l.mu.Unlock()
+	if entry == nil {
+		return
+	}
+	if needsFull && entry.storeBacked && entry.sha != "" {
+		path, _ := entry.msg["path"].(string)
+		if path != "" {
+			l.sendPath(path, entry.eventID, entry.sha, true)
+			return
+		}
+	}
+	if !entry.storeBacked {
+		return
+	}
+	if err := l.cfg.Store.MarkAck(entry.eventID, revision, entry.sha); err != nil &&
+		!errors.Is(err, store.ErrUnknownEvent) {
+		l.cfg.Logger.Printf("syncloop: mark ack %s: %v", entry.eventID, err)
+	}
+}
+
+func (l *Loop) handleError(msg map[string]any) {
+	code := stringField(msg, "code")
+	message := stringField(msg, "message")
+	retryable, _ := msg["retryable"].(bool)
+	ackID := stringField(msg, "ack_msg_id")
+	var entry *tracked
+	if ackID != "" {
+		l.mu.Lock()
+		entry = l.sent[ackID]
+		if entry != nil {
+			delete(l.sent, ackID)
+		}
+		l.mu.Unlock()
+	}
+	if entry != nil && entry.storeBacked && !retryable {
+		// A permanent rejection (for example the gateway saw a base-hash
+		// conflict) must not be retried forever. Clearing the pending event
+		// leaves the next HELLO/RECONCILE to resolve the path; the empty base
+		// makes both sides look changed rather than silently synced.
+		if err := l.cfg.Store.MarkAck(entry.eventID, 0, ""); err != nil &&
+			!errors.Is(err, store.ErrUnknownEvent) {
+			l.cfg.Logger.Printf("syncloop: clear rejected event %s: %v", entry.eventID, err)
+		}
+	}
+	l.cfg.Logger.Printf("syncloop: cloud error %s: %s", code, message)
+}
+
+func (l *Loop) resendExpired() {
+	now := time.Now()
+	var resend []*tracked
+	l.mu.Lock()
+	for _, entry := range l.sent {
+		if now.Before(entry.deadline) {
+			continue
+		}
+		entry.deadline = now.Add(l.cfg.AckTimeout)
+		entry.attempts++
+		resend = append(resend, entry)
+	}
+	l.mu.Unlock()
+	for _, entry := range resend {
+		if err := l.cfg.Transport.Send(entry.msg); err != nil {
+			l.cfg.Logger.Printf("syncloop: resend %s: %v", entry.eventID, err)
+		}
+	}
+}
+
+// --- outbound ---------------------------------------------------------------
+
+func (l *Loop) sendPath(path, eventID, sha string, forceFull bool) {
+	file, found, err := l.cfg.Store.GetFile(path)
+	if err != nil {
+		l.cfg.Logger.Printf("syncloop: read file state %s: %v", path, err)
+		return
+	}
+	var base *string
+	if found && file.LastSyncedSHA256 != "" {
+		value := file.LastSyncedSHA256
+		base = &value
+	} else if sha != "" {
+		// The previous upload may have reached the cloud even if its ACK was
+		// lost with the connection. Using an older pending event's hash as the
+		// base keeps the next write conflict-safe instead of clobbering a cloud
+		// change with a base-less UPSERT.
+		if pending, err := l.cfg.Store.Pending(); err == nil {
+			for i := len(pending) - 1; i >= 0; i-- {
+				event := pending[i]
+				if event.Path == path && event.EventID != eventID && event.SHA256 != "" {
+					value := event.SHA256
+					base = &value
+					break
+				}
+			}
+		}
+	}
+	meta, _ := l.cfg.Store.GetMeta()
+
+	if sha == "" {
+		msg := l.envelope("DELETE", path, eventID, meta.LocalRevision)
+		if base != nil {
+			msg["base_sha256"] = *base
+		}
+		l.sendTracked(msg, eventID, "", true)
+		return
+	}
+
+	data, err := os.ReadFile(filepath.Join(l.cfg.LocalDir, filepath.FromSlash(path)))
+	if err != nil {
+		l.cfg.Logger.Printf("syncloop: read %s: %v", path, err)
+		return
+	}
+	if len(data) > maxFileBytes {
+		l.cfg.Logger.Printf("syncloop: %s exceeds the 100 MiB limit (%d bytes)", path, len(data))
+		return
+	}
+	digest := sha256Hex(data)
+	if digest != sha {
+		// The file changed after the watcher computed its hash; send the
+		// current content under the current hash instead of a stale one.
+		sha = digest
+	}
+	if !forceFull && len(data) <= maxFullBytes {
+		msg := l.envelope("UPSERT", path, eventID, meta.LocalRevision)
+		msg["sha256"] = digest
+		if base != nil {
+			msg["base_sha256"] = *base
+		}
+		msg["patch_or_content"] = map[string]any{
+			"kind":     "full",
+			"sha256":   digest,
+			"data_b64": base64.StdEncoding.EncodeToString(data),
+		}
+		l.sendTracked(msg, eventID, digest, true)
+		return
+	}
+
+	chunks := splitChunks(data)
+	totalFrames := (len(chunks) + chunksPerFrame - 1) / chunksPerFrame
+	frameIndex := 0
+	for index := 0; index < len(chunks); index += chunksPerFrame {
+		end := index + chunksPerFrame
+		if end > len(chunks) {
+			end = len(chunks)
+		}
+		batch := chunks[index:end]
+		msg := l.envelope("UPSERT", path, eventID, meta.LocalRevision)
+		msg["sha256"] = digest
+		if base != nil && index == 0 {
+			msg["base_sha256"] = *base
+		}
+		msg["patch_or_content"] = map[string]any{
+			"kind":        "chunks",
+			"chunk_size":  chunkSize,
+			"full_sha256": digest,
+			"total_size":  len(data),
+			"chunks":      batch,
+		}
+		msg["chunk_index"] = frameIndex
+		msg["chunk_count"] = totalFrames
+		frameIndex++
+		l.sendTracked(msg, eventID, digest, true)
+	}
+}
+
+func splitChunks(data []byte) []any {
+	out := make([]any, 0, (len(data)+chunkSize-1)/chunkSize)
+	for offset := 0; offset < len(data); offset += chunkSize {
+		end := offset + chunkSize
+		if end > len(data) {
+			end = len(data)
+		}
+		piece := data[offset:end]
+		out = append(out, map[string]any{
+			"offset":   offset,
+			"sha256":   sha256Hex(piece),
+			"data_b64": base64.StdEncoding.EncodeToString(piece),
+		})
+	}
+	return out
+}
+
+func (l *Loop) envelope(op, path, eventID string, revision uint64) map[string]any {
+	msgID, _ := newUUID()
+	return map[string]any{
+		"msg_id":       msgID,
+		"event_id":     eventID,
+		"workspace_id": l.cfg.WorkspaceID,
+		"device_id":    l.cfg.DeviceID,
+		"revision":     revision,
+		"operation":    op,
+		"path":         path,
+		"timestamp":    time.Now().UTC().Format(time.RFC3339),
+	}
+}
+
+func (l *Loop) sendTracked(msg map[string]any, eventID, sha string, storeBacked bool) {
+	msgID, _ := msg["msg_id"].(string)
+	if msgID == "" {
+		return
+	}
+	l.mu.Lock()
+	l.sent[msgID] = &tracked{
+		msg:         cloneMap(msg),
+		eventID:     eventID,
+		sha:         sha,
+		storeBacked: storeBacked,
+		deadline:    time.Now().Add(l.cfg.AckTimeout),
+	}
+	l.mu.Unlock()
+	if err := l.cfg.Transport.Send(msg); err != nil {
+		l.cfg.Logger.Printf("syncloop: send %s: %v", eventID, err)
+	}
+}
+
+// --- reconcile --------------------------------------------------------------
+
+func (l *Loop) handleReconcile(msg map[string]any) {
+	remote, err := parseManifest(msg["manifest"])
+	if err != nil {
+		l.cfg.Logger.Printf("syncloop: invalid RECONCILE manifest: %v", err)
+		return
+	}
+	local, err := l.BuildManifest()
+	if err != nil {
+		l.cfg.Logger.Printf("syncloop: build local manifest: %v", err)
+		return
+	}
+	plan := reconciler.Plan(local, remote)
+
+	meta, _ := l.cfg.Store.GetMeta()
+	if revision := asUint(msg["revision"]); revision > meta.LastServerRevision {
+		meta.LastServerRevision = revision
+		meta.NeedsFullReconcile = false
+		if err := l.cfg.Store.PutMeta(meta); err != nil {
+			l.cfg.Logger.Printf("syncloop: update reconcile meta: %v", err)
+		}
+	}
+
+	for _, path := range plan.ToUpload {
+		entry := local.Entries[path]
+		sha := entry.SHA256
+		if entry.Deleted {
+			sha = ""
+		}
+		eventID := l.ensureEvent(path, sha)
+		if eventID == "" {
+			continue
+		}
+		l.sendPath(path, eventID, sha, false)
+	}
+	for _, conflict := range plan.Conflicts {
+		l.applyConflict(conflict)
+	}
+}
+
+// applyConflict renames the local version and records the conflict. The cloud
+// version at Path is written when the gateway pushes it (with conflict
+// metadata); this function never overwrites either side.
+func (l *Loop) applyConflict(c reconciler.Conflict) {
+	conflictPath := ""
+	localSHA := c.LocalSHA
+	if localSHA != "" {
+		renamed, err := reconciler.ApplyConflict(l.cfg.LocalDir, c)
+		switch {
+		case err == nil:
+			conflictPath = renamed
+			l.markSuppressed(renamed, localSHA)
+		case errors.Is(err, reconciler.ErrLocalFileMissing):
+			// Local delete vs remote change: nothing to rename.
+		default:
+			l.cfg.Logger.Printf("syncloop: conflict materialisation for %s: %v", c.Path, err)
+		}
+	}
+	if conflictPath == "" {
+		conflictPath = c.Path + ".local.conflict"
+	}
+	eventID := l.ensureConflictEvent(c)
+	record := store.Conflict{
+		EventID:           eventID,
+		Path:              c.Path,
+		LocalSHA256:       c.LocalSHA,
+		RemoteSHA256:      c.RemoteSHA,
+		BaseSHA256:        c.BaseSHA,
+		LocalConflictPath: conflictPath,
+	}
+	if err := l.cfg.Store.PutConflict(record); err != nil {
+		l.cfg.Logger.Printf("syncloop: record conflict %s: %v", c.Path, err)
+	}
+	msg := l.envelope("CONFLICT", c.Path, eventID, asUintFromMeta(l))
+	if c.RemoteSHA != "" {
+		msg["sha256"] = c.RemoteSHA
+	}
+	if c.BaseSHA != "" {
+		msg["base_sha256"] = c.BaseSHA
+	}
+	msg["conflict"] = map[string]any{
+		"path":                c.Path,
+		"local_sha256":        c.LocalSHA,
+		"remote_sha256":       c.RemoteSHA,
+		"base_sha256":         c.BaseSHA,
+		"local_conflict_path": conflictPath,
+	}
+	l.sendTracked(msg, eventID, "", false)
+}
+
+func (l *Loop) ensureConflictEvent(c reconciler.Conflict) string {
+	// Reuse an existing conflict record's event id when possible so a repeated
+	// RECONCILE does not multiply records.
+	snapshot, err := l.cfg.Store.Snapshot()
+	if err == nil {
+		for _, record := range snapshot.Conflicts {
+			if record.Path == c.Path && record.RemoteSHA256 == c.RemoteSHA {
+				return record.EventID
+			}
+		}
+	}
+	id, _ := newUUID()
+	return id
+}
+
+func (l *Loop) ensureEvent(path, sha string) string {
+	pending, err := l.cfg.Store.Pending()
+	if err == nil {
+		for i := len(pending) - 1; i >= 0; i-- {
+			event := pending[i]
+			if event.Path == path && event.SHA256 == sha {
+				return event.EventID
+			}
+		}
+	}
+	id, err := newUUID()
+	if err != nil {
+		return ""
+	}
+	op := "WRITE"
+	if sha == "" {
+		op = "REMOVE"
+	}
+	if err := l.cfg.Store.Append(store.Event{
+		EventID: id,
+		Path:    path,
+		Op:      op,
+		SHA256:  sha,
+	}); err != nil {
+		l.cfg.Logger.Printf("syncloop: append reconcile event %s: %v", path, err)
+		return ""
+	}
+	return id
+}
+
+// --- inbound ----------------------------------------------------------------
+
+func (l *Loop) handleInboundUpsert(msg map[string]any) {
+	path, err := validateRelPath(stringField(msg, "path"))
+	if err != nil {
+		l.cfg.Logger.Printf("syncloop: reject inbound path: %v", err)
+		return
+	}
+	sha := strings.ToLower(stringField(msg, "sha256"))
+	if !isHex64(sha) {
+		l.cfg.Logger.Printf("syncloop: reject inbound upsert %s: invalid sha256", path)
+		return
+	}
+	content, ok := msg["patch_or_content"].(map[string]any)
+	if !ok {
+		l.cfg.Logger.Printf("syncloop: reject inbound upsert %s: missing content", path)
+		return
+	}
+
+	var data []byte
+	var pendingACKs []string
+	kind := stringField(content, "kind")
+	switch kind {
+	case "full":
+		data, err = decodeFull(content, sha)
+	case "chunks":
+		var done bool
+		data, pendingACKs, done, err = l.accumulateChunks(msg, content, path)
+		if err == nil && !done {
+			return
+		}
+	default:
+		l.cfg.Logger.Printf("syncloop: unsupported inbound content kind %q for %s", kind, path)
+		return
+	}
+	if err != nil {
+		l.cfg.Logger.Printf("syncloop: decode inbound %s: %v", path, err)
+		return
+	}
+	if int64(len(data)) > maxFileBytes {
+		l.cfg.Logger.Printf("syncloop: inbound %s exceeds 100 MiB", path)
+		return
+	}
+
+	current, _ := l.currentHash(path)
+	base, hasBase := msg["base_sha256"].(string)
+	conflictInfo, hasConflict := parseConflict(msg["conflict"])
+	if hasConflict && conflictInfo.Path != path {
+		l.cfg.Logger.Printf("syncloop: conflict path %q does not match envelope %q", conflictInfo.Path, path)
+		return
+	}
+	if !hasConflict && hasBase && base != current && sha != current {
+		conflictInfo = conflictRecord(path, current, sha, base)
+		hasConflict = true
+	}
+	conflictPath := ""
+	if hasConflict {
+		var err error
+		conflictPath, err = l.materialiseInboundConflict(
+			path, conflictInfo, current, sha, stringField(msg, "event_id"),
+		)
+		if err != nil {
+			l.cfg.Logger.Printf("syncloop: inbound conflict %s: %v", path, err)
+			return
+		}
+	}
+
+	if err := l.writeAtomic(path, data); err != nil {
+		l.cfg.Logger.Printf("syncloop: write inbound %s: %v", path, err)
+		return
+	}
+	l.markSuppressed(path, sha)
+	l.recordInbound(msg, path, sha)
+	if hasConflict {
+		l.sendConflict(conflictInfo, msg, conflictPath)
+	}
+	if len(pendingACKs) > 0 {
+		for _, ackMsgID := range pendingACKs {
+			l.sendAck(ackMsgID, msg)
+		}
+	} else {
+		l.sendAck(stringField(msg, "msg_id"), msg)
+	}
+}
+
+func (l *Loop) handleInboundDelete(msg map[string]any) {
+	path, err := validateRelPath(stringField(msg, "path"))
+	if err != nil {
+		l.cfg.Logger.Printf("syncloop: reject inbound delete path: %v", err)
+		return
+	}
+	current, exists := l.currentHash(path)
+	base, hasBase := msg["base_sha256"].(string)
+	conflictInfo, hasConflict := parseConflict(msg["conflict"])
+	if hasConflict && conflictInfo.Path != path {
+		l.cfg.Logger.Printf("syncloop: conflict path %q does not match envelope %q", conflictInfo.Path, path)
+		return
+	}
+	if !hasConflict && hasBase && exists && base != current {
+		conflictInfo = conflictRecord(path, current, "", base)
+		hasConflict = true
+	}
+	conflictPath := ""
+	if hasConflict {
+		var err error
+		conflictPath, err = l.materialiseInboundConflict(
+			path, conflictInfo, current, "", stringField(msg, "event_id"),
+		)
+		if err != nil {
+			l.cfg.Logger.Printf("syncloop: delete conflict %s: %v", path, err)
+			return
+		}
+	}
+	if exists {
+		target := filepath.Join(l.cfg.LocalDir, filepath.FromSlash(path))
+		if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+			l.cfg.Logger.Printf("syncloop: remove inbound %s: %v", path, err)
+			return
+		}
+	}
+	l.markSuppressed(path, "")
+	l.recordInbound(msg, path, "")
+	if hasConflict {
+		l.sendConflict(conflictInfo, msg, conflictPath)
+	}
+	l.sendAck(stringField(msg, "msg_id"), msg)
+}
+
+func (l *Loop) materialiseInboundConflict(
+	path string,
+	conflict reconciler.Conflict,
+	current, remoteSHA, eventID string,
+) (string, error) {
+	if current == "" || conflict.LocalSHA == "" || current != conflict.LocalSHA {
+		// The local version is already gone (an earlier delivery renamed it) or
+		// does not match the reported conflict; never rename the cloud bytes.
+		return "", nil
+	}
+	renamed, err := reconciler.ApplyConflict(l.cfg.LocalDir, conflict)
+	if err != nil {
+		if errors.Is(err, reconciler.ErrLocalFileMissing) {
+			return "", nil
+		}
+		return "", err
+	}
+	l.markSuppressed(renamed, conflict.LocalSHA)
+	if eventID == "" {
+		eventID, _ = newUUID()
+	}
+	record := store.Conflict{
+		EventID:           eventID,
+		Path:              path,
+		LocalSHA256:       conflict.LocalSHA,
+		RemoteSHA256:      remoteSHA,
+		BaseSHA256:        conflict.BaseSHA,
+		LocalConflictPath: renamed,
+	}
+	if err := l.cfg.Store.PutConflict(record); err != nil {
+		l.cfg.Logger.Printf("syncloop: record inbound conflict %s: %v", path, err)
+	}
+	return renamed, nil
+}
+
+func (l *Loop) sendConflict(c reconciler.Conflict, inbound map[string]any, conflictPath string) {
+	eventID := stringField(inbound, "event_id")
+	if eventID == "" {
+		eventID, _ = newUUID()
+	}
+	if conflictPath == "" {
+		conflictPath = c.Path + ".local.conflict"
+	}
+	msg := l.envelope("CONFLICT", c.Path, eventID, asUint(inbound["revision"]))
+	if c.RemoteSHA != "" {
+		msg["sha256"] = c.RemoteSHA
+	}
+	if c.BaseSHA != "" {
+		msg["base_sha256"] = c.BaseSHA
+	}
+	msg["conflict"] = map[string]any{
+		"path":                c.Path,
+		"local_sha256":        c.LocalSHA,
+		"remote_sha256":       c.RemoteSHA,
+		"base_sha256":         c.BaseSHA,
+		"local_conflict_path": conflictPath,
+	}
+	l.sendTracked(msg, eventID, "", false)
+}
+
+func (l *Loop) recordInbound(msg map[string]any, path, sha string) {
+	eventID := stringField(msg, "event_id")
+	if eventID == "" {
+		return
+	}
+	op := "WRITE"
+	if sha == "" {
+		op = "REMOVE"
+	}
+	if err := l.cfg.Store.Append(store.Event{
+		EventID: eventID,
+		Path:    path,
+		Op:      op,
+		SHA256:  sha,
+	}); err != nil && !errors.Is(err, store.ErrEmptyEventID) {
+		l.cfg.Logger.Printf("syncloop: record inbound event %s: %v", eventID, err)
+	}
+	if err := l.cfg.Store.MarkAck(eventID, asUint(msg["revision"]), sha); err != nil &&
+		!errors.Is(err, store.ErrUnknownEvent) {
+		l.cfg.Logger.Printf("syncloop: ack inbound event %s: %v", eventID, err)
+	}
+}
+
+func (l *Loop) sendAck(ackMsgID string, inbound map[string]any) {
+	if ackMsgID == "" {
+		return
+	}
+	msgID, err := newUUID()
+	if err != nil {
+		return
+	}
+	revision := asUint(inbound["revision"])
+	msg := map[string]any{
+		"msg_id":           msgID,
+		"workspace_id":     l.cfg.WorkspaceID,
+		"device_id":        l.cfg.DeviceID,
+		"revision":         revision,
+		"operation":        "SYNC_ACK",
+		"ack_msg_id":       ackMsgID,
+		"applied_revision": revision,
+		"timestamp":        time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := l.cfg.Transport.Send(msg); err != nil {
+		l.cfg.Logger.Printf("syncloop: send ack %s: %v", ackMsgID, err)
+	}
+}
+
+func (l *Loop) accumulateChunks(
+	msg map[string]any, content map[string]any, path string,
+) ([]byte, []string, bool, error) {
+	fullSHA := strings.ToLower(stringField(content, "full_sha256"))
+	if !isHex64(fullSHA) {
+		return nil, nil, false, errors.New("chunks require full_sha256")
+	}
+	if envelopeSHA := strings.ToLower(stringField(msg, "sha256")); envelopeSHA != fullSHA {
+		return nil, nil, false, errors.New("chunk full_sha256 does not match envelope sha256")
+	}
+	totalSize, ok := asInt64(content["total_size"])
+	if !ok || totalSize < 0 {
+		return nil, nil, false, errors.New("chunk frames require total_size")
+	}
+	if totalSize > maxFileBytes {
+		return nil, nil, false, errors.New("file exceeds 100 MiB")
+	}
+	if chunkSizeValue, ok := asInt64(content["chunk_size"]); !ok || chunkSizeValue != chunkSize {
+		return nil, nil, false, errors.New("chunks require chunk_size 262144")
+	}
+
+	eventID := stringField(msg, "event_id")
+	l.chunkMu.Lock()
+	defer l.chunkMu.Unlock()
+	buffer := l.chunks[eventID]
+	if buffer == nil {
+		buffer = &chunkBuffer{
+			path:      path,
+			fullSHA:   fullSHA,
+			totalSize: totalSize,
+			chunks:    make(map[int64][]byte),
+			revision:  asUint(msg["revision"]),
+		}
+		if base, ok := msg["base_sha256"].(string); ok {
+			buffer.base = &base
+		}
+		l.chunks[eventID] = buffer
+	} else if buffer.path != path || buffer.fullSHA != fullSHA || buffer.totalSize != totalSize {
+		delete(l.chunks, eventID)
+		return nil, nil, false, errors.New("chunk frames disagree on path, sha256 or total_size")
+	}
+
+	rawChunks, ok := content["chunks"].([]any)
+	if !ok || len(rawChunks) == 0 {
+		return nil, nil, false, errors.New("chunk frames require chunks")
+	}
+	for _, raw := range rawChunks {
+		chunk, ok := raw.(map[string]any)
+		if !ok {
+			return nil, nil, false, errors.New("chunk must be an object")
+		}
+		offset, ok := asInt64(chunk["offset"])
+		if !ok || offset < 0 {
+			return nil, nil, false, errors.New("chunk offset must be non-negative")
+		}
+		encoded, _ := chunk["data_b64"].(string)
+		piece, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			return nil, nil, false, fmt.Errorf("chunk data_b64: %w", err)
+		}
+		if len(piece) > chunkSize {
+			return nil, nil, false, errors.New("chunk exceeds 262144 bytes")
+		}
+		declared := strings.ToLower(stringField(chunk, "sha256"))
+		if declared != sha256Hex(piece) {
+			return nil, nil, false, errors.New("chunk sha256 mismatch")
+		}
+		if offset+int64(len(piece)) > totalSize {
+			delete(l.chunks, eventID)
+			return nil, nil, false, errors.New("chunk extends past total_size")
+		}
+		if existing, ok := buffer.chunks[offset]; ok && !bytes.Equal(existing, piece) {
+			delete(l.chunks, eventID)
+			return nil, nil, false, errors.New("chunk offset reused with different bytes")
+		}
+		buffer.chunks[offset] = piece
+	}
+	buffer.msgIDs = append(buffer.msgIDs, stringField(msg, "msg_id"))
+
+	assembled := make([]byte, 0, totalSize)
+	for offset := int64(0); offset < totalSize; {
+		piece, ok := buffer.chunks[offset]
+		if !ok {
+			return nil, nil, false, nil
+		}
+		assembled = append(assembled, piece...)
+		offset += int64(len(piece))
+	}
+	if int64(len(assembled)) != totalSize {
+		return nil, nil, false, nil
+	}
+	if sha256Hex(assembled) != fullSHA {
+		delete(l.chunks, eventID)
+		return nil, nil, false, errors.New("assembled full_sha256 mismatch")
+	}
+	delete(l.chunks, eventID)
+	return assembled, append([]string(nil), buffer.msgIDs...), true, nil
+}
+
+// --- filesystem -------------------------------------------------------------
+
+func (l *Loop) currentHash(rel string) (string, bool) {
+	path := filepath.Join(l.cfg.LocalDir, filepath.FromSlash(rel))
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return "", false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", false
+	}
+	return sha256Hex(data), true
+}
+
+func (l *Loop) writeAtomic(rel string, data []byte) error {
+	target, err := secureJoin(l.cfg.LocalDir, rel)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
+	}
+	mode := os.FileMode(0o644)
+	if info, err := os.Stat(target); err == nil {
+		mode = info.Mode().Perm()
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(target), ".harness-sync-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Chmod(tmpName, mode); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+func secureJoin(root, rel string) (string, error) {
+	if _, err := validateRelPath(rel); err != nil {
+		return "", err
+	}
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	target := filepath.Join(rootAbs, filepath.FromSlash(rel))
+	inside, err := filepath.Rel(rootAbs, target)
+	if err != nil || inside == ".." || strings.HasPrefix(inside, ".."+string(filepath.Separator)) || filepath.IsAbs(inside) {
+		return "", fmt.Errorf("syncloop: path escapes local dir: %q", rel)
+	}
+	current := rootAbs
+	for _, part := range strings.Split(rel, "/") {
+		current = filepath.Join(current, part)
+		info, err := os.Lstat(current)
+		if err != nil {
+			if os.IsNotExist(err) {
+				break
+			}
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("syncloop: symlink component in %q", rel)
+		}
+	}
+	return target, nil
+}
+
+func validateRelPath(rel string) (string, error) {
+	if rel == "" || strings.ContainsRune(rel, 0) || strings.ContainsRune(rel, '\\') {
+		return "", fmt.Errorf("syncloop: invalid path %q", rel)
+	}
+	if strings.HasPrefix(rel, "/") || filepath.IsAbs(rel) || filepath.VolumeName(rel) != "" {
+		return "", fmt.Errorf("syncloop: absolute path %q", rel)
+	}
+	if filepath.ToSlash(filepath.Clean(rel)) != rel {
+		return "", fmt.Errorf("syncloop: non-clean path %q", rel)
+	}
+	for _, part := range strings.Split(rel, "/") {
+		if part == "" || part == "." || part == ".." {
+			return "", fmt.Errorf("syncloop: invalid segment in %q", rel)
+		}
+		if part == ".git" || part == ".harness_git" {
+			return "", fmt.Errorf("syncloop: reserved path %q", rel)
+		}
+	}
+	return rel, nil
+}
+
+// --- suppression ------------------------------------------------------------
+
+func (l *Loop) markSuppressed(path, sha string) {
+	expires := time.Now().Add(l.cfg.SuppressWindow)
+	l.mu.Lock()
+	l.suppress[path] = expires
+	if sha != "" {
+		l.exact[path+"\x00"+sha] = expires
+	}
+	l.mu.Unlock()
+}
+
+func (l *Loop) isSuppressed(path, sha string) bool {
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if expires, ok := l.suppress[path]; ok {
+		if now.Before(expires) {
+			return true
+		}
+		delete(l.suppress, path)
+	}
+	key := path + "\x00" + sha
+	if expires, ok := l.exact[key]; ok {
+		if now.Before(expires) {
+			return true
+		}
+		delete(l.exact, key)
+	}
+	return false
+}
+
+// --- helpers ----------------------------------------------------------------
+
+func (l *Loop) relPath(name string) (string, bool) {
+	rel, err := filepath.Rel(l.cfg.LocalDir, name)
+	if err != nil {
+		return "", false
+	}
+	rel = filepath.ToSlash(rel)
+	if rel == ".." || strings.HasPrefix(rel, "../") {
+		return "", false
+	}
+	return rel, true
+}
+
+func parseManifest(raw any) (reconciler.Manifest, error) {
+	items, ok := raw.([]any)
+	if !ok {
+		return reconciler.Manifest{}, errors.New("manifest must be an array")
+	}
+	entries := make(map[string]reconciler.Entry, len(items))
+	for _, item := range items {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			return reconciler.Manifest{}, errors.New("manifest entry must be an object")
+		}
+		path, err := validateRelPath(stringField(entry, "path"))
+		if err != nil {
+			return reconciler.Manifest{}, err
+		}
+		sha := strings.ToLower(stringField(entry, "sha256"))
+		if sha != "" && !isHex64(sha) {
+			return reconciler.Manifest{}, fmt.Errorf("manifest sha256 for %s is invalid", path)
+		}
+		deleted, _ := entry["deleted"].(bool)
+		entries[path] = reconciler.Entry{
+			SHA256:           sha,
+			LastSyncedSHA256: strings.ToLower(stringField(entry, "last_synced_sha256")),
+			Deleted:          deleted || sha == "",
+		}
+	}
+	return reconciler.Manifest{Entries: entries}, nil
+}
+
+func decodeFull(content map[string]any, expected string) ([]byte, error) {
+	encoded, _ := content["data_b64"].(string)
+	if encoded == "" {
+		return nil, errors.New("full content requires data_b64")
+	}
+	data, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, fmt.Errorf("data_b64: %w", err)
+	}
+	if int64(len(data)) > maxFileBytes {
+		return nil, errors.New("file exceeds 100 MiB")
+	}
+	if actual := sha256Hex(data); actual != expected {
+		return nil, fmt.Errorf("sha256 mismatch: expected %s, got %s", expected, actual)
+	}
+	return data, nil
+}
+
+func parseConflict(raw any) (reconciler.Conflict, bool) {
+	value, ok := raw.(map[string]any)
+	if !ok {
+		return reconciler.Conflict{}, false
+	}
+	path, err := validateRelPath(stringField(value, "path"))
+	if err != nil {
+		return reconciler.Conflict{}, false
+	}
+	return reconciler.Conflict{
+		Path:      path,
+		LocalSHA:  strings.ToLower(stringField(value, "local_sha256")),
+		RemoteSHA: strings.ToLower(stringField(value, "remote_sha256")),
+		BaseSHA:   strings.ToLower(stringField(value, "base_sha256")),
+	}, true
+}
+
+func conflictRecord(path, localSHA, remoteSHA, baseSHA string) reconciler.Conflict {
+	return reconciler.Conflict{Path: path, LocalSHA: localSHA, RemoteSHA: remoteSHA, BaseSHA: baseSHA}
+}
+
+func asUintFromMeta(l *Loop) uint64 {
+	meta, err := l.cfg.Store.GetMeta()
+	if err != nil {
+		return 0
+	}
+	return meta.LocalRevision
+}
+
+func isDeleteOp(op string) bool {
+	return strings.Contains(op, "REMOVE") || strings.Contains(op, "RENAME")
+}
+
+func stringField(m map[string]any, key string) string {
+	value, _ := m[key].(string)
+	return value
+}
+
+func asUint(value any) uint64 {
+	switch typed := value.(type) {
+	case uint64:
+		return typed
+	case int:
+		if typed < 0 {
+			return 0
+		}
+		return uint64(typed)
+	case int64:
+		if typed < 0 {
+			return 0
+		}
+		return uint64(typed)
+	case float64:
+		if typed < 0 {
+			return 0
+		}
+		return uint64(typed)
+	case json.Number:
+		parsed, _ := typed.Int64()
+		if parsed < 0 {
+			return 0
+		}
+		return uint64(parsed)
+	default:
+		return 0
+	}
+}
+
+func asInt64(value any) (int64, bool) {
+	switch typed := value.(type) {
+	case int:
+		return int64(typed), true
+	case int64:
+		return typed, true
+	case float64:
+		return int64(typed), true
+	case json.Number:
+		parsed, err := typed.Int64()
+		return parsed, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func isHex64(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for _, c := range value {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func cloneMap(src map[string]any) map[string]any {
+	raw, err := json.Marshal(src)
+	if err != nil {
+		return src
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return src
+	}
+	return out
+}
+
+func newUUID() (string, error) {
+	var b [16]byte
+	if _, err := io.ReadFull(cryptorand.Reader, b[:]); err != nil {
+		return "", err
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+}

@@ -50,6 +50,14 @@ CREATE TABLE IF NOT EXISTS file_index (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (workspace_id, path)
 );
+
+CREATE TABLE IF NOT EXISTS tombstones (
+    workspace_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    sha256 TEXT,
+    deleted_at TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, path)
+);
 """
 
 
@@ -270,11 +278,77 @@ class SyncStore:
                     updated_at or _utc_now(),
                 ),
             )
+            self._conn.execute(
+                "DELETE FROM tombstones WHERE workspace_id = ? AND path = ?",
+                (workspace_id, path),
+            )
 
     def remove_file(self, workspace_id: str, path: str) -> None:
-        """Drop a deleted file from the mirrored index (idempotent)."""
+        """Drop a deleted file from the index and keep a delete tombstone.
+
+        The tombstone is what lets a later HELLO tell an edge client that the
+        cloud deleted a path; without it the path looks "unknown" and the edge
+        would resurrect its local copy.
+        """
         with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT sha256 FROM file_index WHERE workspace_id = ? AND path = ?",
+                (workspace_id, path),
+            ).fetchone()
+            previous = row["sha256"] if row is not None else None
             self._conn.execute(
                 "DELETE FROM file_index WHERE workspace_id = ? AND path = ?",
                 (workspace_id, path),
             )
+            self._conn.execute(
+                """
+                INSERT INTO tombstones (workspace_id, path, sha256, deleted_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(workspace_id, path) DO UPDATE SET
+                    sha256 = COALESCE(excluded.sha256, tombstones.sha256),
+                    deleted_at = excluded.deleted_at
+                """,
+                (workspace_id, path, previous, _utc_now()),
+            )
+
+    def list_files(self, workspace_id: str) -> list[dict[str, Any]]:
+        """Return the mirrored live file index ordered by path."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT workspace_id, path, sha256, size, mode, updated_at
+                FROM file_index WHERE workspace_id = ? ORDER BY path
+                """,
+                (workspace_id,),
+            ).fetchall()
+        return [
+            {
+                "workspace_id": row["workspace_id"],
+                "path": row["path"],
+                "sha256": row["sha256"],
+                "size": int(row["size"]),
+                "mode": int(row["mode"]),
+                "updated_at": row["updated_at"],
+            }
+            for row in rows
+        ]
+
+    def list_tombstones(self, workspace_id: str) -> list[dict[str, Any]]:
+        """Return delete tombstones ordered by path."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT workspace_id, path, sha256, deleted_at
+                FROM tombstones WHERE workspace_id = ? ORDER BY path
+                """,
+                (workspace_id,),
+            ).fetchall()
+        return [
+            {
+                "workspace_id": row["workspace_id"],
+                "path": row["path"],
+                "sha256": row["sha256"],
+                "deleted_at": row["deleted_at"],
+            }
+            for row in rows
+        ]

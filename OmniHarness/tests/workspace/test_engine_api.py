@@ -719,3 +719,124 @@ def test_files_batch_preserves_executable_mode(tmp_path, monkeypatch) -> None:
 
     assert response.status_code == 200
     assert (target.stat().st_mode & 0o777) == 0o755
+
+
+def test_read_file_returns_raw_bytes(tmp_path, monkeypatch) -> None:
+    payload = b"\x00binary\xff\n"
+    target = tmp_path / "ws1" / "nested" / "blob.bin"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(payload)
+    engine_mod = _reload_engine(monkeypatch, tmp_path)
+    _install_fake(monkeypatch, engine_mod, FakeDocker())
+    client = TestClient(engine_mod.app)
+
+    response = client.get(
+        "/internal/v1/workspaces/ws1/files",
+        params={"path": "nested/blob.bin"},
+        headers=_headers(),
+    )
+
+    assert response.status_code == 200
+    assert response.content == payload
+    assert response.headers["content-type"] == "application/octet-stream"
+
+
+def test_read_file_requires_bearer(tmp_path, monkeypatch) -> None:
+    target = tmp_path / "ws1" / "a.py"
+    target.parent.mkdir(parents=True)
+    target.write_text("print(1)\n", encoding="utf-8")
+    engine_mod = _reload_engine(monkeypatch, tmp_path)
+    _install_fake(monkeypatch, engine_mod, FakeDocker())
+    client = TestClient(engine_mod.app)
+
+    response = client.get(
+        "/internal/v1/workspaces/ws1/files", params={"path": "a.py"}
+    )
+
+    assert response.status_code == 401
+    assert response.json()["code"] == "auth_failed"
+
+
+def test_read_file_missing_is_file_not_found(tmp_path, monkeypatch) -> None:
+    (tmp_path / "ws1").mkdir()
+    engine_mod = _reload_engine(monkeypatch, tmp_path)
+    _install_fake(monkeypatch, engine_mod, FakeDocker())
+    client = TestClient(engine_mod.app)
+
+    response = client.get(
+        "/internal/v1/workspaces/ws1/files",
+        params={"path": "missing.py"},
+        headers=_headers(),
+    )
+
+    assert response.status_code == 404
+    assert response.json()["code"] == "file_not_found"
+
+
+def test_read_file_unknown_workspace_does_not_create_it(tmp_path, monkeypatch) -> None:
+    engine_mod = _reload_engine(monkeypatch, tmp_path)
+    _install_fake(monkeypatch, engine_mod, FakeDocker())
+    client = TestClient(engine_mod.app)
+
+    response = client.get(
+        "/internal/v1/workspaces/absent/files",
+        params={"path": "a.py"},
+        headers=_headers(),
+    )
+
+    assert response.status_code == 404
+    assert response.json()["code"] == "workspace_not_found"
+    assert not (tmp_path / "absent").exists()
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "../../etc/passwd",
+        "/etc/passwd",
+        "C:/windows/win.ini",
+        "dir\\a.py",
+        "a\x00.py",
+        ".git/config",
+        ".harness_git/hooks/pre-commit",
+    ],
+)
+def test_read_file_rejects_escape_and_reserved_paths(
+    tmp_path, monkeypatch, bad_path: str
+) -> None:
+    (tmp_path / "ws1").mkdir()
+    engine_mod = _reload_engine(monkeypatch, tmp_path)
+    _install_fake(monkeypatch, engine_mod, FakeDocker())
+    client = TestClient(engine_mod.app)
+
+    response = client.get(
+        "/internal/v1/workspaces/ws1/files",
+        params={"path": bad_path},
+        headers=_headers(),
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["code"] == "path_escape"
+
+
+def test_read_file_does_not_follow_symlink(tmp_path, monkeypatch) -> None:
+    workspace = tmp_path / "ws1"
+    workspace.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"secret\n")
+    try:
+        os.symlink(outside, workspace / "link.txt")
+    except (OSError, NotImplementedError):
+        pytest.skip("host cannot create a file symlink")
+    engine_mod = _reload_engine(monkeypatch, tmp_path)
+    _install_fake(monkeypatch, engine_mod, FakeDocker())
+    client = TestClient(engine_mod.app)
+
+    response = client.get(
+        "/internal/v1/workspaces/ws1/files",
+        params={"path": "link.txt"},
+        headers=_headers(),
+    )
+
+    assert response.status_code == 400
+    assert response.json()["code"] == "path_escape"

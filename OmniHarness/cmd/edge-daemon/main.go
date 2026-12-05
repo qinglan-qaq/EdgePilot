@@ -1,8 +1,9 @@
 // Command edge-daemon is the OmniHarness edge sync daemon.
 //
-// It assembles the config, bbolt WAL, filesystem watcher, and WebSocket
-// transport. The reconcile/sync loop that connects watcher events to store and
-// transport is added in Task 9; this task stops at process assembly.
+// It assembles the config, bbolt WAL, filesystem watcher, WebSocket transport,
+// and the syncloop coordinator that connects watcher events to the durable WAL
+// and the cloud gateway. SIGINT/SIGTERM stops the watcher, drains its debounce
+// flush, waits for readers, then closes bbolt.
 package main
 
 import (
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/edgepilot/omniharness/edge-daemon/store"
+	"github.com/edgepilot/omniharness/edge-daemon/syncloop"
 	"github.com/edgepilot/omniharness/edge-daemon/transport"
 	"github.com/edgepilot/omniharness/edge-daemon/watcher"
 )
@@ -47,7 +49,8 @@ func main() {
 }
 
 // run is the process assembly seam. It returns after SIGINT/SIGTERM has
-// canceled the context and the store has been closed (flushing bbolt).
+// canceled the context, the watcher has flushed, and the store has been closed
+// (flushing bbolt).
 func run(args []string, getenv func(string) string) error {
 	cfg, err := parseConfig(args, getenv)
 	if err != nil {
@@ -61,14 +64,21 @@ func run(args []string, getenv func(string) string) error {
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
 	}
-	// Close runs bbolt's close path, which flushes the WAL before exit.
+	// Close runs after every goroutine that may write to bbolt has been joined.
 	defer func() {
 		_ = st.Close()
 	}()
 
-	// The emit callback is intentionally empty in Task 6. Task 9 wires these
-	// events into store.Append and transport.Send.
-	w, err := watcher.New(cfg.LocalDir, time.Duration(cfg.DebounceMS)*time.Millisecond, nil, func(watcher.Event) {})
+	// The watcher emits into a bounded channel. On shutdown it flushes the
+	// current debounce window before Run returns, so the channel is closed only
+	// after that flush.
+	events := make(chan watcher.Event, 256)
+	w, err := watcher.New(
+		cfg.LocalDir,
+		time.Duration(cfg.DebounceMS)*time.Millisecond,
+		nil,
+		func(event watcher.Event) { events <- event },
+	)
 	if err != nil {
 		return fmt.Errorf("start watcher: %w", err)
 	}
@@ -79,23 +89,67 @@ func run(args []string, getenv func(string) string) error {
 		WorkspaceID: cfg.WorkspaceID,
 		DeviceID:    "local",
 	}
+	loop, err := syncloop.New(syncloop.Config{
+		WorkspaceID: cfg.WorkspaceID,
+		DeviceID:    "local",
+		LocalDir:    cfg.LocalDir,
+		Store:       st,
+		Transport:   client,
+		Ignore:      w.Ignored,
+	})
+	if err != nil {
+		return err
+	}
+	client.OnMessage = loop.HandleMessage
+	client.Hello = loop.Hello
 
 	transportErr := make(chan error, 1)
 	go func() { transportErr <- client.Run(ctx) }()
-	go w.Run(ctx)
 
+	loopErr := make(chan error, 1)
+	go func() { loopErr <- loop.Run(ctx) }()
+
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		w.Run(ctx)
+		close(events)
+	}()
+
+	eventDone := make(chan struct{})
+	go func() {
+		defer close(eventDone)
+		for event := range events {
+			loop.HandleEvent(event)
+		}
+	}()
+
+	var transportFailure error
+	transportReturned := false
 	select {
 	case <-ctx.Done():
-		// Wait for the transport to observe cancellation and close its socket
-		// before the deferred store.Close flushes the WAL.
-		<-transportErr
-		return nil
 	case err := <-transportErr:
+		transportReturned = true
 		if err != nil && !errors.Is(err, context.Canceled) {
-			return fmt.Errorf("transport: %w", err)
+			transportFailure = fmt.Errorf("transport: %w", err)
 		}
-		return nil
+		// Stop the watcher and transport together rather than leaving one half
+		// running after the other failed.
+		stop()
 	}
+
+	// Wait for the watcher's final flush, the forwarding goroutine, and any
+	// in-flight transport reader before returning (and closing bbolt).
+	<-watchDone
+	<-eventDone
+	if !transportReturned {
+		<-transportErr
+	}
+	<-loopErr
+	if transportFailure != nil {
+		return transportFailure
+	}
+	return nil
 }
 
 // parseConfig resolves flags with environment fallbacks, validates the required

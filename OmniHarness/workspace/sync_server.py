@@ -36,6 +36,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from proto import validate_message
 
+from .engine_client import EngineClient
 from .models import FileBatchResult, HarnessError
 from .paths import (
     assert_workspace_id,
@@ -174,8 +175,12 @@ def _sync_token() -> str:
     return os.environ.get("HARNESS_SYNC_TOKEN") or ""
 
 
-def _authorized(authorization: str | None, query_token: str | None = None) -> bool:
-    expected = _sync_token()
+def _authorized(
+    authorization: str | None,
+    query_token: str | None = None,
+    expected_token: str | None = None,
+) -> bool:
+    expected = _sync_token() if expected_token is None else expected_token
     if not expected:
         return True
     candidates: list[str] = []
@@ -210,13 +215,18 @@ def _validation_detail(exc: jsonschema.ValidationError) -> dict[str, Any]:
     }
 
 
-def _error_envelope(exc: HarnessError) -> dict[str, Any]:
+def _error_envelope(
+    exc: HarnessError, ack_msg_id: str | None = None
+) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "operation": "ERROR",
         "code": exc.code,
         "message": exc.message,
         "detail": exc.detail,
     }
+    if ack_msg_id:
+        # Correlates a failed data message so the edge can stop resending it.
+        payload["ack_msg_id"] = ack_msg_id
     if exc.retryable:
         payload["retryable"] = True
     return payload
@@ -518,6 +528,166 @@ def _canonical_relative_path(rel_path: str) -> str:
     return "/".join(parts)
 
 
+_RESERVED_SEGMENTS = frozenset({".git", ".harness_git"})
+
+
+def _manifest_path(raw: object) -> str:
+    """Validate a path that appears in a manifest (no filesystem access)."""
+    if not isinstance(raw, str):
+        raise HarnessError("sync_protocol_invalid", "manifest path must be a string")
+    if not raw or "\x00" in raw or "\\" in raw:
+        raise HarnessError(
+            "path_escape", f"manifest path must be a POSIX relative path: {raw!r}"
+        )
+    if raw.startswith("/") or re.match(r"^[a-zA-Z]:", raw):
+        raise HarnessError(
+            "path_escape", f"manifest path must be relative: {raw!r}"
+        )
+    canonical = _canonical_relative_path(raw)
+    if any(part in _RESERVED_SEGMENTS for part in canonical.split("/")):
+        raise HarnessError(
+            "path_escape", f"manifest path targets a reserved directory: {raw!r}"
+        )
+    return canonical
+
+
+def _normalise_manifest(manifest: object) -> list[dict[str, Any]]:
+    """Validate and normalise a protocol manifest array into canonical entries."""
+    if not isinstance(manifest, list):
+        raise HarnessError("sync_protocol_invalid", "manifest must be an array")
+    entries: dict[str, dict[str, Any]] = {}
+    for index, item in enumerate(manifest):
+        if not isinstance(item, dict):
+            raise HarnessError(
+                "sync_protocol_invalid",
+                "manifest entry must be an object",
+                detail={"index": index},
+            )
+        path = _manifest_path(item.get("path"))
+        sha = item.get("sha256") or ""
+        if sha and (not isinstance(sha, str) or not _HEX64.match(sha)):
+            raise HarnessError(
+                "sync_protocol_invalid",
+                "manifest sha256 must be 64 hex characters",
+                detail={"path": path},
+            )
+        base = item.get("last_synced_sha256") or ""
+        if base and (not isinstance(base, str) or not _HEX64.match(base)):
+            raise HarnessError(
+                "sync_protocol_invalid",
+                "manifest last_synced_sha256 must be 64 hex characters",
+                detail={"path": path},
+            )
+        deleted = bool(item.get("deleted")) or not sha
+        size = item.get("size", 0)
+        mode = item.get("mode", 0)
+        entries[path] = {
+            "path": path,
+            "sha256": "" if deleted else str(sha),
+            "last_synced_sha256": str(base),
+            "deleted": deleted,
+            "size": int(size) if isinstance(size, int) and not isinstance(size, bool) else 0,
+            "mode": int(mode) if isinstance(mode, int) and not isinstance(mode, bool) else 0,
+        }
+    return [entries[path] for path in sorted(entries)]
+
+
+def _manifest_root(entries: list[dict[str, Any]]) -> str:
+    """Compute the §7.1.3 Merkle root over canonical manifest entries."""
+    digest = hashlib.sha256()
+    for entry in sorted(entries, key=lambda item: item["path"]):
+        sha = "" if entry.get("deleted") else str(entry.get("sha256") or "")
+        digest.update(entry["path"].encode("utf-8"))
+        digest.update(b"\x00")
+        digest.update(sha.encode("ascii"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def _store_manifest(store: SyncStore | None, workspace_id: str) -> list[dict[str, Any]]:
+    """Build the cloud-side manifest from the gateway's mirrored index."""
+    if store is None:
+        return []
+    entries: dict[str, dict[str, Any]] = {}
+    for item in store.list_files(workspace_id):
+        entries[item["path"]] = {
+            "path": item["path"],
+            "sha256": item["sha256"],
+            "last_synced_sha256": "",
+            "deleted": False,
+            "size": int(item["size"]),
+            "mode": int(item["mode"]),
+        }
+    for item in store.list_tombstones(workspace_id):
+        path = item["path"]
+        if path in entries:
+            continue
+        entries[path] = {
+            "path": path,
+            "sha256": "",
+            "last_synced_sha256": item.get("sha256") or "",
+            "deleted": True,
+            "size": 0,
+            "mode": 0,
+        }
+    return [entries[path] for path in sorted(entries)]
+
+
+def _plan_sync(
+    local: list[dict[str, Any]], remote: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Port of the §7.1.4 three-way matrix used by the Go reconciler."""
+    local_map = {entry["path"]: entry for entry in local}
+    remote_map = {entry["path"]: entry for entry in remote}
+    to_upload: list[str] = []
+    to_download: list[str] = []
+    conflicts: list[dict[str, Any]] = []
+
+    for path in sorted(set(local_map) | set(remote_map)):
+        l_entry = local_map.get(path)
+        r_entry = remote_map.get(path)
+        if l_entry is not None and r_entry is None:
+            if not l_entry.get("deleted"):
+                to_upload.append(path)
+            continue
+        if l_entry is None and r_entry is not None:
+            if not r_entry.get("deleted"):
+                to_download.append(path)
+            continue
+        assert l_entry is not None and r_entry is not None
+        base = l_entry.get("last_synced_sha256") or ""
+        local_deleted = bool(l_entry.get("deleted"))
+        remote_deleted = bool(r_entry.get("deleted"))
+        local_sha = "" if local_deleted else str(l_entry.get("sha256") or "")
+        remote_sha = "" if remote_deleted else str(r_entry.get("sha256") or "")
+        local_changed = local_deleted or local_sha != base
+        remote_changed = remote_deleted or remote_sha != base
+        if not local_changed and not remote_changed:
+            continue
+        if local_changed and not remote_changed:
+            to_upload.append(path)
+        elif not local_changed and remote_changed:
+            to_download.append(path)
+        elif not local_deleted and not remote_deleted and local_sha == remote_sha:
+            continue
+        elif local_deleted and remote_deleted:
+            continue
+        else:
+            conflicts.append(
+                {
+                    "path": path,
+                    "local_sha256": local_sha,
+                    "remote_sha256": remote_sha,
+                    "base_sha256": base,
+                    "local_conflict_path": f"{path}.local.conflict",
+                }
+            )
+    return {
+        "to_upload": to_upload,
+        "to_download": to_download,
+        "conflicts": conflicts,
+    }
+
 
 def _error_body(exc: HarnessError, request: Request) -> dict[str, Any]:
     body: dict[str, Any] = {
@@ -546,8 +716,14 @@ class SyncGateway:
         self.checkpoint_on_sync = checkpoint_on_sync
         self.workspaces_root = workspaces_root
         self.connections: ConnectionManager | None = None
+        # Multi-frame chunk accumulation for edge -> cloud pushes:
+        # event_id -> {path, full_sha256, total_size, chunks{offset: bytes},
+        #              msg_ids[], base_sha256}
+        self._chunk_buffers: dict[str, dict[str, Any]] = {}
 
-    async def handle_message(self, workspace_id: str, msg: dict) -> dict:
+    async def handle_message(
+        self, workspace_id: str, msg: dict
+    ) -> dict | list[dict] | None:
         if not isinstance(msg, dict):
             raise HarnessError("sync_protocol_invalid", "message must be a JSON object")
 
@@ -563,7 +739,7 @@ class SyncGateway:
         # error, and before any engine read/write.
         preview_operation = msg.get("operation")
         preview_path = msg.get("path")
-        if preview_operation in {"UPSERT", "DELETE"} and isinstance(
+        if preview_operation in {"UPSERT", "DELETE", "CONFLICT"} and isinstance(
             preview_path, str
         ):
             resolve_workspace_path(
@@ -590,6 +766,13 @@ class SyncGateway:
             )
 
         operation = msg.get("operation")
+        if operation == "HELLO":
+            return await self._handle_hello(workspace_id, msg)
+        if operation == "SYNC_ACK":
+            self._handle_sync_ack(workspace_id, msg)
+            return None
+        if operation == "CONFLICT":
+            return self._handle_conflict(workspace_id, msg)
         if operation not in {"UPSERT", "DELETE"}:
             raise HarnessError(
                 "sync_protocol_invalid",
@@ -614,7 +797,9 @@ class SyncGateway:
             return await self._handle_delete(workspace_id, msg)
         return await self._handle_upsert(workspace_id, msg)
 
-    async def _handle_upsert(self, workspace_id: str, msg: dict) -> dict:
+    async def _handle_upsert(
+        self, workspace_id: str, msg: dict
+    ) -> dict | list[dict] | None:
         content = msg.get("patch_or_content")
         if not isinstance(content, dict):
             raise HarnessError(
@@ -624,11 +809,19 @@ class SyncGateway:
         kind = content.get("kind", "full" if "data_b64" in content else "")
         expected_sha = msg["sha256"]
         base_for_op = msg.get("base_sha256")
+        pending_acks: list[str] = []
 
         if kind == "full":
             data = _decode_full_content(content, expected_sha)
         elif kind == "chunks":
-            data = _assemble_chunks(content, expected_sha)
+            if content.get("total_size") is not None:
+                collected = self._collect_chunks(workspace_id, msg, content, path)
+                if collected is None:
+                    return None
+                data, pending_acks = collected
+                base_for_op = content.get("base_sha256") or base_for_op
+            else:
+                data = _assemble_chunks(content, expected_sha)
         elif kind == "unified_diff":
             data, reason = await self._apply_diff_content(
                 workspace_id, path, msg, content
@@ -663,7 +856,148 @@ class SyncGateway:
                 "data_b64": base64.b64encode(data).decode("ascii"),
             },
         }
-        return await self._apply_batch(workspace_id, msg, op, data)
+        batch_id = msg["event_id"] if pending_acks else msg["msg_id"]
+        ack = await self._apply_batch(workspace_id, msg, op, data, batch_id)
+        if not pending_acks:
+            return ack
+        revision = ack["applied_revision"]
+        acks: list[dict] = [ack]
+        for ack_msg_id in pending_acks:
+            if ack_msg_id == msg["msg_id"]:
+                continue
+            acks.append(
+                self._ack({**msg, "msg_id": ack_msg_id}, workspace_id, revision)
+            )
+        return acks
+
+    def _collect_chunks(
+        self, workspace_id: str, msg: dict, content: dict, path: str
+    ) -> tuple[bytes, list[str]] | None:
+        """Accumulate one multi-frame chunk push.
+
+        Frames share ``event_id``; sequence metadata lives in
+        ``patch_or_content`` (``total_size`` plus chunk offsets).  Returns None
+        until the last byte is present, then the assembled bytes and every
+        msg_id that must be ACKed.
+        """
+        event_id = msg["event_id"]
+        full_sha = str(content.get("full_sha256") or "")
+        expected_sha = str(msg["sha256"])
+        if not _HEX64.match(full_sha) or full_sha.lower() != expected_sha.lower():
+            raise HarnessError(
+                "sync_protocol_invalid",
+                "chunk frame full_sha256 must match envelope sha256",
+            )
+        total_size = content.get("total_size")
+        if not isinstance(total_size, int) or isinstance(total_size, bool) or total_size < 0:
+            raise HarnessError(
+                "sync_protocol_invalid", "chunk frames require an integer total_size"
+            )
+        if total_size > MAX_FILE_BYTES:
+            raise HarnessError(
+                "quota_exceeded",
+                "file exceeds the 100 MiB sync limit",
+                detail={"size": total_size, "limit": MAX_FILE_BYTES},
+            )
+        chunk_size = content.get("chunk_size")
+        if chunk_size != CHUNK_SIZE:
+            raise HarnessError(
+                "sync_protocol_invalid",
+                f"chunks require chunk_size={CHUNK_SIZE}",
+                detail={"chunk_size": chunk_size},
+            )
+
+        buffer = self._chunk_buffers.get(event_id)
+        if buffer is None:
+            buffer = {
+                "path": path,
+                "full_sha256": full_sha.lower(),
+                "total_size": total_size,
+                "chunks": {},
+                "msg_ids": [],
+                "base_sha256": msg.get("base_sha256"),
+            }
+            self._chunk_buffers[event_id] = buffer
+        elif (
+            buffer["path"] != path
+            or buffer["full_sha256"] != full_sha.lower()
+            or buffer["total_size"] != total_size
+        ):
+            self._chunk_buffers.pop(event_id, None)
+            raise HarnessError(
+                "sync_protocol_invalid",
+                "chunk frames disagree on path, sha256 or total_size",
+                detail={"event_id": event_id},
+            )
+
+        chunks = content.get("chunks")
+        if not isinstance(chunks, list) or not chunks:
+            raise HarnessError(
+                "sync_protocol_invalid", "chunk frames require a non-empty chunks list"
+            )
+        for chunk in chunks:
+            if not isinstance(chunk, dict):
+                raise HarnessError("sync_protocol_invalid", "chunk must be an object")
+            offset = chunk.get("offset")
+            if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+                raise HarnessError(
+                    "sync_protocol_invalid", "chunk offset must be a non-negative integer"
+                )
+            data_b64 = chunk.get("data_b64")
+            if not isinstance(data_b64, str):
+                raise HarnessError("sync_protocol_invalid", "chunk requires data_b64")
+            try:
+                piece = base64.b64decode(data_b64, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise HarnessError(
+                    "sync_protocol_invalid", "chunk data_b64 is not valid base64"
+                ) from exc
+            if len(piece) > chunk_size:
+                raise HarnessError(
+                    "sync_protocol_invalid",
+                    f"chunk exceeds the {CHUNK_SIZE} byte limit",
+                )
+            declared = chunk.get("sha256")
+            if not isinstance(declared, str) or not _HEX64.match(declared):
+                raise HarnessError(
+                    "sync_protocol_invalid", "chunk requires a 64 hex sha256"
+                )
+            if declared.lower() != _sha256_hex(piece):
+                raise HarnessError(
+                    "sync_protocol_invalid", "chunk sha256 mismatch"
+                )
+            if offset + len(piece) > total_size:
+                self._chunk_buffers.pop(event_id, None)
+                raise HarnessError(
+                    "sync_protocol_invalid", "chunk extends past total_size"
+                )
+            existing = buffer["chunks"].get(offset)
+            if existing is not None and existing != piece:
+                self._chunk_buffers.pop(event_id, None)
+                raise HarnessError(
+                    "sync_protocol_invalid",
+                    "chunk offset was reused with different bytes",
+                )
+            buffer["chunks"][offset] = piece
+        buffer["msg_ids"].append(msg["msg_id"])
+
+        assembled = bytearray()
+        for offset in sorted(buffer["chunks"]):
+            if offset != len(assembled):
+                return None
+            assembled.extend(buffer["chunks"][offset])
+        if len(assembled) != total_size:
+            return None
+        digest = _sha256_hex(bytes(assembled))
+        if digest != full_sha.lower():
+            self._chunk_buffers.pop(event_id, None)
+            raise HarnessError(
+                "sync_protocol_invalid",
+                "assembled full_sha256 mismatch",
+                detail={"expected": full_sha, "actual": digest},
+            )
+        self._chunk_buffers.pop(event_id, None)
+        return bytes(assembled), list(buffer["msg_ids"])
 
     async def _apply_diff_content(
         self,
@@ -756,10 +1090,15 @@ class SyncGateway:
             ) from exc
 
     async def _apply_batch(
-        self, workspace_id: str, msg: dict, op: dict, data: bytes | None
+        self,
+        workspace_id: str,
+        msg: dict,
+        op: dict,
+        data: bytes | None,
+        batch_id: str | None = None,
     ) -> dict:
         assert self.engine is not None
-        batch_id = msg["msg_id"]
+        batch_id = batch_id or msg["msg_id"]
         try:
             result = await self.engine.apply_file_batch(
                 workspace_id, batch_id, [op]
@@ -830,6 +1169,157 @@ class SyncGateway:
             self.store.update_revision(workspace_id, result.revision)
 
         return self._ack(msg, workspace_id, result.revision)
+
+    async def _handle_hello(self, workspace_id: str, msg: dict) -> list[dict]:
+        """Answer HELLO with RECONCILE plus any cloud content the edge lacks.
+
+        The edge manifest carries current hashes and ``last_synced_sha256``
+        bases, so the gateway can run the same §7.1.4 matrix as the Go
+        reconciler and push exactly the remote-changed paths.  Conflicts are
+        pushed with explicit metadata; the edge renames its local copy before
+        applying the cloud bytes.
+        """
+        edge_manifest = _normalise_manifest(msg.get("manifest"))
+        computed_root = _manifest_root(edge_manifest)
+        declared_root = msg.get("manifest_root")
+        if declared_root is not None and str(declared_root) != computed_root:
+            raise HarnessError(
+                "sync_protocol_invalid",
+                "manifest_root does not match the manifest",
+                detail={"declared": declared_root, "computed": computed_root},
+            )
+
+        remote_manifest = _store_manifest(self.store, workspace_id)
+        plan = _plan_sync(edge_manifest, remote_manifest)
+        revision = self._current_revision(workspace_id)
+        reconcile = {
+            "msg_id": str(uuid.uuid4()),
+            "workspace_id": workspace_id,
+            "device_id": msg.get("device_id") or "edge",
+            "revision": revision,
+            "operation": "RECONCILE",
+            "manifest_root": _manifest_root(remote_manifest),
+            "manifest": remote_manifest,
+            "timestamp": _utc_timestamp(),
+        }
+        validate_message(reconcile)
+
+        frames: list[dict] = [reconcile]
+        edge_map = {entry["path"]: entry for entry in edge_manifest}
+        conflicts = {entry["path"]: entry for entry in plan["conflicts"]}
+        for path in sorted(set(plan["to_download"]) | set(conflicts)):
+            frames.extend(
+                await self._push_manifest_path(
+                    workspace_id,
+                    path,
+                    edge_map.get(path),
+                    conflicts.get(path),
+                    revision,
+                )
+            )
+        return frames
+
+    async def _push_manifest_path(
+        self,
+        workspace_id: str,
+        path: str,
+        edge_entry: dict[str, Any] | None,
+        conflict: dict[str, Any] | None,
+        revision: int,
+    ) -> list[dict]:
+        """Build the UPSERT/DELETE frames for one remote-changed path."""
+        base_sha = None
+        if edge_entry is not None and not edge_entry.get("deleted"):
+            base_sha = edge_entry.get("sha256") or None
+        data = await self._read_optional(workspace_id, path)
+        if data is None:
+            message: dict[str, Any] = {
+                "msg_id": str(uuid.uuid4()),
+                "event_id": str(uuid.uuid4()),
+                "workspace_id": workspace_id,
+                "device_id": "cloud-gateway",
+                "revision": revision,
+                "operation": "DELETE",
+                "path": path,
+                "base_sha256": base_sha,
+                "timestamp": _utc_timestamp(),
+            }
+            if conflict is not None:
+                message["conflict"] = conflict
+            validate_message(message)
+            return [message]
+
+        digest = _sha256_hex(data)
+        event_id = str(uuid.uuid4())
+        full_message: dict[str, Any] = {
+            "msg_id": str(uuid.uuid4()),
+            "event_id": event_id,
+            "workspace_id": workspace_id,
+            "device_id": "cloud-gateway",
+            "revision": revision,
+            "operation": "UPSERT",
+            "path": path,
+            "sha256": digest,
+            "base_sha256": base_sha,
+            "patch_or_content": {
+                "kind": "full",
+                "sha256": digest,
+                "data_b64": base64.b64encode(data).decode("ascii"),
+            },
+            "timestamp": _utc_timestamp(),
+        }
+        if conflict is not None:
+            full_message["conflict"] = conflict
+        if _frame_size(full_message) <= MAX_FRAME_BYTES:
+            validate_message(full_message)
+            return [full_message]
+
+        messages = self._chunked_upsert_messages(
+            workspace_id,
+            path,
+            data,
+            digest,
+            revision,
+            base_sha,
+            event_id=event_id,
+            conflict=conflict,
+        )
+        for message in messages:
+            validate_message(message)
+        return messages
+
+    def _handle_conflict(self, workspace_id: str, msg: dict) -> dict:
+        conflict = msg.get("conflict")
+        if not isinstance(conflict, dict):
+            raise HarnessError(
+                "sync_protocol_invalid", "CONFLICT requires a conflict object"
+            )
+        path = _manifest_path(msg.get("path"))
+        local_sha = conflict.get("local_sha256")
+        remote_sha = conflict.get("remote_sha256")
+        base_sha = conflict.get("base_sha256")
+        local_path = conflict.get("local_conflict_path") or f"{path}.local.conflict"
+        if self.store is not None:
+            self.store.add_conflict(
+                workspace_id,
+                msg["event_id"],
+                path=path,
+                local_sha256=str(local_sha) if local_sha else None,
+                remote_sha256=str(remote_sha) if remote_sha else None,
+                base_sha256=str(base_sha) if base_sha else None,
+                local_conflict_path=str(local_path),
+            )
+        return self._ack(msg, workspace_id, self._current_revision(workspace_id))
+
+    def _handle_sync_ack(self, workspace_id: str, msg: dict) -> None:
+        """Record an edge ACK for a cloud push (best-effort revision mirror)."""
+        revision = msg.get("applied_revision")
+        if (
+            self.store is not None
+            and isinstance(revision, int)
+            and not isinstance(revision, bool)
+        ):
+            self.store.update_revision(workspace_id, revision)
 
     def _current_revision(self, workspace_id: str) -> int:
         return self.store.get_revision(workspace_id) if self.store else 0
@@ -1019,17 +1509,27 @@ class SyncGateway:
         digest: str,
         revision: int,
         base_sha: str | None,
+        *,
+        event_id: str | None = None,
+        conflict: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
-        """Split a too-large full UPSERT into chunks that fit one frame each."""
+        """Split a too-large full UPSERT into chunks that fit one frame each.
+
+        Every frame shares one ``event_id`` and carries ``total_size`` plus
+        chunk offsets, so a receiver can accumulate frames and ACK each msg_id
+        once the whole file is present.
+        """
         chunks = _chunks_payload(data)["chunks"]
+        event = event_id or str(uuid.uuid4())
         messages: list[dict[str, Any]] = []
+        total_frames = (len(chunks) + CHUNKS_PER_FRAME - 1) // CHUNKS_PER_FRAME
         start = 0
         batch_size = CHUNKS_PER_FRAME
         while start < len(chunks):
             batch = chunks[start : start + batch_size]
             message = {
                 "msg_id": str(uuid.uuid4()),
-                "event_id": str(uuid.uuid4()),
+                "event_id": event,
                 "workspace_id": workspace_id,
                 "device_id": "cloud-gateway",
                 "revision": revision,
@@ -1041,10 +1541,15 @@ class SyncGateway:
                     "kind": "chunks",
                     "chunk_size": CHUNK_SIZE,
                     "full_sha256": digest,
+                    "total_size": len(data),
                     "chunks": batch,
                 },
+                "chunk_index": len(messages),
+                "chunk_count": total_frames,
                 "timestamp": _utc_timestamp(),
             }
+            if conflict is not None:
+                message["conflict"] = conflict
             if _frame_size(message) > MAX_FRAME_BYTES and len(batch) > 1:
                 # Should not happen with CHUNKS_PER_FRAME, but guarantee the
                 # frame limit even for unusually long paths.
@@ -1060,9 +1565,17 @@ def create_app(
     engine: WorkspaceEngineClient | None = None,
     checkpoint_on_sync: bool = False,
     workspaces_root: str | os.PathLike[str] | None = None,
+    token: str | None = None,
 ) -> FastAPI:
-    """Build the gateway FastAPI app (module-level ``app`` is for uvicorn)."""
+    """Build the gateway FastAPI app.
+
+    ``token`` overrides ``HARNESS_SYNC_TOKEN`` for this app instance; the
+    module-level ``app`` reads the environment so production and E2E can inject
+    a real SQLite store and a real engine client via ``HARNESS_SYNC_DB`` /
+    ``HARNESS_ENGINE_URL``.
+    """
     sync_store = store if store is not None else SyncStore(":memory:")
+    expected_token = _sync_token() if token is None else token
     gateway = SyncGateway(
         sync_store,
         engine,
@@ -1076,6 +1589,7 @@ def create_app(
     application.state.sync_store = sync_store
     application.state.sync_gateway = gateway
     application.state.connections = connections
+    application.state.sync_token = expected_token
 
     @application.exception_handler(HarnessError)
     async def harness_error_handler(
@@ -1139,9 +1653,15 @@ def create_app(
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
+    def require_app_bearer(
+        authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+    ) -> None:
+        if not _authorized(authorization, expected_token=expected_token):
+            raise HarnessError("auth_failed", "invalid or missing bearer token")
+
     @application.post(
         "/internal/notify_cloud_change",
-        dependencies=[Depends(require_bearer)],
+        dependencies=[Depends(require_app_bearer)],
     )
     async def notify_cloud_change(body: NotifyCloudChangeBody) -> dict[str, int]:
         notified = await gateway.notify_cloud_change(
@@ -1151,14 +1671,14 @@ def create_app(
 
     @application.get(
         "/internal/conflicts/{workspace_id}",
-        dependencies=[Depends(require_bearer)],
+        dependencies=[Depends(require_app_bearer)],
     )
     def list_conflicts(workspace_id: str) -> dict[str, list[dict[str, Any]]]:
         return {"conflicts": sync_store.list_conflicts(workspace_id)}
 
     @application.post(
         "/internal/conflicts/{workspace_id}/{event_id}/resolve",
-        dependencies=[Depends(require_bearer)],
+        dependencies=[Depends(require_app_bearer)],
     )
     def resolve_conflict(workspace_id: str, event_id: str) -> dict[str, Any]:
         if not sync_store.resolve_conflict(workspace_id, event_id):
@@ -1174,6 +1694,7 @@ def create_app(
         if not _authorized(
             websocket.headers.get("authorization"),
             websocket.query_params.get("token"),
+            expected_token=expected_token,
         ):
             await websocket.close(code=4401, reason="invalid or missing bearer token")
             return
@@ -1227,7 +1748,13 @@ def create_app(
                 try:
                     ack = await gateway.handle_message(workspace_id, msg)
                 except HarnessError as exc:
-                    await connections.send(connection, _error_envelope(exc))
+                    await connections.send(
+                        connection,
+                        _error_envelope(
+                            exc,
+                            msg.get("msg_id") if isinstance(msg, dict) else None,
+                        ),
+                    )
                 except Exception:
                     logger.exception("unhandled error while applying sync message")
                     await connections.send(
@@ -1239,7 +1766,11 @@ def create_app(
                         ),
                     )
                 else:
-                    await connections.send(connection, ack)
+                    if ack is None:
+                        continue
+                    frames = ack if isinstance(ack, list) else [ack]
+                    for reply in frames:
+                        await connections.send(connection, reply)
         except Exception:
             # A closed/reset WebSocket ends the receive loop; the finally
             # clause removes the connection.
@@ -1250,4 +1781,30 @@ def create_app(
     return application
 
 
-app = create_app()
+def _build_module_app() -> FastAPI:
+    """Build the uvicorn app from environment (production / E2E entrypoint)."""
+    db_path = os.environ.get("HARNESS_SYNC_DB")
+    sync_store = SyncStore(db_path) if db_path else SyncStore(":memory:")
+    engine_url = os.environ.get("HARNESS_ENGINE_URL")
+    engine: EngineClient | None = None
+    if engine_url:
+        engine = EngineClient(
+            engine_url,
+            os.environ.get("HARNESS_ENGINE_TOKEN", ""),
+        )
+    else:
+        # Do not silently pretend writes can succeed: every UPSERT/DELETE will
+        # return engine_unavailable until an engine URL is configured.
+        logger.warning(
+            "HARNESS_ENGINE_URL is not set; the sync gateway has no workspace "
+            "engine and will reject UPSERT/DELETE with engine_unavailable"
+        )
+    return create_app(
+        store=sync_store,
+        engine=engine,
+        workspaces_root=os.environ.get("HARNESS_WORKSPACES_ROOT"),
+        token=os.environ.get("HARNESS_SYNC_TOKEN"),
+    )
+
+
+app = _build_module_app()

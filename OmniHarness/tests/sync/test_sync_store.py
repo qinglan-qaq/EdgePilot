@@ -107,3 +107,22 @@ def test_file_index_round_trip(store: SyncStore) -> None:
     store.upsert_file("ws2", "src/a.py", sha256=REMOTE_SHA, size=13, mode=0o600)
     assert store.get_file("ws1", "src/a.py")["sha256"] == REMOTE_SHA
     assert store.get_file("ws2", "src/a.py")["sha256"] == REMOTE_SHA
+
+
+def test_remove_file_keeps_tombstone_until_recreated(store: SyncStore) -> None:
+    store.upsert_file("ws1", "src/a.py", sha256=SHA, size=12, mode=0o644)
+
+    store.remove_file("ws1", "src/a.py")
+
+    assert store.get_file("ws1", "src/a.py") is None
+    live = store.list_files("ws1")
+    assert live == []
+    tombstones = store.list_tombstones("ws1")
+    assert len(tombstones) == 1
+    assert tombstones[0]["path"] == "src/a.py"
+    assert tombstones[0]["sha256"] == SHA
+
+    # Recreating the path clears the tombstone so it cannot resurrect later.
+    store.upsert_file("ws1", "src/a.py", sha256=REMOTE_SHA, size=13, mode=0o644)
+    assert store.list_tombstones("ws1") == []
+    assert store.list_files("ws1")[0]["sha256"] == REMOTE_SHA

@@ -335,8 +335,8 @@ def _snapshotter(workspace_id: str, *, create: bool = True) -> WorkspaceSnapshot
     return snapshotter
 
 
-def _safe_path(workspace_id: str, rel_path: str) -> Path:
-    root = _workspace_root(workspace_id)
+def _safe_path(workspace_id: str, rel_path: str, *, create: bool = True) -> Path:
+    root = _workspace_root(workspace_id, create=create)
     return safe_relative_path(root, rel_path, extra_denied=(META_ROOT,))
 
 
@@ -648,6 +648,35 @@ def diff(workspace_id: str, from_hash: str = "", to_hash: str = "") -> dict[str,
     snapshotter = _snapshotter(workspace_id, create=False)
     text = snapshotter.get_diff(from_hash, to_hash)
     return {"diff": text[:_DIFF_LIMIT], "truncated": len(text) > _DIFF_LIMIT}
+
+
+@app.get("/internal/v1/workspaces/{workspace_id}/files")
+def read_file(workspace_id: str, path: str) -> Response:
+    """Return the current bytes of one workspace file (read-only sync route).
+
+    The gateway uses this to push cloud-side changes to edge clients.  It is
+    deliberately read-only and never creates the workspace or a parent
+    directory, so an unknown path is a ``file_not_found`` rather than an empty
+    file.  Containment and reserved-directory checks are the same ones used by
+    the batch write route.
+    """
+    if not isinstance(path, str) or "\x00" in path or "\\" in path:
+        raise HarnessError(
+            "path_escape", f"path must be a POSIX relative path: {path!r}"
+        )
+    target = _safe_path(workspace_id, path, create=False)
+    if target.is_symlink() or not target.is_file():
+        raise HarnessError(
+            "file_not_found", f"file {path!r} not found", detail={"path": path}
+        )
+    nofollow_check(target)
+    try:
+        data = target.read_bytes()
+    except FileNotFoundError as exc:
+        raise HarnessError(
+            "file_not_found", f"file {path!r} not found", detail={"path": path}
+        ) from exc
+    return Response(content=data, media_type="application/octet-stream")
 
 
 @app.post("/internal/v1/workspaces/{workspace_id}/files/batch")

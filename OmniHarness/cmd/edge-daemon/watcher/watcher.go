@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -75,6 +76,7 @@ type Watcher struct {
 	debounce             time.Duration
 	emit                 func(Event)
 	rules                []ignoreRule
+	rulesMu              sync.RWMutex
 	extraRules           []string
 	onNeedsFullReconcile func()
 
@@ -116,7 +118,7 @@ func New(root string, debounce time.Duration, ignoreRules []string, emit func(Ev
 		knownFiles:  make(map[string]struct{}),
 		watchedDirs: make(map[string]struct{}),
 	}
-	w.rules = w.loadRules(w.extraRules)
+	w.setRules(w.loadRules(w.extraRules))
 	for _, opt := range opts {
 		opt(w)
 	}
@@ -142,7 +144,7 @@ func (w *Watcher) RunWithSource(ctx context.Context, src Source) {
 
 	// Reload ignore files here as well as in New so a .gitignore or
 	// .harnessignore written between construction and Run is honored.
-	w.rules = w.loadRules(w.extraRules)
+	w.setRules(w.loadRules(w.extraRules))
 	w.watchTree(src, w.root, false)
 	w.loop(ctx, src)
 }
@@ -208,7 +210,7 @@ func (w *Watcher) handleEvent(src Source, ev fsnotify.Event) {
 	if rel == ".gitignore" || rel == ".harnessignore" {
 		// Pick up ignore-file edits so negation rules added after startup take
 		// effect for subsequent writes.
-		w.rules = w.loadRules(w.extraRules)
+		w.setRules(w.loadRules(w.extraRules))
 	}
 	if w.ignored(rel) {
 		return
@@ -575,12 +577,27 @@ func (w *Watcher) loadRules(extra []string) []ignoreRule {
 	return rules
 }
 
+// Ignored reports whether rel matches the watcher's current ignore rules. It
+// is safe to call while the watcher runs and is used by the manifest builder.
+func (w *Watcher) Ignored(rel string) bool {
+	return w.ignored(rel)
+}
+
+func (w *Watcher) setRules(rules []ignoreRule) {
+	w.rulesMu.Lock()
+	w.rules = rules
+	w.rulesMu.Unlock()
+}
+
 func (w *Watcher) ignored(rel string) bool {
 	if rel == "" || rel == "." {
 		return false
 	}
+	w.rulesMu.RLock()
+	rules := w.rules
+	w.rulesMu.RUnlock()
 	ignored := false
-	for _, rule := range w.rules {
+	for _, rule := range rules {
 		if rule.re.MatchString(rel) {
 			ignored = !rule.negate
 		}

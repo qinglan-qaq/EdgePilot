@@ -108,6 +108,10 @@ type Client struct {
 	// OnMessage receives decoded inbound object frames. It is called from the
 	// reader goroutine and may block that connection; keep it fast or hand off.
 	OnMessage func(map[string]any)
+	// Hello returns the HELLO payload sent as the first frame of every
+	// connection. It may return the real local revision and manifest; the
+	// client fills in msg_id/workspace_id/device_id/timestamp.
+	Hello func() (map[string]any, error)
 
 	initOnce  sync.Once
 	queue     chan []byte
@@ -224,8 +228,18 @@ func (c *Client) serve(ctx context.Context, conn *websocket.Conn, inflight []byt
 		}
 	}()
 
-	readErr := make(chan error, 1)
-	go func() { readErr <- c.readPump(conn) }()
+	readDone := make(chan struct{})
+	var readErr error
+	go func() {
+		readErr = c.readPump(conn)
+		close(readDone)
+	}()
+	// Joining the reader before returning means no OnMessage callback can still
+	// be writing to the store when Run's caller closes it.
+	defer func() {
+		_ = conn.Close()
+		<-readDone
+	}()
 
 	hello, err := c.helloFrame()
 	if err != nil {
@@ -250,11 +264,11 @@ func (c *Client) serve(ctx context.Context, conn *websocket.Conn, inflight []byt
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case err := <-readErr:
-			if err == nil {
-				err = errors.New("transport: connection closed")
+		case <-readDone:
+			if readErr == nil {
+				readErr = errors.New("transport: connection closed")
 			}
-			return nil, err
+			return nil, readErr
 		case <-ping.C:
 			if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeWait)); err != nil {
 				return nil, err
@@ -298,7 +312,7 @@ func (c *Client) helloFrame() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return Encode(map[string]any{
+	msg := map[string]any{
 		"msg_id":        id,
 		"workspace_id":  c.WorkspaceID,
 		"device_id":     c.DeviceID,
@@ -306,8 +320,23 @@ func (c *Client) helloFrame() ([]byte, error) {
 		"operation":     "HELLO",
 		"manifest_root": emptyManifestRoot,
 		"manifest":      []any{},
-		"timestamp":     time.Now().UTC().Format(time.RFC3339),
-	})
+	}
+	if c.Hello != nil {
+		payload, err := c.Hello()
+		if err != nil {
+			return nil, err
+		}
+		for key, value := range payload {
+			msg[key] = value
+		}
+	}
+	// The envelope identity always belongs to this connection, never to a
+	// caller-supplied map.
+	msg["msg_id"] = id
+	msg["workspace_id"] = c.WorkspaceID
+	msg["device_id"] = c.DeviceID
+	msg["timestamp"] = time.Now().UTC().Format(time.RFC3339)
+	return Encode(msg)
 }
 
 // newUUID returns a random RFC 4122 version 4 UUID using crypto/rand.

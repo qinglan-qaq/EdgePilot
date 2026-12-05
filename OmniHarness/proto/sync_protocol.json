@@ -15,6 +15,8 @@
     "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "base_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
     "patch_or_content": {"type": ["object", "null"]},
+    "chunk_index": {"type": "integer", "minimum": 0},
+    "chunk_count": {"type": "integer", "minimum": 1},
     "manifest_root": {"type": "string"},
     "manifest": {"type": "array"},
     "ack_msg_id": {"type": "string", "format": "uuid"},
