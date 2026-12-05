@@ -34,6 +34,13 @@ def tenant_context():
     reset_tenant_id(token)
 
 
+@pytest.fixture(autouse=True)
+def _harness_enabled(monkeypatch):
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "harness_enabled", True)
+
+
 class FakeHarnessClient:
     """控制面客户端替身：记录 checkpoint/rollback，可按需失败。"""
 
@@ -281,7 +288,7 @@ async def test_harness_task_failed_marks_node_and_run_failed(
     assert "harness_task_failed" in (run.error or "")
 
 
-async def test_harness_task_waiting_approval_is_not_faked(
+async def test_harness_task_waiting_approval_is_mapped_to_failure(
     client, admin_token, session, tenant_context
 ) -> None:
     executor, _ = _fake_executor(
@@ -295,10 +302,12 @@ async def test_harness_task_waiting_approval_is_not_faked(
         session, run_id, harness_executor=executor
     ).run()
 
-    assert result.status == "waiting_approval"
-    assert result.waiting_node_id == HARNESS_NODE
+    # harness_task 不产生人工审批元数据，WAITING_APPROVAL 必须收敛为失败，
+    # 否则 decide/expire 都无法处理该等待。
+    assert result.status == "failed"
     rows = await _node_rows(session, run_id)
-    assert rows[HARNESS_NODE].status == "waiting_approval"
+    assert rows[HARNESS_NODE].status == "failed"
+    assert "harness_task_error" in (rows[HARNESS_NODE].error or "")
 
 
 # ------------------------------------------------------------------ validator
@@ -452,3 +461,22 @@ async def test_no_linked_harness_run_does_not_construct_client(
     await session.refresh(run)
     assert run.status == "failed"
     assert run.error == "approval_rejected"
+
+
+async def test_approval_helpers_are_noop_when_harness_disabled(
+    monkeypatch, session, tenant_context
+) -> None:
+    from types import SimpleNamespace
+
+    from app.core.config import get_settings
+    from app.harness.approval import (
+        checkpoint_harness_for_workflow_run,
+        rollback_harness_for_workflow_run,
+    )
+
+    monkeypatch.setattr(get_settings(), "harness_enabled", False)
+    _disallow_client(monkeypatch)
+    run = SimpleNamespace(id=999999)
+
+    assert await checkpoint_harness_for_workflow_run(session, run, "review") is None
+    assert await rollback_harness_for_workflow_run(session, run, "review") is None

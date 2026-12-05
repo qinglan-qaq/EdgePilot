@@ -937,8 +937,9 @@ class WorkflowEngine:
         """通过注入的 Harness 执行器启动一次独立 run，并映射其终态。
 
         ``input_map`` 解析出的键覆盖节点 ``task`` 中的同名键；执行器返回
-        ``{run_id, status, output?, trace_id?, error?}``。只有执行器显式返回
-        ``WAITING_APPROVAL`` 才挂起，其余非 ``COMPLETED`` 状态都收敛为节点失败。
+        ``{run_id, status, output?, trace_id?, error?}``。只有 ``COMPLETED`` 成功；
+        其余状态（含 ``WAITING_APPROVAL``）都收敛为节点失败，避免产生没有
+        approvers/expires_at 的不可处理审批等待。
         """
         workspace_id = node.get("workspace_id")
         if not isinstance(workspace_id, str) or not workspace_id.strip():
@@ -1015,9 +1016,10 @@ class WorkflowEngine:
                 )
 
             status = result.get("status")
-            if status == "WAITING_APPROVAL":
-                return _NodeResult("waiting_approval", output=result)
             if status != "COMPLETED":
+                # harness_task 不承担人工审批语义：WAITING_APPROVAL 若直接挂起
+                # 节点，会因为没有 approvers/expires_at 而无法被 decide/expire
+                # 处理，运行将永久卡住。按计划把所有非 COMPLETED 收敛为失败。
                 code = (
                     "harness_task_failed"
                     if status == "FAILED"

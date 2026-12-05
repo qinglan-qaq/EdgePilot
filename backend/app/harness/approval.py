@@ -30,6 +30,9 @@ def _client() -> HarnessControlClient:
 
 
 async def _linked_row(session: AsyncSession, run: Any) -> Any:
+    # 关闭开关时不得触碰控制面，即使库里残留关联行。
+    if not get_settings().harness_enabled:
+        return None
     return await HarnessRepo(session).get_by_workflow_run_id(run.id)
 
 
@@ -64,6 +67,9 @@ async def checkpoint_harness_for_workflow_run(
                 "step_id": step_id,
                 "harness_run_id": row.harness_run_id,
             },
+            # 与审批状态写在同一事务里，避免提前 commit 释放 decide() 的
+            # SELECT ... FOR UPDATE 行锁。
+            commit=False,
         )
         return data
     finally:
@@ -101,6 +107,9 @@ async def rollback_harness_for_workflow_run(
                 "step_id": step_id,
                 "harness_run_id": row.harness_run_id,
             },
+            # 与审批状态写在同一事务里，避免提前 commit 释放 decide() 的
+            # SELECT ... FOR UPDATE 行锁。
+            commit=False,
         )
         return data
     finally:
