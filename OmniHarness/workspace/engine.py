@@ -38,6 +38,7 @@ from .models import HarnessError, SandboxSpec
 from .paths import (
     assert_safe_leaf,
     ensure_workspace_dir,
+    is_reparse_point,
     nofollow_check,
     pinned_root,
     safe_relative_path,
@@ -650,16 +651,61 @@ def diff(workspace_id: str, from_hash: str = "", to_hash: str = "") -> dict[str,
     return {"diff": text[:_DIFF_LIMIT], "truncated": len(text) > _DIFF_LIMIT}
 
 
-@app.get("/internal/v1/workspaces/{workspace_id}/files")
-def read_file(workspace_id: str, path: str) -> Response:
-    """Return the current bytes of one workspace file (read-only sync route).
+def _list_workspace_files(workspace_id: str) -> list[dict[str, Any]]:
+    """List the workspace's regular files without following links."""
+    try:
+        root = _workspace_root(workspace_id, create=False)
+    except HarnessError as exc:
+        if exc.code == "workspace_not_found":
+            return []
+        raise
+    files: list[dict[str, Any]] = []
+    reserved = {".git", ".harness_git"}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [
+            name
+            for name in dirnames
+            if name not in reserved
+            and not is_reparse_point(Path(dirpath) / name)
+        ]
+        for name in filenames:
+            target = Path(dirpath) / name
+            if target.is_symlink() or is_reparse_point(target):
+                continue
+            try:
+                relative = target.relative_to(root)
+            except ValueError:
+                continue
+            if any(part in reserved for part in relative.parts):
+                continue
+            try:
+                data = target.read_bytes()
+                info = target.stat()
+            except OSError:
+                continue
+            files.append(
+                {
+                    "path": relative.as_posix(),
+                    "sha256": _sha256(data),
+                    "size": len(data),
+                    "mode": int(info.st_mode & 0o777),
+                }
+            )
+    files.sort(key=lambda item: item["path"])
+    return files
 
-    The gateway uses this to push cloud-side changes to edge clients.  It is
-    deliberately read-only and never creates the workspace or a parent
-    directory, so an unknown path is a ``file_not_found`` rather than an empty
-    file.  Containment and reserved-directory checks are the same ones used by
-    the batch write route.
+
+@app.get("/internal/v1/workspaces/{workspace_id}/files")
+def read_file(workspace_id: str, path: str | None = None) -> Any:
+    """Return one file's bytes, or the workspace listing when path is absent.
+
+    ``?path=...`` is the read route used for reverse pushes.  Without ``path``
+    the route returns ``{"files": [{path, sha256, size, mode}]}`` so a fresh
+    gateway can bootstrap its index from the authoritative cloud workspace.
+    Both forms are read-only and never create the workspace.
     """
+    if path is None:
+        return {"files": _list_workspace_files(workspace_id)}
     if not isinstance(path, str) or "\x00" in path or "\\" in path:
         raise HarnessError(
             "path_escape", f"path must be a POSIX relative path: {path!r}"
@@ -693,13 +739,36 @@ def files_batch(workspace_id: str, body: FileBatchBody) -> dict[str, Any]:
         for op in body.ops:
             target = _safe_path(workspace_id, op.path)
             targets.append((op, target))
+            current = _file_sha256(target)
             if op.base_sha256 is not None:
-                current = _file_sha256(target)
                 if current != op.base_sha256.lower():
                     conflicts.append(
                         {
                             "path": op.path,
                             "base_sha256": op.base_sha256,
+                            "actual_sha256": current,
+                        }
+                    )
+                continue
+            # An absent base is create-only for UPSERT and absent-only for
+            # DELETE.  It must never authorise an unconditional overwrite or a
+            # delete of an existing cloud file.
+            if op.op == "DELETE":
+                if current is not None:
+                    conflicts.append(
+                        {
+                            "path": op.path,
+                            "base_sha256": None,
+                            "actual_sha256": current,
+                        }
+                    )
+            elif current is not None:
+                declared = op.sha256 or (op.patch_or_content or {}).get("sha256")
+                if not declared or str(declared).lower() != current:
+                    conflicts.append(
+                        {
+                            "path": op.path,
+                            "base_sha256": None,
                             "actual_sha256": current,
                         }
                     )

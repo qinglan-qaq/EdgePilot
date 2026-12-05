@@ -70,6 +70,26 @@ class EngineClient:
                 detail={"cause": str(exc)},
             ) from exc
 
+    async def list_files(self, workspace_id: str) -> list[dict[str, Any]]:
+        body = await self._request(
+            "GET", f"/internal/v1/workspaces/{workspace_id}/files"
+        )
+        files = body.get("files")
+        if not isinstance(files, list):
+            raise HarnessError(
+                "engine_sync_failed",
+                "workspace engine returned an invalid file listing",
+                retryable=True,
+            )
+        for item in files:
+            if not isinstance(item, dict):
+                raise HarnessError(
+                    "engine_sync_failed",
+                    "workspace engine returned an invalid file listing",
+                    retryable=True,
+                )
+        return files
+
     async def read_file(self, workspace_id: str, rel_path: str) -> bytes:
         try:
             response = await self._client.get(

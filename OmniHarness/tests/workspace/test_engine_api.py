@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import importlib
 import os
 import shutil
@@ -710,6 +711,7 @@ def test_files_batch_preserves_executable_mode(tmp_path, monkeypatch) -> None:
                 {
                     "op": "UPSERT",
                     "path": "run.sh",
+                    "base_sha256": hashlib.sha256(b"#!/bin/sh\necho old\n").hexdigest(),
                     "patch_or_content": {"kind": "full", "data_b64": _b64(b"#!/bin/sh\necho new\n")},
                 }
             ],
@@ -718,7 +720,9 @@ def test_files_batch_preserves_executable_mode(tmp_path, monkeypatch) -> None:
     )
 
     assert response.status_code == 200
+    assert response.json()["applied"] == 1
     assert (target.stat().st_mode & 0o777) == 0o755
+    assert target.read_text(encoding="utf-8") == "#!/bin/sh\necho new\n"
 
 
 def test_read_file_returns_raw_bytes(tmp_path, monkeypatch) -> None:
@@ -840,3 +844,119 @@ def test_read_file_does_not_follow_symlink(tmp_path, monkeypatch) -> None:
 
     assert response.status_code == 400
     assert response.json()["code"] == "path_escape"
+
+def test_files_batch_absent_base_is_create_only(tmp_path, monkeypatch) -> None:
+    engine_mod = _reload_engine(monkeypatch, tmp_path)
+    _install_fake(monkeypatch, engine_mod, FakeDocker())
+    client = TestClient(engine_mod.app)
+    target = tmp_path / "ws1" / "a.py"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"current\n")
+
+    response = client.post(
+        "/internal/v1/workspaces/ws1/files/batch",
+        json={
+            "batch_id": "create-only",
+            "ops": [
+                {
+                    "op": "UPSERT",
+                    "path": "a.py",
+                    "patch_or_content": {
+                        "kind": "full",
+                        "data_b64": _b64(b"replacement\n"),
+                    },
+                }
+            ],
+        },
+        headers=_headers(),
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["applied"] == 0
+    assert body["conflicts"][0]["actual_sha256"] == hashlib.sha256(
+        b"current\n"
+    ).hexdigest()
+    assert target.read_bytes() == b"current\n"
+
+
+def test_files_batch_absent_base_delete_existing_is_conflict(
+    tmp_path, monkeypatch
+) -> None:
+    engine_mod = _reload_engine(monkeypatch, tmp_path)
+    _install_fake(monkeypatch, engine_mod, FakeDocker())
+    client = TestClient(engine_mod.app)
+    target = tmp_path / "ws1" / "a.py"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"keep\n")
+
+    response = client.post(
+        "/internal/v1/workspaces/ws1/files/batch",
+        json={
+            "batch_id": "absent-only-delete",
+            "ops": [{"op": "DELETE", "path": "a.py"}],
+        },
+        headers=_headers(),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["applied"] == 0
+    assert response.json()["conflicts"]
+    assert target.read_bytes() == b"keep\n"
+
+
+def test_files_batch_absent_base_create_succeeds(tmp_path, monkeypatch) -> None:
+    engine_mod = _reload_engine(monkeypatch, tmp_path)
+    _install_fake(monkeypatch, engine_mod, FakeDocker())
+    client = TestClient(engine_mod.app)
+    (tmp_path / "ws1").mkdir()
+
+    response = client.post(
+        "/internal/v1/workspaces/ws1/files/batch",
+        json={
+            "batch_id": "create-new",
+            "ops": [
+                {
+                    "op": "UPSERT",
+                    "path": "fresh.py",
+                    "patch_or_content": {
+                        "kind": "full",
+                        "data_b64": _b64(b"new\n"),
+                    },
+                }
+            ],
+        },
+        headers=_headers(),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["applied"] == 1
+    assert response.json()["conflicts"] == []
+    assert (tmp_path / "ws1" / "fresh.py").read_bytes() == b"new\n"
+
+
+def test_read_file_lists_workspace(tmp_path, monkeypatch) -> None:
+    payload = b"hello\n"
+    target = tmp_path / "ws1" / "src" / "a.py"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(payload)
+    (tmp_path / "ws1" / ".git").mkdir()
+    (tmp_path / "ws1" / ".git" / "config").write_text("hidden", encoding="utf-8")
+    engine_mod = _reload_engine(monkeypatch, tmp_path)
+    _install_fake(monkeypatch, engine_mod, FakeDocker())
+    client = TestClient(engine_mod.app)
+
+    response = client.get(
+        "/internal/v1/workspaces/ws1/files", headers=_headers()
+    )
+
+    assert response.status_code == 200
+    files = response.json()["files"]
+    assert files == [
+        {
+            "path": "src/a.py",
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "size": len(payload),
+            "mode": files[0]["mode"],
+        }
+    ]

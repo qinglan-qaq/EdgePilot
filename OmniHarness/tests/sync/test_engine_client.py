@@ -204,3 +204,53 @@ async def test_create_checkpoint_returns_commit_hash() -> None:
         "body": {"step_id": "sync-1", "metadata": {}},
     }
     await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_list_files_returns_engine_listing() -> None:
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["path"] = request.url.path
+        seen["query"] = dict(request.url.params)
+        seen["auth"] = request.headers.get("Authorization")
+        return httpx.Response(
+            200,
+            json={
+                "files": [
+                    {
+                        "path": "src/a.py",
+                        "sha256": "a" * 64,
+                        "size": 3,
+                        "mode": 420,
+                    }
+                ]
+            },
+        )
+
+    client = _client(handler)
+
+    listing = await client.list_files("ws1")
+
+    assert listing[0]["path"] == "src/a.py"
+    assert seen == {
+        "path": "/internal/v1/workspaces/ws1/files",
+        "query": {},
+        "auth": "Bearer secret-token",
+    }
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_list_files_rejects_invalid_shape() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"files": ["not-an-object"]})
+
+    client = _client(handler)
+
+    with pytest.raises(HarnessError) as excinfo:
+        await client.list_files("ws1")
+
+    assert excinfo.value.code == "engine_sync_failed"
+    assert excinfo.value.retryable is True
+    await client.aclose()
