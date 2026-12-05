@@ -65,7 +65,7 @@ AC 覆盖：§10.1 → Task 4/5/6；§10.2 → Task 1/2/4；§10.3 → Task 7；
 
 **Interfaces:**
 - Consumes: `HarnessRuntime`（`start/status/pause/resume/cancel/interrupt`，见 `runtime/engine.py:241-420,1109`）。
-- Produces: `HarnessControlService(runtime_factory, trace_lifecycle=None)`；`CreateRunRequest`、`RunView`；`create_app(service, token) -> FastAPI`；`POST/GET /api/v1/runs` 等控制面接口；`await service.wait(run_id)` 等待后台运行结束。
+- Produces: `HarnessControlService(runtime_factory, trace_lifecycle=None)`；`runtime_factory(workspace_id) -> HarnessRuntime`（每个 run 一个绑定该 workspace 的 Runtime，共享 StateStore）；`CreateRunRequest`、`RunView`；`create_app(service, token) -> FastAPI`；`POST/GET /api/v1/runs` 等控制面接口；`await service.wait(run_id)` 等待后台运行结束。
 
 - [ ] **Step 1: 写失败测试**
 
@@ -119,7 +119,7 @@ class FakeTraceLifecycle:
 @pytest.fixture
 def control(tmp_path):
     runtime = FakeRuntime()
-    service = HarnessControlService(lambda: runtime, FakeTraceLifecycle())
+    service = HarnessControlService(lambda workspace_id: runtime, FakeTraceLifecycle())
     app = create_app(service, token="t")
     return runtime, service, app
 
@@ -153,7 +153,7 @@ Expected: FAIL，`ModuleNotFoundError: harness_control`。
 
 `models.py`：`CreateRunRequest(task: dict, workspace_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$"), tools: list[str] = [], config: dict | None = None, workflow_run_id: str | None = None)`；`RunView(run_id, trace_id, status: RunState, current_step_id=None, budget={}, workspace_commit=None, updated_at: datetime)`；全部 `extra="forbid"`。
 
-`service.py`：`create()` 生成 `run_id`；若有 `trace_lifecycle`，先 `trace_id = await trace_lifecycle.start(run_id, workspace_id)`，否则用 `uuid4().hex`；用 `asyncio.create_task(self._run(handle))` 后台执行 `runtime.start(task, config, run_id=..., trace_id=trace_id)`，完成后 `await trace_lifecycle.close(trace_id, status)`；保存 handle。`wait(run_id)` 只等待该后台任务结束。`get()` 每次调用 `runtime.status(run_id)` 刷新状态。`pause/resume/cancel/interrupt` 直接转发；未知 run 抛 `HarnessError("run_not_found")`。
+`service.py`：`create()` 生成 `run_id`；`runtime = self.runtime_factory(request.workspace_id)`（每个 run 绑定自己的 workspace）；若有 `trace_lifecycle`，先 `trace_id = await trace_lifecycle.start(run_id, workspace_id)`，否则用 `uuid4().hex`；用 `asyncio.create_task(self._run(handle))` 后台执行 `runtime.start(task, config, run_id=..., trace_id=trace_id)`，完成后 `await trace_lifecycle.close(trace_id, status)`；保存 handle（含该 runtime）。`wait(run_id)` 只等待该后台任务结束。`get()` 每次调用 handle.runtime.status(run_id) 刷新状态。`pause/resume/cancel/interrupt` 转发到 handle.runtime；未知 run 抛 `HarnessError("run_not_found")`。
 
 `app.py`：Bearer 依赖校验 `HARNESS_CONTROL_TOKEN`（测试注入 `token`）；`/health` 匿名；路由 `POST/GET /api/v1/runs`、`/pause`、`/resume`、`/cancel`、`/interrupt`；异常映射 404/409/422，错误体带 `trace_id`。
 
@@ -244,13 +244,15 @@ git commit -m "feat(control): Trace 树、diff/checkpoint 与回放接口"
 **Files:**
 - Modify: `OmniHarness/workspace/engine.py`
 - Create: `OmniHarness/harness_control/workspace_http.py`
+- Create: `OmniHarness/harness_control/tools.py`
 - Create: `OmniHarness/harness_control/production.py`
 - Create: `OmniHarness/tests/harness_control/test_workspace_http.py`
 - Create: `OmniHarness/tests/harness_control/test_production_wiring.py`
+- Create: `OmniHarness/tests/harness_control/test_runtime_tools.py`
 
 **Interfaces:**
 - Consumes: workspace-engine 现有 `/internal/v1/sandboxes*`、`/workspaces/{id}/checkpoints|rollback|diff|files`。
-- Produces: `GET /internal/v1/workspaces/{id}/head`、`GET /internal/v1/workspaces/{id}/checkpoints`；`EngineWorkspace`、`EngineSandbox`、`build_runtime(run_id, workspace_id, trace_id)`。
+- Produces: `GET /internal/v1/workspaces/{id}/head`、`GET /internal/v1/workspaces/{id}/checkpoints`；`EngineWorkspace`、`EngineSandbox`、`SandboxToolRegistry`、`build_runtime(workspace_id)`。
 
 - [ ] **Step 1: 写失败测试**
 
@@ -285,7 +287,8 @@ Expected: FAIL，`EngineWorkspace` 不存在；workspace-engine 无 `/head`。
 - workspace-engine 增加只读路由：`GET /head` 返回 `{"commit_hash": snapshotter.current_head()}`；`GET /checkpoints` 返回 `{"checkpoints": [c.model_dump(mode="json") for c in snapshotter.list_checkpoints()]}`。
 - `EngineWorkspace` 实现 Runtime workspace 端口：`current_head()`、`create_checkpoint(step_id)`；同时提供 `rollback_to_step`、`get_diff`、`list_checkpoints`。所有请求带 `Authorization: Bearer`，非 2xx 转 `HarnessError(code, message)`。
 - `EngineSandbox` 实现 `create(workspace_id)`、`exec_command(cmd, timeout, cwd, env)`、`kill_process_group(pgid)`、`stop(sandbox_id)`，映射 `SandboxSpec`/`ExecResult`。
-- `production.py::build_runtime(...)`：`SQLiteStateStore(HARNESS_STATE_DB)` + `TraceRecorder(HARNESS_TRACE_ROOT)` + `EngineWorkspace` + `EngineSandbox` + LLM 工厂（`HARNESS_LLM_URL` 指向 mock-llm）+ 工具注册表，返回 `HarnessRuntime`。另提供 `RecorderTraceLifecycle`（`start` 调 `TraceRecorder.start_trace`，`close` 调 `close`）与 `create_production_app()`；模块导出 `app = create_production_app()`（由 `HARNESS_CONTROL_TOKEN` 注入鉴权）供 uvicorn 使用。工厂只做装配，测试用 fake 依赖断言注入类型与 trace 目录。
+- `SandboxToolRegistry` 实现 Runtime 的 `list_tools()` / `execute(name, args, ctx)`，提供 `harness.exec`、`harness.write_file`、`harness.read_file`、`harness.checkpoint`、`harness.rollback`；命令经 `EngineSandbox.exec_command`，checkpoint/rollback 经 `EngineWorkspace`；未知工具返回 `ToolResult(ok=False, error_code="tool_not_found")`，不伪造成功。
+- `production.py::build_runtime(workspace_id)`：`SQLiteStateStore(HARNESS_STATE_DB)` + `TraceRecorder(HARNESS_TRACE_ROOT)` + `EngineWorkspace(workspace_id)` + `EngineSandbox` + LLM 工厂（`HARNESS_LLM_URL` 指向 mock-llm）+ `SandboxToolRegistry`，返回绑定该 workspace 的 `HarnessRuntime`；StateStore/TraceRecorder 可在多次调用间共享（由模块级单例提供）。另提供 `RecorderTraceLifecycle`（`start` 调 `TraceRecorder.start_trace`，`close` 调 `close`）与 `create_production_app()`（以 `build_runtime` 作为 service 的 `runtime_factory`）；模块导出 `app = create_production_app()`（由 `HARNESS_CONTROL_TOKEN` 注入鉴权）供 uvicorn 使用。工厂只做装配，测试用 fake 依赖断言注入类型与 trace 目录。
 
 - [ ] **Step 4: 运行并确认通过**
 
