@@ -82,12 +82,17 @@ func newTestLoop(t *testing.T, suppress time.Duration) (*syncloop.Loop, *store.S
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	watcherInstance, err := watcher.New(local, 100*time.Millisecond, nil, func(watcher.Event) {})
+	if err != nil {
+		t.Fatal(err)
+	}
 	ft := &fakeTransport{}
 	loop, err := syncloop.New(syncloop.Config{
 		WorkspaceID:    workspaceID,
 		LocalDir:       local,
 		Store:          st,
 		Transport:      ft,
+		Ignore:         watcherInstance.Ignored,
 		AckTimeout:     50 * time.Millisecond,
 		SuppressWindow: suppress,
 	})
@@ -198,6 +203,30 @@ func TestManifestIncludesStoreTombstones(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("HELLO manifest omitted the tombstone")
+	}
+}
+
+func TestManifestSkipsIgnoredTombstones(t *testing.T) {
+	loop, st, _, _ := newTestLoop(t, 100*time.Millisecond)
+	for index, path := range []string{"x.local.conflict", "x.local.conflict.1"} {
+		eventID := fmt.Sprintf("00000000-0000-4000-8000-%012d", 601+index)
+		hash := digest([]byte(path))
+		if err := st.Append(store.Event{EventID: eventID, Path: path, Op: "WRITE", SHA256: hash}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.MarkAck(eventID, uint64(index+1), hash); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	manifest, err := loop.BuildManifest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"x.local.conflict", "x.local.conflict.1"} {
+		if entry, ok := manifest.Entries[path]; ok {
+			t.Fatalf("ignored path %q became a manifest entry: %#v", path, entry)
+		}
 	}
 }
 
@@ -579,6 +608,141 @@ func TestPendingPredecessorHashProvidesBaseAfterLostAck(t *testing.T) {
 	}
 	if frames[0]["base_sha256"] != digest(firstEdit) {
 		t.Fatalf("base = %#v, want the pending predecessor %s", frames[0]["base_sha256"], digest(firstEdit))
+	}
+}
+
+func TestChunkedPermanentErrorStopsSiblingResends(t *testing.T) {
+	root := t.TempDir()
+	local := filepath.Join(root, "local")
+	if err := os.MkdirAll(local, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(root, "sync.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	type counters struct {
+		mu     sync.Mutex
+		counts map[string]int
+		final  chan struct{}
+		dupes  chan string
+	}
+	state := &counters{
+		counts: make(map[string]int),
+		final:  make(chan struct{}),
+		dupes:  make(chan string, 16),
+	}
+	var finalOnce sync.Once
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetReadDeadline(time.Now().Add(testTimeout))
+		if _, _, err := conn.ReadMessage(); err != nil { // HELLO
+			return
+		}
+		for {
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			msg, err := transport.Decode(raw)
+			if err != nil || msg["operation"] != "UPSERT" {
+				continue
+			}
+			msgID, _ := msg["msg_id"].(string)
+			eventID, _ := msg["event_id"].(string)
+			state.mu.Lock()
+			state.counts[msgID]++
+			count := state.counts[msgID]
+			state.mu.Unlock()
+			if count > 1 {
+				select {
+				case state.dupes <- msgID:
+				default:
+				}
+			}
+
+			content, _ := msg["patch_or_content"].(map[string]any)
+			index, _ := content["chunk_index"].(float64)
+			countFrames, _ := content["chunk_count"].(float64)
+			_ = index
+			_ = countFrames
+			// The frame sequence metadata lives on the envelope for chunks
+			// produced by this daemon.
+			envelopeIndex, _ := msg["chunk_index"].(float64)
+			envelopeCount, _ := msg["chunk_count"].(float64)
+			if envelopeCount > 0 && envelopeIndex == envelopeCount-1 {
+				finalOnce.Do(func() { close(state.final) })
+				ack := map[string]any{
+					"msg_id":       "00000000-0000-4000-8000-000000000801",
+					"workspace_id": workspaceID,
+					"device_id":    "cloud-gateway",
+					"revision":     float64(1),
+					"operation":    "ERROR",
+					"code":         "sync_conflict",
+					"message":      "stale base",
+					"ack_msg_id":   msgID,
+					"event_id":     eventID,
+					"timestamp":    time.Now().UTC().Format(time.RFC3339),
+				}
+				rawAck, _ := transport.Encode(ack)
+				_ = conn.WriteMessage(websocket.TextMessage, rawAck)
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client := &transport.Client{
+		URL:         "ws" + strings.TrimPrefix(srv.URL, "http"),
+		WorkspaceID: workspaceID,
+		DeviceID:    "local",
+	}
+	loop, err := syncloop.New(syncloop.Config{
+		WorkspaceID: workspaceID,
+		LocalDir:    local,
+		Store:       st,
+		Transport:   client,
+		Ignore:      func(string) bool { return false },
+		AckTimeout:  200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.OnMessage = loop.HandleMessage
+	client.Hello = loop.Hello
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = client.Run(ctx) }()
+	go func() { _ = loop.Run(ctx) }()
+
+	data := bytes.Repeat([]byte("abcdefgh"), (6*1024*1024)/8)
+	writeFile(t, local, "big.bin", data)
+	loop.HandleEvent(watcher.Event{Path: "big.bin", Op: "CREATE", SHA256: digest(data)})
+
+	select {
+	case <-state.final:
+	case <-time.After(testTimeout):
+		t.Fatal("timed out waiting for the final chunk frame")
+	}
+	eventually(t, "rejected pending event to clear", func() bool {
+		pending, _ := st.Pending()
+		return len(pending) == 0
+	})
+
+	// No sibling frame may be resent after the permanent rejection. Observe a
+	// bounded window well beyond the 200ms ACK timeout.
+	select {
+	case msgID := <-state.dupes:
+		t.Fatalf("frame %s was resent after a permanent rejection", msgID)
+	case <-time.After(600 * time.Millisecond):
 	}
 }
 

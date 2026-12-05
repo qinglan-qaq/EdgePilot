@@ -219,7 +219,9 @@ def _validation_detail(exc: jsonschema.ValidationError) -> dict[str, Any]:
 
 
 def _error_envelope(
-    exc: HarnessError, ack_msg_id: str | None = None
+    exc: HarnessError,
+    ack_msg_id: str | None = None,
+    event_id: str | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "operation": "ERROR",
@@ -230,6 +232,9 @@ def _error_envelope(
     if ack_msg_id:
         # Correlates a failed data message so the edge can stop resending it.
         payload["ack_msg_id"] = ack_msg_id
+    if event_id:
+        # Chunk frames share one event_id; the edge clears all sibling frames.
+        payload["event_id"] = event_id
     if exc.retryable:
         payload["retryable"] = True
     return payload
@@ -1789,6 +1794,7 @@ def create_app(
                         _error_envelope(
                             exc,
                             msg.get("msg_id") if isinstance(msg, dict) else None,
+                            msg.get("event_id") if isinstance(msg, dict) else None,
                         ),
                     )
                 except Exception:

@@ -288,6 +288,12 @@ func (l *Loop) BuildManifest() (reconciler.Manifest, error) {
 		if _, ok := entries[p]; ok {
 			continue
 		}
+		if l.cfg.Ignore != nil && l.cfg.Ignore(p) {
+			// Ignored paths (temp files, conflict copies, WAL files) must never
+			// become Deleted tombstones: doing so would make RECONCILE delete
+			// the cloud copy of an intentionally local-only file.
+			continue
+		}
 		entries[p] = reconciler.Entry{Deleted: true, LastSyncedSHA256: state.LastSyncedSHA256}
 	}
 	return reconciler.Manifest{Entries: entries}, nil
@@ -347,23 +353,50 @@ func (l *Loop) handleError(msg map[string]any) {
 	message := stringField(msg, "message")
 	retryable, _ := msg["retryable"].(bool)
 	ackID := stringField(msg, "ack_msg_id")
-	var entry *tracked
+	eventID := stringField(msg, "event_id")
+
+	l.mu.Lock()
 	if ackID != "" {
-		l.mu.Lock()
-		entry = l.sent[ackID]
-		if entry != nil {
+		if entry := l.sent[ackID]; entry != nil && eventID == "" {
+			eventID = entry.eventID
+		}
+	}
+	storeBacked := false
+	if !retryable && eventID != "" {
+		// A chunked upload has many msg_ids sharing one event_id. A permanent
+		// rejection of any frame must clear every sibling, or the rest keep
+		// resending forever.
+		for id, entry := range l.sent {
+			if entry.eventID != eventID {
+				continue
+			}
+			if entry.storeBacked {
+				storeBacked = true
+			}
+			delete(l.sent, id)
+		}
+	} else if ackID != "" {
+		if entry := l.sent[ackID]; entry != nil {
+			storeBacked = entry.storeBacked
 			delete(l.sent, ackID)
 		}
-		l.mu.Unlock()
 	}
-	if entry != nil && entry.storeBacked && !retryable {
-		// A permanent rejection (for example the gateway saw a base-hash
-		// conflict) must not be retried forever. Clearing the pending event
-		// leaves the next HELLO/RECONCILE to resolve the path; the empty base
-		// makes both sides look changed rather than silently synced.
-		if err := l.cfg.Store.MarkAck(entry.eventID, 0, ""); err != nil &&
-			!errors.Is(err, store.ErrUnknownEvent) {
-			l.cfg.Logger.Printf("syncloop: clear rejected event %s: %v", entry.eventID, err)
+	l.mu.Unlock()
+
+	if !retryable {
+		if eventID != "" {
+			l.chunkMu.Lock()
+			delete(l.chunks, eventID)
+			l.chunkMu.Unlock()
+		}
+		if storeBacked && eventID != "" {
+			// Clearing the pending event leaves the next HELLO/RECONCILE to
+			// resolve the path; the empty base makes both sides look changed
+			// rather than silently synced.
+			if err := l.cfg.Store.MarkAck(eventID, 0, ""); err != nil &&
+				!errors.Is(err, store.ErrUnknownEvent) {
+				l.cfg.Logger.Printf("syncloop: clear rejected event %s: %v", eventID, err)
+			}
 		}
 	}
 	l.cfg.Logger.Printf("syncloop: cloud error %s: %s", code, message)
@@ -373,6 +406,11 @@ func (l *Loop) resendExpired() {
 	now := time.Now()
 	var resend []*tracked
 	l.mu.Lock()
+	for key, expires := range l.exact {
+		if !now.Before(expires) {
+			delete(l.exact, key)
+		}
+	}
 	for _, entry := range l.sent {
 		if now.Before(entry.deadline) {
 			continue

@@ -2648,7 +2648,7 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4 → Phase 5
 | P5-R7 | `toxiproxy-init` 自动创建 `sync` 代理，消除 8666 冷启动竞态 | §10.4 | `docker compose config -q`、场景二 | P/A | TODO |
 | P5-R8 | AI 助手按 §11.6 四条铁律分阶段执行 | §11.6 | 文档评审 + Phase 门禁 | P/A | TODO |
 
-> **P2-R3 说明**：网关已实现并测试 `unified_diff` 应用、失败回退 `full`、256 KiB 二进制 chunks 与 WebSocket 传输；Go daemon 因 bbolt 只保存哈希、不保存 base 内容，上传时只发送 `full`（<5 MiB）或 `chunks`（≥5 MiB），不生成 `unified_diff`。因此该行记为 `PARTIAL`，缺口仅为“端侧生成 diff”，不影响内容正确性。
+> **P2-R3 说明**：网关已实现并测试 `unified_diff` 应用、失败回退 `full`、256 KiB 二进制 chunks 与 WebSocket 传输；Go daemon 因 bbolt 只保存哈希、不保存 base 内容，上传时只发送 `full`（<5 MiB）或 `chunks`（≥5 MiB），不生成 `unified_diff`；daemon 入站也只接受 `full`/`chunks`，不接受 `unified_diff`（网关反向推送始终发送 full/chunks）。因此该行记为 `PARTIAL`，缺口为“端侧生成/应用 diff”，不影响内容正确性。
 
 ---
 
