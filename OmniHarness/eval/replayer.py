@@ -604,6 +604,7 @@ class TrajectoryReplayer:
         mode: ReplayMode,
         *,
         llm_mode: Literal["live", "recorded"] = "live",
+        llm_label: str | None = None,
     ) -> ReplayResult:
         if mode not in (
             ReplayMode.DETERMINISTIC_MOCK,
@@ -629,6 +630,7 @@ class TrajectoryReplayer:
                     manifest,
                     spans,
                     llm_mode=llm_mode,
+                    llm_label=llm_label,
                     started=started,
                 )
 
@@ -642,7 +644,7 @@ class TrajectoryReplayer:
         tools = RecordedTools(self.tool_registry, index)
         meter: _MeteredLLM | None = None
         if live_llm:
-            meter = _MeteredLLM(self.llm_factory())
+            meter = _MeteredLLM(self._make_live_llm(llm_label))
             llm = meter
             total_cost: float | None = None
         else:
@@ -793,6 +795,34 @@ class TrajectoryReplayer:
         )
 
     # -- SANDBOX_LIVE ------------------------------------------------------
+
+    def _make_live_llm(self, llm_label: str | None) -> Any:
+        """Resolve a live LLM, passing the label only when accepted."""
+        factory = self.llm_factory
+        try:
+            signature = inspect.signature(factory)
+        except (TypeError, ValueError):
+            return factory()
+        parameters = list(signature.parameters.values())
+        accepts_positional = any(
+            parameter.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.VAR_POSITIONAL,
+            )
+            for parameter in parameters
+        )
+        if accepts_positional:
+            return factory(llm_label)
+        accepts_label_keyword = any(
+            parameter.kind is inspect.Parameter.KEYWORD_ONLY
+            and parameter.name == "label"
+            for parameter in parameters
+        )
+        if accepts_label_keyword:
+            return factory(label=llm_label)
+        return factory()
 
     def _live_target(
         self, trace_id: str, snapshotter: Any
@@ -949,6 +979,7 @@ class TrajectoryReplayer:
         spans: list[SpanRecord],
         *,
         llm_mode: Literal["live", "recorded"],
+        llm_label: str | None,
         started: float,
     ) -> ReplayResult:
         # Validate the recorded tool index in both modes: a corrupt trace must
@@ -962,7 +993,7 @@ class TrajectoryReplayer:
 
         meter: _MeteredLLM | None = None
         if live_llm:
-            meter = _MeteredLLM(self.llm_factory())
+            meter = _MeteredLLM(self._make_live_llm(llm_label))
             llm = meter
             total_cost: float | None = None
         else:

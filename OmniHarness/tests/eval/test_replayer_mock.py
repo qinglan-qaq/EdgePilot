@@ -211,6 +211,71 @@ async def test_mock_live_llm_uses_live_cost_and_skips_output_comparison(
     assert result.total_cost == pytest.approx(0.875)
 
 
+async def test_mock_live_llm_factory_receives_label(
+    tmp_path: Path,
+) -> None:
+    trace_root, snapshotter, _workspace_dir = _copy_fixture(
+        tmp_path, drop_tool_call_seq=None
+    )
+    registry = FakeTools()
+    seen: dict = {}
+
+    def llm_factory(label=None):
+        seen["label"] = label
+        return ScriptedLLM(
+            [
+                LLMResponse(
+                    tool_calls=[
+                        {
+                            "id": "l1",
+                            "name": "echo",
+                            "arguments": {"text": "hello"},
+                        }
+                    ],
+                    usage={"total_tokens": 7},
+                ),
+                LLMResponse(
+                    tool_calls=[
+                        {
+                            "id": "l2",
+                            "name": "write",
+                            "arguments": {
+                                "path": "notes.txt",
+                                "content": "recorded",
+                            },
+                        }
+                    ],
+                    usage={"total_tokens": 9},
+                ),
+                LLMResponse(
+                    content="live-done",
+                    usage={"total_tokens": 11},
+                ),
+            ]
+        )
+
+    store = SQLiteStateStore(tmp_path / "state.db")
+    try:
+        replayer = _build_replayer(
+            trace_root,
+            snapshotter,
+            store,
+            registry,
+            llm_factory=llm_factory,
+        )
+        result = await replayer.replay(
+            "trace-mini",
+            ReplayMode.DETERMINISTIC_MOCK,
+            llm_mode="live",
+            llm_label="candidate-v2",
+        )
+    finally:
+        store.close()
+
+    assert result.status == "ok", result.mismatches
+    assert seen["label"] == "candidate-v2"
+
+
 async def test_missing_recorded_output_fails_loudly(tmp_path: Path) -> None:
     trace_root, snapshotter, workspace_dir = _copy_fixture(
         tmp_path, drop_tool_call_seq=2
