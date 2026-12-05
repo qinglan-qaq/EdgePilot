@@ -700,19 +700,22 @@ Expected: FAIL，e2e 文件不存在。
 1. 同步：写 `local/app/main.py`，轮询云端 ≤500ms 内容一致 + `SYNC_EVENT` span。
 2. 断网冲突：Toxiproxy 断 1s，双端写不同内容，恢复后云端 `CLOUD`、本地 `.local.conflict` 为 `LOCAL`、冲突记录存在。
 3. Swarm：A 通过/B 失败/第三 agent 冲突；断言 A merged、B verification_failed 且目标 HEAD 只含 A、冲突块存在。
-4. 打断+回放：5 步任务第 3 步 `sleep` 时 `REWIND_AND_BRANCH`；断言进程消失、HEAD=step-2、`rewind/...` 分支、最终 COMPLETED、Mock 回放报告。
+4. 打断+回放：5 步任务第 3 步 `sleep` 时 `REWIND_AND_BRANCH`；断言旧进程身份消失、`rewind/<run_id>/1` 分支指向 step-2 checkpoint、最终 COMPLETED、Mock 回放报告。
 
 - [x] **Step 4: 端到端验收**
 
 ```bash
-docker compose -f tests/chaos/docker-compose.showcase.yml up -d --build
+docker ps -aq --filter label=omniharness.workspace_id | xargs -r docker rm -f
+docker compose -f tests/chaos/docker-compose.showcase.yml down -v
+docker compose -f tests/chaos/docker-compose.showcase.yml up -d --build --wait
 python tests/chaos/e2e_showcase.py
+docker ps -aq --filter label=omniharness.workspace_id | xargs -r docker rm -f
 docker compose -f tests/chaos/docker-compose.showcase.yml down -v
 ```
 
 Expected: 4/4 PASS，退出码 0；`artifacts/<ts>/` 含 Trace/Diff/冲突文件/回放报告/日志摘要。若环境缺少 Docker，记录为 BLOCKED，不得伪造。
 
-**实际结果（2026-12-06，artifact `20261206-025800`）**：干净 `down -v`（删除残留 sandbox 容器与固定名 `workspace_data`）后重建全部镜像，4/4 PASS、退出码 0、总耗时 24.81s / 180s。sync 219ms 且运行期出现 `SYNC_EVENT`；offline_conflict 产生未解决冲突记录；swarm A/B/C = `merged`/`verification_failed`/`conflict` 且目标 HEAD 不变；interrupt_replay 按 PID+starttime 确认旧进程组退出、`rewind/<run_id>/1` 分支存在、run `COMPLETED`、replay `ok`（339ms）。
+**实际结果（2026-12-06，复审后 artifact `20261206-033009`）**：干净 `down -v`（先删除残留 sandbox 容器与固定名 `workspace_data`，再重建全部镜像）后，4/4 PASS、退出码 0、总耗时 22.55s / 180s。sync 203ms 且运行期出现 `SYNC_EVENT`；offline_conflict 产生未解决冲突记录；swarm A/B/C = `merged`/`verification_failed`/`conflict` 且目标 HEAD 不变；interrupt_replay 按 PID+starttime 确认旧进程身份退出、`rewind/<run_id>/1` 分支指向 checkpoint、run `COMPLETED`、replay `ok`（348ms）。
 
 - [x] **Step 5: 更新文档与 §12 并提交**
 
