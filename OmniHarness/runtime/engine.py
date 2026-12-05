@@ -784,6 +784,10 @@ class HarnessRuntime:
             for event in tail
             if event["type"] == "TOOL_RESULT"
             and (event.get("payload") or {}).get("step_id")
+            # A stale result never entered state, so it does not settle the
+            # request.  The request still needs an interrupted result to keep
+            # the assistant tool_calls block valid.
+            and not (event.get("payload") or {}).get("stale")
         }
 
         for event in tail:
@@ -833,7 +837,6 @@ class HarnessRuntime:
                         "name": payload.get("name"),
                         "ok": False,
                         "result": None,
-                        "data": None,
                         "error": None,
                         "error_code": "interrupted",
                     }

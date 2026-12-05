@@ -136,6 +136,20 @@ def assistant_message(payload: dict, content=None) -> dict:
     }
 
 
+def assert_valid_tool_history(messages: list[dict]) -> None:
+    """Every assistant tool_call must be answered by exactly one tool message."""
+    pending: list[str] = []
+    for message in messages:
+        if message["role"] == "assistant":
+            pending.extend(
+                call["id"] for call in message.get("tool_calls") or []
+            )
+        elif message["role"] == "tool":
+            assert message["tool_call_id"] in pending
+            pending.remove(message["tool_call_id"])
+    assert pending == []
+
+
 @pytest.mark.asyncio
 async def test_resume_does_not_repeat_side_effect(store: SQLiteStateStore) -> None:
     tools = FakeTools()
@@ -929,6 +943,7 @@ async def test_resume_synthesizes_interrupted_tool_result(
     assert payload["ok"] is False
     assert payload["error_code"] == "interrupted"
     assert payload["result"] is None
+    assert "data" not in payload
 
     snapshot = store.load_latest_snapshot(run_id)
     assert snapshot["tool_calls"] == 1
@@ -938,6 +953,7 @@ async def test_resume_synthesizes_interrupted_tool_result(
         "assistant",
         "tool",
     ]
+    assert_valid_tool_history(snapshot["messages"])
     tool_message = snapshot["messages"][-1]
     assert tool_message["tool_call_id"] == "s1"
     assert tool_message["content"] == "interrupted"
@@ -1008,12 +1024,31 @@ async def test_stale_tool_result_is_not_reconstructed(
     result = await runtime.resume(run_id)
 
     assert result.status == RunState.COMPLETED
-    assert result.tool_calls == 0
+    # The stale result is not counted; the synthesized interrupted result is.
+    assert result.tool_calls == 1
     snapshot = store.load_latest_snapshot(run_id)
+    assert snapshot["tool_calls"] == 1
     assert [message["role"] for message in snapshot["messages"]] == [
         "user",
         "assistant",
+        "tool",
     ]
+    assert_valid_tool_history(snapshot["messages"])
+    assert snapshot["messages"][-1]["tool_call_id"] == "s1"
+    assert snapshot["messages"][-1]["content"] == "interrupted"
+    assert all(
+        "late" not in str(message.get("content"))
+        for message in snapshot["messages"]
+    )
+    interrupted = [
+        event["payload"]
+        for event in events_of(store, run_id, "TOOL_RESULT")
+        if not event["payload"].get("stale")
+    ]
+    assert len(interrupted) == 1
+    assert interrupted[0]["ok"] is False
+    assert interrupted[0]["error_code"] == "interrupted"
+    assert "data" not in interrupted[0]
 
 
 @pytest.mark.asyncio
