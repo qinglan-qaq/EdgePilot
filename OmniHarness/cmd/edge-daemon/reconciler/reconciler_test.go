@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -393,6 +394,61 @@ func TestApplyConflictDoesNotOverwriteExistingConflict(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestApplyConflictTreatsExistingConflictDirectoryAsOccupied(t *testing.T) {
+	dir := t.TempDir()
+	conflictDir := filepath.Join(dir, "a.py.local.conflict")
+	if err := os.Mkdir(conflictDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(conflictDir, "sentinel"), "untouched")
+	writeTestFile(t, filepath.Join(dir, "a.py"), "local")
+
+	conflictPath, err := reconciler.ApplyConflict(dir, reconciler.Conflict{Path: "a.py"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conflictPath != "a.py.local.conflict.1" {
+		t.Fatalf("conflict path = %q, want a.py.local.conflict.1", conflictPath)
+	}
+	info, err := os.Lstat(conflictDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.IsDir() {
+		t.Fatalf("%s is no longer a directory", conflictDir)
+	}
+	requireContent(t, filepath.Join(conflictDir, "sentinel"), "untouched")
+	requireContent(t, filepath.Join(dir, "a.py.local.conflict.1"), "local")
+}
+
+func TestApplyConflictPreservesMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not report POSIX permission bits")
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "a.py")
+	if err := os.WriteFile(src, []byte("mode"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	conflictPath, err := reconciler.ApplyConflict(dir, reconciler.Conflict{Path: "a.py"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(filepath.Join(dir, conflictPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := after.Mode().Perm(), before.Mode().Perm(); got != want {
+		t.Fatalf("conflict mode = %o, want %o", got, want)
+	}
+	requireContent(t, filepath.Join(dir, conflictPath), "mode")
 }
 
 func TestApplyConflictRejectsPathEscape(t *testing.T) {

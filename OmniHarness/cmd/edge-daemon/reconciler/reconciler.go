@@ -16,6 +16,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -219,6 +220,15 @@ func ManifestRoot(m Manifest) string {
 // ErrLocalFileMissing so the caller can skip a conflict that cannot be
 // materialized. Symlinked localDir, parent, or leaf components return
 // ErrUnsafePath instead of following links outside localDir.
+//
+// Concurrency: ApplyConflict assumes the local directory has a single writer
+// (the edge daemon). Its component checks, suffix probing, and move are
+// separate syscalls, so they prevent accidental escapes and overwrites but are
+// not atomic against a concurrent attacker or a second applier. Task 9 must not
+// run two appliers over one localDir. On platforms with hard links the move is
+// link+unlink, which fails rather than replaces an existing destination; when
+// hard links are unavailable it falls back to os.Rename under the same
+// single-writer assumption.
 func ApplyConflict(localDir string, c Conflict) (string, error) {
 	if err := checkLocalDir(localDir); err != nil {
 		return "", err
@@ -239,15 +249,7 @@ func ApplyConflict(localDir string, c Conflict) (string, error) {
 	if err := checkLocalFile(root, rel); err != nil {
 		return "", err
 	}
-
-	conflictRel, conflictAbs, err := nextConflictPath(root, rel)
-	if err != nil {
-		return "", err
-	}
-	if err := os.Rename(src, conflictAbs); err != nil {
-		return "", err
-	}
-	return conflictRel, nil
+	return moveConflict(root, rel, src)
 }
 
 // checkLocalDir requires an existing, non-symlink directory.
@@ -340,10 +342,11 @@ func checkLocalFile(root, rel string) error {
 	return nil
 }
 
-// nextConflictPath returns the first free <path>.local.conflict[.N] name. It
-// treats any existing entry, including a symlink, as occupied so an existing
-// conflict is never overwritten or followed.
-func nextConflictPath(root, rel string) (string, string, error) {
+// moveConflict finds the first free <path>.local.conflict[.N] name and moves
+// src there. Existing entries, including directories and symlinks, are treated
+// as occupied so an existing conflict is never overwritten or followed. If the
+// no-overwrite move loses a race for a name, the next suffix is tried.
+func moveConflict(root, rel, src string) (string, error) {
 	base := rel + ".local.conflict"
 	candidate := base
 	for i := 1; ; i++ {
@@ -352,10 +355,41 @@ func nextConflictPath(root, rel string) (string, string, error) {
 		switch {
 		case err == nil:
 			candidate = base + "." + strconv.Itoa(i)
-		case os.IsNotExist(err):
-			return candidate, abs, nil
-		default:
-			return "", "", err
+			continue
+		case !os.IsNotExist(err):
+			return "", err
 		}
+
+		err = renameNoOverwrite(src, abs)
+		if err == nil {
+			return candidate, nil
+		}
+		if errors.Is(err, fs.ErrExist) {
+			candidate = base + "." + strconv.Itoa(i)
+			continue
+		}
+		return "", err
+	}
+}
+
+// renameNoOverwrite moves src to dst without replacing dst when hard links are
+// available. Hard links preserve the inode, so contents and mode are unchanged.
+// On filesystems without hard-link support it falls back to os.Rename, which is
+// safe under ApplyConflict's documented single-writer assumption.
+func renameNoOverwrite(src, dst string) error {
+	err := os.Link(src, dst)
+	switch {
+	case err == nil:
+		if removeErr := os.Remove(src); removeErr != nil {
+			if rollbackErr := os.Remove(dst); rollbackErr != nil {
+				return fmt.Errorf("reconciler: remove source after link: %w (rollback failed: %v)", removeErr, rollbackErr)
+			}
+			return fmt.Errorf("reconciler: remove source after link: %w", removeErr)
+		}
+		return nil
+	case errors.Is(err, fs.ErrExist):
+		return err
+	default:
+		return os.Rename(src, dst)
 	}
 }
