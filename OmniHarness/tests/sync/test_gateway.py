@@ -69,9 +69,20 @@ class FakeEngine:
 
     async def read_file(self, workspace_id: str, rel_path: str) -> bytes:
         self.read_calls.append(rel_path)
-        if rel_path in self.missing:
+        if rel_path in self.missing or rel_path not in self.files:
             raise HarnessError("file_not_found", f"file {rel_path!r} not found")
-        return self.files.get(rel_path, b"")
+        return self.files[rel_path]
+
+    async def list_files(self, workspace_id: str) -> list[dict]:
+        return [
+            {
+                "path": path,
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "size": len(data),
+                "mode": 0o644,
+            }
+            for path, data in sorted(self.files.items())
+        ]
 
     async def create_checkpoint(self, workspace_id: str, step_id: str) -> str:
         self.checkpoints.append(step_id)
@@ -1159,7 +1170,8 @@ def test_gateway_delete_conflict_is_persisted_and_listed(
     conflicts = response.json()["conflicts"]
     assert len(conflicts) == 1
     assert conflicts[0]["path"] == "src/a.py"
-    assert conflicts[0]["local_sha256"] == CONTENT_SHA
+    assert conflicts[0]["local_sha256"] == base_sha
+    assert conflicts[0]["remote_sha256"] == CONTENT_SHA
     assert conflicts[0]["base_sha256"] == base_sha
     assert store.get_applied_revision(msg["event_id"]) is None
 
@@ -1259,3 +1271,143 @@ async def test_dead_connection_does_not_block_live_delivery() -> None:
     assert manager.count(WORKSPACE) == 1
 
     await manager.disconnect(WORKSPACE, live)
+
+
+@pytest.mark.asyncio
+async def test_zero_byte_file_uploads_successfully(store: SyncStore) -> None:
+    engine = FakeEngine()
+    gateway = SyncGateway(store, engine)
+    msg = upsert_message(path="empty.txt", content=b"")
+
+    ack = await gateway.handle_message(WORKSPACE, msg)
+
+    assert ack["operation"] == "SYNC_ACK"
+    assert engine.calls == 1
+    op = engine.batches[msg["msg_id"]][0]
+    assert op["sha256"] == _sha(b"")
+    assert op["patch_or_content"]["data_b64"] == ""
+    stored = store.get_file(WORKSPACE, "empty.txt")
+    assert stored is not None
+    assert stored["sha256"] == _sha(b"")
+    assert stored["size"] == 0
+
+
+@pytest.mark.asyncio
+async def test_absent_base_upsert_onto_existing_cloud_is_conflict(
+    store: SyncStore,
+) -> None:
+    engine = FakeEngine(files={"src/a.py": CONTENT})
+    gateway = SyncGateway(store, engine)
+    msg = upsert_message(path="src/a.py", content=b"edge divergent\n")
+
+    with pytest.raises(HarnessError) as excinfo:
+        await gateway.handle_message(WORKSPACE, msg)
+
+    assert excinfo.value.code == "sync_conflict"
+    assert excinfo.value.detail["actual_sha256"] == CONTENT_SHA
+    assert excinfo.value.detail["base_sha256"] is None
+    assert engine.calls == 0
+    conflicts = store.list_conflicts(WORKSPACE)
+    assert len(conflicts) == 1
+    assert conflicts[0]["local_sha256"] is None
+    assert conflicts[0]["remote_sha256"] == CONTENT_SHA
+
+
+@pytest.mark.asyncio
+async def test_absent_base_delete_of_existing_cloud_is_conflict(
+    store: SyncStore,
+) -> None:
+    engine = FakeEngine(files={"src/a.py": CONTENT})
+    gateway = SyncGateway(store, engine)
+    msg = delete_message(path="src/a.py")
+
+    with pytest.raises(HarnessError) as excinfo:
+        await gateway.handle_message(WORKSPACE, msg)
+
+    assert excinfo.value.code == "sync_conflict"
+    assert excinfo.value.detail["actual_sha256"] == CONTENT_SHA
+    assert engine.calls == 0
+    conflicts = store.list_conflicts(WORKSPACE)
+    assert len(conflicts) == 1
+    assert conflicts[0]["local_sha256"] is None
+    assert conflicts[0]["remote_sha256"] == CONTENT_SHA
+
+
+@pytest.mark.asyncio
+async def test_workspace_quota_rejects_before_engine_apply(
+    store: SyncStore,
+) -> None:
+    engine = FakeEngine()
+    gateway = SyncGateway(store, engine, workspace_quota_bytes=4)
+    msg = upsert_message(path="big.txt", content=b"12345")
+
+    with pytest.raises(HarnessError) as excinfo:
+        await gateway.handle_message(WORKSPACE, msg)
+
+    assert excinfo.value.code == "quota_exceeded"
+    assert excinfo.value.detail["limit"] == 4
+    assert engine.calls == 0
+    assert store.get_applied_revision(msg["event_id"]) is None
+
+
+class _TransientEngine(FakeEngine):
+    """Fake engine that fails the first apply, then succeeds."""
+
+    async def apply_file_batch(
+        self, workspace_id: str, batch_id: str, ops: list[dict]
+    ) -> FileBatchResult:
+        if self.calls == 0:
+            self.calls += 1
+            raise HarnessError(
+                "engine_unavailable", "transient apply failure", retryable=True
+            )
+        return await super().apply_file_batch(workspace_id, batch_id, ops)
+
+
+@pytest.mark.asyncio
+async def test_retryable_engine_failure_keeps_chunk_buffer(
+    store: SyncStore,
+) -> None:
+    data = b"A" * (262144 + 1000)
+    engine = _TransientEngine()
+    gateway = SyncGateway(store, engine)
+    content = chunks_content(data)
+    content["total_size"] = len(data)
+    msg = upsert_patch_message(path="bin/blob.bin", content=content)
+
+    with pytest.raises(HarnessError) as excinfo:
+        await gateway.handle_message(WORKSPACE, msg)
+    assert excinfo.value.code == "engine_unavailable"
+    assert store.get_applied_revision(msg["event_id"]) is None
+
+    acks = await gateway.handle_message(WORKSPACE, msg)
+
+    assert isinstance(acks, list)
+    assert acks[0]["operation"] == "SYNC_ACK"
+    op = engine.batches[msg["event_id"]][0]
+    assert base64.b64decode(op["patch_or_content"]["data_b64"]) == data
+    assert store.get_applied_revision(msg["event_id"]) is not None
+
+
+def test_create_app_fails_closed_without_token(store: SyncStore) -> None:
+    with pytest.raises(RuntimeError, match="HARNESS_SYNC_TOKEN"):
+        create_app(store=store, engine=FakeEngine(), token="", allow_insecure=False)
+
+
+def test_create_app_allows_explicit_insecure_dev_mode(store: SyncStore) -> None:
+    app = create_app(
+        store=store, engine=FakeEngine(), token="", allow_insecure=True
+    )
+
+    assert app.state.sync_token == ""
+
+
+def test_module_gateway_requires_persistent_sync_db(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from workspace.sync_server import _build_module_app
+
+    monkeypatch.delenv("HARNESS_SYNC_DB", raising=False)
+
+    with pytest.raises(RuntimeError, match="HARNESS_SYNC_DB"):
+        _build_module_app()

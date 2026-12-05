@@ -1,0 +1,11 @@
+{
+  "msg_id": "00000000-0000-4000-8000-000000000401",
+  "workspace_id": "ws1",
+  "device_id": "cloud-gateway",
+  "revision": 4,
+  "operation": "SYNC_ACK",
+  "ack_msg_id": "00000000-0000-4000-8000-000000000101",
+  "applied_revision": 4,
+  "needs_full": true,
+  "timestamp": "2026-12-04T00:00:03Z"
+}

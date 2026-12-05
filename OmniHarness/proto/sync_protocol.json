@@ -10,7 +10,7 @@
     "workspace_id": {"type": "string", "minLength": 1, "maxLength": 64},
     "device_id": {"type": "string", "minLength": 1},
     "revision": {"type": "integer", "minimum": 0},
-    "operation": {"enum": ["UPSERT", "DELETE", "SYNC_ACK", "CONFLICT", "HELLO", "RECONCILE"]},
+    "operation": {"enum": ["UPSERT", "DELETE", "SYNC_ACK", "CONFLICT", "HELLO", "RECONCILE", "ERROR"]},
     "path": {"type": "string", "pattern": "^(?!/)(?![A-Za-z]:)(?!.*\\u0000)(?!.*\\\\)(?!.*(?:^|/)\\.\\.(?:/|$)).+$"},
     "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "base_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
@@ -23,6 +23,9 @@
     "applied_revision": {"type": "integer", "minimum": 0},
     "needs_full": {"type": "boolean", "default": false},
     "conflict": {"type": ["object", "null"]},
+    "code": {"type": "string", "minLength": 1},
+    "message": {"type": "string"},
+    "retryable": {"type": "boolean"},
     "timestamp": {"type": "string", "format": "date-time"}
   },
   "allOf": [
@@ -45,6 +48,10 @@
     {
       "if": {"properties": {"operation": {"enum": ["HELLO", "RECONCILE"]}}},
       "then": {"required": ["manifest_root", "manifest"]}
+    },
+    {
+      "if": {"properties": {"operation": {"const": "ERROR"}}},
+      "then": {"required": ["code", "message"]}
     },
     {
       "if": {"properties": {"operation": {"not": {"const": "SYNC_ACK"}}}},

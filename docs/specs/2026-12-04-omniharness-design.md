@@ -1138,7 +1138,7 @@ class MergeHttpRequest(BaseModel):
 | `workspace_id` | string | 是 | 工作区 |
 | `device_id` | string | 是 | 端侧设备标识 |
 | `revision` | integer ≥0 | 是 | 发送方已知/提交的单调版本 |
-| `operation` | enum | 是 | `UPSERT` / `DELETE` / `SYNC_ACK` / `CONFLICT` / `HELLO` / `RECONCILE` |
+| `operation` | enum | 是 | `UPSERT` / `DELETE` / `SYNC_ACK` / `CONFLICT` / `HELLO` / `RECONCILE` / `ERROR` |
 | `path` | string | UPSERT/DELETE 时是 | POSIX 相对路径 |
 | `sha256` | string 64 hex | UPSERT 时是 | 变更后完整文件哈希 |
 | `base_sha256` | string/null | 否 | 变更前哈希；删除时为旧哈希 |
@@ -1149,7 +1149,12 @@ class MergeHttpRequest(BaseModel):
 | `applied_revision` | integer | SYNC_ACK 时是 | 服务端应用后的 revision |
 | `needs_full` | boolean | 否 | 仅 `SYNC_ACK` 出现；`true` 表示服务端要求重发 `full` 内容，默认 `false` |
 | `conflict` | object | CONFLICT 时是 | `{path, local_sha256, remote_sha256, base_sha256, local_conflict_path}` |
+| `code` | string | ERROR 时是 | 机器可读错误码（如 `sync_conflict`、`quota_exceeded`） |
+| `message` | string | ERROR 时是 | 人类可读说明 |
+| `retryable` | boolean | 否 | 仅 `ERROR` 出现；`true` 表示端侧应保留并重试同一事件 |
 | `timestamp` | string RFC3339 | 是 | 发送时间 |
+
+`ERROR` 是与其他操作同级的一等信封：必须携带完整相关字段（`msg_id/workspace_id/device_id/revision/timestamp`）以及 `code`、`message`；`ack_msg_id`/`event_id` 用于关联被拒绝的消息，`retryable` 区分永久冲突与可重试故障。两端均通过同一 JSON Schema 校验 `ERROR`，不得发送缺少关联字段的裸错误对象。
 
 #### 7.1.2 `patch_or_content`
 
@@ -2649,6 +2654,15 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4 → Phase 5
 | P5-R8 | AI 助手按 §11.6 四条铁律分阶段执行 | §11.6 | 文档评审 + Phase 门禁 | P/A | TODO |
 
 > **P2-R3 说明**：网关已实现并测试 `unified_diff` 应用、失败回退 `full`、256 KiB 二进制 chunks 与 WebSocket 传输；Go daemon 因 bbolt 只保存哈希、不保存 base 内容，上传时只发送 `full`（<5 MiB）或 `chunks`（≥5 MiB），不生成 `unified_diff`；daemon 入站也只接受 `full`/`chunks`，不接受 `unified_diff`（网关反向推送始终发送 full/chunks）。因此该行记为 `PARTIAL`，缺口为“端侧生成/应用 diff”，不影响内容正确性。
+
+> **P2 收口补充（v1.5）**：
+> - **base 语义**：缺失 `base_sha256` 不等于“无条件覆盖”。网关对 UPSERT 先读云端现状，存在且哈希不同即 `sync_conflict`（仅不存在时允许创建）；对 DELETE 仅在目标不存在时幂等成功，存在即冲突。daemon 入站以可信 `last_synced_sha256` 代替缺失 base，无可信 base 且本地有内容时保留为新的 `.local.conflict` 再应用云端版本；出站仅在已知时发送 base。
+> - **永久冲突与 ACK**：永久 `sync_conflict` 必须保留可信 base 并持久化 `needs_full_reconcile`，随后发送 HELLO 触发对账；可重试 `ERROR` 保留（分块）帧并按既有退避重试，网关的 chunk 缓冲仅在 apply 成功后释放。ACK 携带 revision，`last_synced_sha256` 只在 `revision >= 已记录 AckRevision` 时前移，重放旧 ACK 不会回退。
+> - **watcher 溢出**：fsnotify overflow 经公开 Source seam 调用 `RequestReconcile`，持久化 `needs_full_reconcile=true`，在队列排空后 HELLO；只有成功 RECONCILE 才清除该标志。
+> - **持久化与引导**：生产网关必须显式提供 `HARNESS_SYNC_DB`（`sync.db`），`:memory:` 仅用于测试；首次 HELLO 通过引擎新增的 `GET /internal/v1/workspaces/{id}/files` 列表引导 `file_index`/tombstones，避免丢失 DB 后把云端误判为空并产生无 base 上传。
+> - **配额与鉴权**：网关按 `file_index` 聚合工作区大小，默认 10 GiB，超出在 apply 前以 `quota_exceeded` 拒绝（上限可注入用于测试）。缺失/空 `HARNESS_SYNC_TOKEN` 在启动时失败关闭；只有显式 `HARNESS_ALLOW_INSECURE=1` 才允许无鉴权开发模式，WS 与 internal 路由均 401。
+> - **ERROR 一等化**：`ERROR` 已进入 schema operation 枚举，强制 `code`/`message`，可选 `ack_msg_id`/`event_id`/`retryable`；网关与测试使用同一 schema 校验真实错误信封。
+> - **忽略规则**：`.git/`、`.harness_git/`、`.harness_sync.db*`、`.harness-sync-*`、`*.local.conflict*` 与元数据路径始终按硬拒绝规则生效，`.gitignore`/`.harnessignore` 中的 `!` 反选不能重新包含它们。
 
 ---
 

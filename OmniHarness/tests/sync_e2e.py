@@ -265,6 +265,12 @@ def engine_read(client: httpx.Client, engine_url: str) -> bytes:
 
 def engine_write(client: httpx.Client, engine_url: str, content: bytes) -> int:
     digest = sha(content)
+    try:
+        current = engine_read(client, engine_url)
+    except FileNotFoundError:
+        base_sha256 = None
+    else:
+        base_sha256 = sha(current)
     response = client.post(
         f"{engine_url}/internal/v1/workspaces/{WORKSPACE}/files/batch",
         headers={"Authorization": f"Bearer {ENGINE_TOKEN}"},
@@ -275,7 +281,7 @@ def engine_write(client: httpx.Client, engine_url: str, content: bytes) -> int:
                     "op": "UPSERT",
                     "path": "a.py",
                     "sha256": digest,
-                    "base_sha256": None,
+                    "base_sha256": base_sha256,
                     "patch_or_content": {
                         "kind": "full",
                         "sha256": digest,
@@ -286,7 +292,10 @@ def engine_write(client: httpx.Client, engine_url: str, content: bytes) -> int:
         },
     )
     response.raise_for_status()
-    return int(response.json()["revision"])
+    result = response.json()
+    if result.get("applied") != 1:
+        raise RuntimeError(f"cloud write was not applied: {result}")
+    return int(result["revision"])
 
 
 def main() -> int:

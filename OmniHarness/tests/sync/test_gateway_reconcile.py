@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from proto import validate_message
 from workspace.models import FileBatchResult, HarnessError
 from workspace.sync_server import (
-    _manifest_root,
+    manifest_root,
     create_app,
 )
 from workspace.sync_store import SyncStore
@@ -81,6 +81,17 @@ class FakeEngine:
             raise HarnessError("file_not_found", f"file {rel_path!r} not found")
         return self.files[rel_path]
 
+    async def list_files(self, workspace_id: str) -> list[dict]:
+        return [
+            {
+                "path": path,
+                "sha256": _sha(data),
+                "size": len(data),
+                "mode": 0o644,
+            }
+            for path, data in sorted(self.files.items())
+        ]
+
     async def create_checkpoint(self, workspace_id: str, step_id: str) -> str:
         return "commit"
 
@@ -117,7 +128,7 @@ def hello_message(manifest: list[dict]) -> dict:
         "device_id": "edge-1",
         "revision": 0,
         "operation": "HELLO",
-        "manifest_root": _manifest_root(manifest),
+        "manifest_root": manifest_root(manifest),
         "manifest": manifest,
         "timestamp": TIMESTAMP,
     }
@@ -422,12 +433,13 @@ def test_generic_error_envelope_correlates_message_and_event(
     store: SyncStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app = create_app(store=store, engine=FakeEngine())
-    gateway = app.state.sync_gateway
 
-    async def boom(workspace_id: str, msg: dict) -> dict:
+    def boom(*args: object, **kwargs: object) -> None:
         raise RuntimeError("unexpected")
 
-    monkeypatch.setattr(gateway, "handle_message", boom)
+    # Force the generic exception path through a module boundary, not by
+    # monkeypatching our own gateway class.
+    monkeypatch.setattr("workspace.sync_server.validate_message", boom)
     client = TestClient(app)
     msg = {
         "msg_id": "00000000-0000-4000-8000-000000000a01",
@@ -450,6 +462,7 @@ def test_generic_error_envelope_correlates_message_and_event(
     assert error["ack_msg_id"] == msg["msg_id"]
     assert error["event_id"] == msg["event_id"]
     assert error.get("retryable") is not True
+    validate_message(error)
 
 
 def test_create_app_token_override_does_not_need_env(
@@ -513,3 +526,112 @@ def test_notify_cloud_change_chunks_share_event_id_and_total_size(
     indexed = store.get_file(WORKSPACE, "big.bin")
     assert indexed is not None
     assert indexed["sha256"] == _sha(payload)
+
+
+@pytest.mark.asyncio
+async def test_fresh_store_seeds_index_from_engine_listing(store: SyncStore) -> None:
+    from workspace.sync_server import SyncGateway
+
+    live = b"cloud\n"
+    engine = FakeEngine(files={"src/cloud.py": live})
+    stale = b"stale\n"
+    store.upsert_file(
+        WORKSPACE, "stale.py", sha256=_sha(stale), size=len(stale), mode=0o644
+    )
+    gateway = SyncGateway(store, engine)
+
+    frames = await gateway.handle_message(WORKSPACE, hello_message([]))
+
+    assert isinstance(frames, list)
+    reconcile = frames[0]
+    remote_paths = {entry["path"]: entry for entry in reconcile["manifest"]}
+    assert remote_paths["src/cloud.py"]["sha256"] == _sha(live)
+    assert remote_paths["stale.py"]["deleted"] is True
+    assert store.get_file(WORKSPACE, "stale.py") is None
+    assert store.get_file(WORKSPACE, "src/cloud.py")["sha256"] == _sha(live)
+
+    upserts = [
+        frame
+        for frame in frames[1:]
+        if frame["operation"] == "UPSERT" and frame["path"] == "src/cloud.py"
+    ]
+    assert len(upserts) == 1
+    assert base64.b64decode(upserts[0]["patch_or_content"]["data_b64"]) == live
+
+    divergent = b"edge\n"
+    upload = {
+        "msg_id": str(uuid.uuid4()),
+        "event_id": str(uuid.uuid4()),
+        "workspace_id": WORKSPACE,
+        "device_id": "edge-1",
+        "revision": 0,
+        "operation": "UPSERT",
+        "path": "src/cloud.py",
+        "sha256": _sha(divergent),
+        "base_sha256": None,
+        "patch_or_content": {
+            "kind": "full",
+            "sha256": _sha(divergent),
+            "data_b64": _b64(divergent),
+        },
+        "timestamp": TIMESTAMP,
+    }
+    with pytest.raises(HarnessError) as excinfo:
+        await gateway.handle_message(WORKSPACE, upload)
+    assert excinfo.value.code == "sync_conflict"
+    assert engine.batches == {}
+
+
+class _MissingWorkspaceEngine(FakeEngine):
+    async def list_files(self, workspace_id: str) -> list[dict]:
+        raise HarnessError("workspace_not_found", "workspace does not exist yet")
+
+    async def read_file(self, workspace_id: str, rel_path: str) -> bytes:
+        raise HarnessError("workspace_not_found", "workspace does not exist yet")
+
+
+@pytest.mark.asyncio
+async def test_hello_seeds_empty_for_brand_new_workspace(
+    store: SyncStore,
+) -> None:
+    from workspace.sync_server import SyncGateway
+
+    gateway = SyncGateway(store, _MissingWorkspaceEngine())
+
+    frames = await gateway.handle_message(WORKSPACE, hello_message([]))
+
+    assert isinstance(frames, list)
+    assert frames[0]["operation"] == "RECONCILE"
+    assert frames[0]["manifest"] == []
+
+
+@pytest.mark.asyncio
+async def test_first_upload_creates_brand_new_workspace(store: SyncStore) -> None:
+    from workspace.sync_server import SyncGateway
+
+    data = b"initial\n"
+    engine = _MissingWorkspaceEngine()
+    gateway = SyncGateway(store, engine)
+    await gateway.handle_message(WORKSPACE, hello_message([]))
+    msg = {
+        "msg_id": str(uuid.uuid4()),
+        "event_id": str(uuid.uuid4()),
+        "workspace_id": WORKSPACE,
+        "device_id": "edge-1",
+        "revision": 0,
+        "operation": "UPSERT",
+        "path": "a.py",
+        "sha256": _sha(data),
+        "base_sha256": None,
+        "patch_or_content": {
+            "kind": "full",
+            "sha256": _sha(data),
+            "data_b64": _b64(data),
+        },
+        "timestamp": TIMESTAMP,
+    }
+
+    ack = await gateway.handle_message(WORKSPACE, msg)
+
+    assert ack["operation"] == "SYNC_ACK"
+    assert engine.batches[msg["msg_id"]][0]["path"] == "a.py"

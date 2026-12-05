@@ -1,0 +1,9 @@
+{
+  "msg_id": "00000000-0000-4000-8000-000000000202",
+  "workspace_id": "ws1",
+  "device_id": "cloud-gateway",
+  "revision": 3,
+  "operation": "ERROR",
+  "message": "missing machine-readable code",
+  "timestamp": "2026-12-04T00:00:01Z"
+}

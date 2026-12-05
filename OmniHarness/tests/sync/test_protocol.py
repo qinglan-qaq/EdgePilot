@@ -1,9 +1,14 @@
 """Schema-level tests for the edge/cloud sync protocol envelope (spec §7.1)."""
 
+import json
+from pathlib import Path
+
 import pytest
 from jsonschema import ValidationError
 
 from proto import validate_message
+
+FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "sync"
 
 MSG_ID = "00000000-0000-0000-0000-000000000001"
 EVENT_ID = "00000000-0000-0000-0000-000000000002"
@@ -278,3 +283,56 @@ def test_rejects_backslash_path() -> None:
 
 def test_accepts_double_dot_inside_filename() -> None:
     validate_message(upsert(path="a..b"))
+
+
+# --- ERROR --------------------------------------------------------------------
+
+
+def _fixture(name: str) -> object:
+    return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+def test_accepts_fixture_error_envelope() -> None:
+    validate_message(_fixture("valid_error.json"))
+
+
+def test_rejects_fixture_error_without_code() -> None:
+    with pytest.raises(ValidationError):
+        validate_message(_fixture("invalid_error_missing_code.json"))
+
+
+def test_rejects_error_without_message() -> None:
+    message = _fixture("valid_error.json")
+    del message["message"]
+    with pytest.raises(ValidationError):
+        validate_message(message)
+
+
+def test_error_envelope_allows_retryable_and_correlation() -> None:
+    message = _fixture("valid_error.json")
+    message["retryable"] = True
+    validate_message(message)
+
+
+# --- fixed fixtures -----------------------------------------------------------
+
+
+def test_accepts_fixture_upsert_and_conflict() -> None:
+    validate_message(_fixture("valid_upsert.json"))
+    validate_message(_fixture("valid_conflict.json"))
+
+
+def test_accepts_fixture_manifest_and_needs_full_ack() -> None:
+    validate_message(
+        envelope(
+            "HELLO",
+            manifest_root=SHA,
+            manifest=_fixture("valid_manifest.json"),
+        )
+    )
+    validate_message(_fixture("valid_ack_needs_full.json"))
+
+
+def test_rejects_fixture_absolute_path() -> None:
+    with pytest.raises(ValidationError):
+        validate_message(_fixture("invalid_upsert_absolute_path.json"))
