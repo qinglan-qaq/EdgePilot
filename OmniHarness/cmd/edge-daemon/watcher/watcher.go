@@ -1,0 +1,578 @@
+// Package watcher observes a workspace directory recursively and emits
+// debounced file events carrying the path's final SHA-256 hash.
+//
+// The watcher implements spec §7.2.3: recursive fsnotify watches with
+// dynamically added directories, a per-batch debounce window, built-in and
+// user-configurable ignore rules, directory-event expansion, and an overflow
+// signal that asks the reconciler for a full reconcile pass.
+package watcher
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/fsnotify/fsnotify"
+)
+
+const (
+	defaultDebounce = 200 * time.Millisecond
+
+	// pendingLimit mirrors the transport send queue bound from spec §7.2.5.
+	// The watcher cannot block on a real queue here, so it uses the number of
+	// distinct paths waiting in the debounce map as its high-water signal.
+	pendingLimit     = 1024
+	pendingHighWater = pendingLimit * 8 / 10
+)
+
+// Event is a single debounced filesystem change.
+//
+// Path is always relative to the watched root and uses forward slashes.
+// Op is one or more of CREATE, WRITE, REMOVE, RENAME, CHMOD joined by "|".
+// SHA256 is the lowercase hex digest of the final file contents, and is empty
+// for REMOVE and RENAME events (the path no longer exists).
+type Event struct {
+	Path   string
+	Op     string
+	SHA256 string
+}
+
+// Option configures optional Watcher behavior.
+type Option func(*Watcher)
+
+// WithNeedsFullReconcile registers the callback invoked when the watcher
+// detects an fsnotify overflow or reaches the pending high-water mark. The
+// callback runs after the pending batch has been emitted.
+func WithNeedsFullReconcile(fn func()) Option {
+	return func(w *Watcher) {
+		w.onNeedsFullReconcile = fn
+	}
+}
+
+// Source is the fsnotify boundary used by the watcher. Tests and alternate
+// transports can supply a fake; production code uses the real fsnotify
+// implementation through Run.
+type Source interface {
+	Add(path string) error
+	Events() <-chan fsnotify.Event
+	Errors() <-chan error
+	Close() error
+}
+
+// Watcher watches a single workspace root.
+//
+// A Watcher must not be Run concurrently with itself.
+type Watcher struct {
+	root                 string
+	debounce             time.Duration
+	emit                 func(Event)
+	rules                []ignoreRule
+	extraRules           []string
+	onNeedsFullReconcile func()
+
+	pending        map[string]fsnotify.Op
+	lastEmitted    map[string]string
+	watchedDirs    map[string]struct{}
+	needsReconcile bool
+}
+
+// New builds a watcher for root. ignoreRules are extra gitignore-style
+// patterns appended after the built-in rules, the root .gitignore and the root
+// .harnessignore file.
+func New(root string, debounce time.Duration, ignoreRules []string, emit func(Event), opts ...Option) (*Watcher, error) {
+	info, err := os.Stat(root)
+	if err != nil {
+		return nil, fmt.Errorf("watcher root: %w", err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("watcher root %q is not a directory", root)
+	}
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return nil, fmt.Errorf("watcher root: %w", err)
+	}
+	if debounce <= 0 {
+		debounce = defaultDebounce
+	}
+	if emit == nil {
+		emit = func(Event) {}
+	}
+	w := &Watcher{
+		root:        abs,
+		debounce:    debounce,
+		emit:        emit,
+		extraRules:  append([]string(nil), ignoreRules...),
+		pending:     make(map[string]fsnotify.Op),
+		lastEmitted: make(map[string]string),
+		watchedDirs: make(map[string]struct{}),
+	}
+	w.rules = w.loadRules(w.extraRules)
+	for _, opt := range opts {
+		opt(w)
+	}
+	return w, nil
+}
+
+// Run watches the workspace using a real fsnotify watcher until ctx is done.
+func (w *Watcher) Run(ctx context.Context) {
+	fsw, err := fsnotify.NewWatcher()
+	if err != nil {
+		return
+	}
+	w.RunWithSource(ctx, &fsnotifySource{w: fsw})
+}
+
+// RunWithSource runs the watcher against an injected event source. It is the
+// public seam used to exercise overflow handling without mocking the Watcher.
+func (w *Watcher) RunWithSource(ctx context.Context, src Source) {
+	if src == nil {
+		return
+	}
+	defer src.Close()
+
+	// Reload ignore files here as well as in New so a .gitignore or
+	// .harnessignore written between construction and Run is honored.
+	w.rules = w.loadRules(w.extraRules)
+	w.watchTree(src, w.root, false)
+	w.loop(ctx, src)
+}
+
+type fsnotifySource struct {
+	w *fsnotify.Watcher
+}
+
+func (s *fsnotifySource) Add(path string) error         { return s.w.Add(path) }
+func (s *fsnotifySource) Events() <-chan fsnotify.Event { return s.w.Events }
+func (s *fsnotifySource) Errors() <-chan error          { return s.w.Errors }
+func (s *fsnotifySource) Close() error                  { return s.w.Close() }
+
+// watchTree adds watches for root and every non-ignored directory below it.
+// When expand is true it also queues CREATE events for the files already
+// present, which is how directory events expand to file events.
+func (w *Watcher) watchTree(src Source, root string, expand bool) {
+	_ = filepath.Walk(root, func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			if info != nil && info.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, ok := w.relPath(path)
+		if !ok {
+			return nil
+		}
+		if info.IsDir() {
+			if rel != "." && w.ignored(rel) {
+				return filepath.SkipDir
+			}
+			w.addWatch(src, path)
+			return nil
+		}
+		if expand {
+			if w.ignored(rel) {
+				return nil
+			}
+			w.addPending(rel, fsnotify.Create)
+		}
+		return nil
+	})
+}
+
+func (w *Watcher) addWatch(src Source, path string) {
+	clean := filepath.Clean(path)
+	if _, ok := w.watchedDirs[clean]; ok {
+		return
+	}
+	if err := src.Add(clean); err != nil {
+		return
+	}
+	w.watchedDirs[clean] = struct{}{}
+}
+
+func (w *Watcher) handleEvent(src Source, ev fsnotify.Event) {
+	rel, ok := w.relPath(ev.Name)
+	if !ok || rel == "." {
+		return
+	}
+	if rel == ".gitignore" || rel == ".harnessignore" {
+		// Pick up ignore-file edits so negation rules added after startup take
+		// effect for subsequent writes.
+		w.rules = w.loadRules(w.extraRules)
+	}
+	if w.ignored(rel) {
+		return
+	}
+
+	fi, statErr := os.Stat(ev.Name)
+	if statErr == nil && fi.IsDir() {
+		// Directory events are never emitted directly; a newly visible
+		// directory is watched and its contained files are expanded.
+		if ev.Op&(fsnotify.Create|fsnotify.Rename) != 0 {
+			w.watchTree(src, ev.Name, true)
+		}
+		return
+	}
+
+	if statErr != nil {
+		// A vanished directory was removed or renamed away. It is not a file
+		// event, so drop it instead of emitting the directory path itself.
+		clean := filepath.Clean(ev.Name)
+		if _, wasDir := w.watchedDirs[clean]; wasDir {
+			delete(w.watchedDirs, clean)
+			return
+		}
+	}
+
+	w.addPending(rel, ev.Op)
+}
+
+func (w *Watcher) addPending(rel string, op fsnotify.Op) {
+	if op == 0 {
+		return
+	}
+	if existing, ok := w.pending[rel]; ok {
+		w.pending[rel] = mergeOp(existing, op)
+		return
+	}
+	w.pending[rel] = op
+	if len(w.pending) >= pendingHighWater {
+		w.needsReconcile = true
+	}
+}
+
+// mergeOp folds repeated events for the same path into the operation that
+// describes the path's final state at flush time.
+func mergeOp(existing, next fsnotify.Op) fsnotify.Op {
+	if next&fsnotify.Remove != 0 {
+		return fsnotify.Remove
+	}
+	if existing&fsnotify.Remove != 0 {
+		return next
+	}
+	return existing | next
+}
+
+func (w *Watcher) loop(ctx context.Context, src Source) {
+	var timer *time.Timer
+	var timerC <-chan time.Time
+
+	stopTimer := func() {
+		if timer == nil {
+			timerC = nil
+			return
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timerC = nil
+	}
+	armTimer := func() {
+		if len(w.pending) == 0 {
+			return
+		}
+		if timer == nil {
+			timer = time.NewTimer(w.debounce)
+		} else {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(w.debounce)
+		}
+		timerC = timer.C
+	}
+	defer stopTimer()
+
+	for {
+		select {
+		case <-ctx.Done():
+			// Flush accepted changes so a graceful shutdown does not silently
+			// drop the current debounce window.
+			w.flush()
+			return
+		case ev, ok := <-src.Events():
+			if !ok {
+				return
+			}
+			w.handleEvent(src, ev)
+			armTimer()
+		case err, ok := <-src.Errors():
+			if !ok {
+				return
+			}
+			if errors.Is(err, fsnotify.ErrEventOverflow) {
+				// Drain the current batch, then ask for a full reconcile.
+				stopTimer()
+				w.flush()
+				w.fireFullReconcile()
+			}
+		case <-timerC:
+			timerC = nil
+			w.flush()
+			if w.needsReconcile {
+				w.fireFullReconcile()
+			}
+		}
+	}
+}
+
+func (w *Watcher) fireFullReconcile() {
+	w.needsReconcile = false
+	if w.onNeedsFullReconcile != nil {
+		w.onNeedsFullReconcile()
+	}
+}
+
+func (w *Watcher) flush() {
+	if len(w.pending) == 0 {
+		return
+	}
+	rels := make([]string, 0, len(w.pending))
+	for rel := range w.pending {
+		rels = append(rels, rel)
+	}
+	sort.Strings(rels)
+
+	for _, rel := range rels {
+		op := w.pending[rel]
+		delete(w.pending, rel)
+
+		ev, effective, ok := w.makeEvent(rel, op)
+		if !ok {
+			continue
+		}
+		w.emit(ev)
+		if effective&(fsnotify.Remove|fsnotify.Rename) != 0 {
+			delete(w.lastEmitted, rel)
+		} else {
+			w.lastEmitted[rel] = ev.SHA256
+		}
+	}
+}
+
+func (w *Watcher) makeEvent(rel string, op fsnotify.Op) (Event, fsnotify.Op, bool) {
+	path := w.abs(rel)
+	e := Event{Path: rel, Op: opString(op)}
+
+	if op&(fsnotify.Remove|fsnotify.Rename) != 0 {
+		if _, err := os.Stat(path); err != nil {
+			// The path is gone: emit the terminal operation with no hash.
+			return e, op, true
+		}
+		// It reappeared before the debounce window closed (for example a
+		// rename followed by an immediate create); treat the final state as
+		// content.
+		op &^= fsnotify.Remove | fsnotify.Rename
+		if op == 0 {
+			op = fsnotify.Write
+		}
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return Event{Path: rel, Op: opString(fsnotify.Remove)}, fsnotify.Remove, true
+		}
+		return Event{}, 0, false
+	}
+	sum := sha256.Sum256(data)
+	e.SHA256 = hex.EncodeToString(sum[:])
+	e.Op = opString(op)
+
+	// Suppress repeated content writes that produce the identical hash.
+	if contentOnly(op) && e.SHA256 == w.lastEmitted[rel] {
+		return Event{}, 0, false
+	}
+	return e, op, true
+}
+
+// contentOnly reports whether op describes a pure content change whose
+// identical hash should be suppressed.
+func contentOnly(op fsnotify.Op) bool {
+	hasContent := op&(fsnotify.Create|fsnotify.Write) != 0
+	hasOther := op&(fsnotify.Remove|fsnotify.Rename|fsnotify.Chmod) != 0
+	return hasContent && !hasOther
+}
+
+func opString(op fsnotify.Op) string {
+	var parts []string
+	if op&fsnotify.Create != 0 {
+		parts = append(parts, "CREATE")
+	}
+	if op&fsnotify.Write != 0 {
+		parts = append(parts, "WRITE")
+	}
+	if op&fsnotify.Remove != 0 {
+		parts = append(parts, "REMOVE")
+	}
+	if op&fsnotify.Rename != 0 {
+		parts = append(parts, "RENAME")
+	}
+	if op&fsnotify.Chmod != 0 {
+		parts = append(parts, "CHMOD")
+	}
+	return strings.Join(parts, "|")
+}
+
+func (w *Watcher) abs(rel string) string {
+	return filepath.Join(w.root, filepath.FromSlash(rel))
+}
+
+func (w *Watcher) relPath(name string) (string, bool) {
+	rel, err := filepath.Rel(w.root, name)
+	if err != nil {
+		return "", false
+	}
+	rel = filepath.ToSlash(rel)
+	if rel == ".." || strings.HasPrefix(rel, "../") {
+		return "", false
+	}
+	return rel, true
+}
+
+// --- ignore rules -----------------------------------------------------------
+
+var builtinIgnoreRules = []string{
+	".git/",
+	".harness_git/",
+	".harness_sync.db*",
+	"node_modules/",
+	"__pycache__/",
+	".venv/",
+	"dist/",
+	"build/",
+	"*.pyc",
+	"*.log",
+	"*.swp",
+	"*~",
+}
+
+type ignoreRule struct {
+	negate bool
+	re     *regexp.Regexp
+}
+
+func (w *Watcher) loadRules(extra []string) []ignoreRule {
+	lines := append([]string{}, builtinIgnoreRules...)
+	for _, name := range []string{".gitignore", ".harnessignore"} {
+		data, err := os.ReadFile(filepath.Join(w.root, name))
+		if err != nil {
+			continue
+		}
+		text := strings.TrimPrefix(string(data), "\ufeff")
+		lines = append(lines, strings.Split(text, "\n")...)
+	}
+	lines = append(lines, extra...)
+
+	rules := make([]ignoreRule, 0, len(lines))
+	for _, line := range lines {
+		if rule, ok := parseIgnoreRule(line); ok {
+			rules = append(rules, rule)
+		}
+	}
+	return rules
+}
+
+func (w *Watcher) ignored(rel string) bool {
+	if rel == "" || rel == "." {
+		return false
+	}
+	ignored := false
+	for _, rule := range w.rules {
+		if rule.re.MatchString(rel) {
+			ignored = !rule.negate
+		}
+	}
+	return ignored
+}
+
+func parseIgnoreRule(raw string) (ignoreRule, bool) {
+	line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
+	if line == "" || strings.HasPrefix(line, "#") {
+		return ignoreRule{}, false
+	}
+	negate := false
+	if strings.HasPrefix(line, "!") {
+		negate = true
+		line = line[1:]
+	}
+	if line == "" {
+		return ignoreRule{}, false
+	}
+
+	dirOnly := strings.HasSuffix(line, "/")
+	if dirOnly {
+		line = strings.TrimSuffix(line, "/")
+	}
+	anchored := strings.Contains(line, "/")
+	if strings.HasPrefix(line, "/") {
+		line = strings.TrimPrefix(line, "/")
+		anchored = true
+	}
+	if line == "" {
+		return ignoreRule{}, false
+	}
+
+	re, err := regexp.Compile(translatePattern(line, anchored, dirOnly))
+	if err != nil {
+		return ignoreRule{}, false
+	}
+	return ignoreRule{negate: negate, re: re}, true
+}
+
+// translatePattern converts the gitignore subset from spec §7.2.3 into a
+// regular expression: *, **, ?, a trailing slash (directory-only), and
+// anchoring when the pattern contains a slash.
+func translatePattern(pattern string, anchored, dirOnly bool) string {
+	var b strings.Builder
+	if anchored {
+		b.WriteString("^")
+	} else {
+		b.WriteString(`(^|/)`)
+	}
+
+	for i := 0; i < len(pattern); i++ {
+		switch c := pattern[i]; c {
+		case '*':
+			if i+1 < len(pattern) && pattern[i+1] == '*' {
+				for i+1 < len(pattern) && pattern[i+1] == '*' {
+					i++
+				}
+				if i+1 < len(pattern) && pattern[i+1] == '/' {
+					b.WriteString(`(?:.*/)?`)
+					i++
+				} else {
+					b.WriteString(`.*`)
+				}
+			} else {
+				b.WriteString(`[^/]*`)
+			}
+		case '?':
+			b.WriteString(`[^/]`)
+		case '.', '+', '(', ')', '|', '^', '$', '[', ']', '{', '}', '\\':
+			b.WriteByte('\\')
+			b.WriteByte(c)
+		default:
+			b.WriteByte(c)
+		}
+	}
+
+	if dirOnly {
+		b.WriteString(`(?:/.*)?`)
+	}
+	b.WriteString("$")
+	return b.String()
+}
