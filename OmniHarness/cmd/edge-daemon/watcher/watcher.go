@@ -80,6 +80,7 @@ type Watcher struct {
 
 	pending        map[string]fsnotify.Op
 	lastEmitted    map[string]string
+	knownFiles     map[string]struct{}
 	watchedDirs    map[string]struct{}
 	needsReconcile bool
 }
@@ -112,6 +113,7 @@ func New(root string, debounce time.Duration, ignoreRules []string, emit func(Ev
 		extraRules:  append([]string(nil), ignoreRules...),
 		pending:     make(map[string]fsnotify.Op),
 		lastEmitted: make(map[string]string),
+		knownFiles:  make(map[string]struct{}),
 		watchedDirs: make(map[string]struct{}),
 	}
 	w.rules = w.loadRules(w.extraRules)
@@ -176,10 +178,11 @@ func (w *Watcher) watchTree(src Source, root string, expand bool) {
 			w.addWatch(src, path)
 			return nil
 		}
+		if w.ignored(rel) {
+			return nil
+		}
+		w.knownFiles[rel] = struct{}{}
 		if expand {
-			if w.ignored(rel) {
-				return nil
-			}
 			w.addPending(rel, fsnotify.Create)
 		}
 		return nil
@@ -188,9 +191,9 @@ func (w *Watcher) watchTree(src Source, root string, expand bool) {
 
 func (w *Watcher) addWatch(src Source, path string) {
 	clean := filepath.Clean(path)
-	if _, ok := w.watchedDirs[clean]; ok {
-		return
-	}
+	// Always call Add. fsnotify deduplicates by path, and re-adding recovers
+	// the watch when a directory was removed and recreated before the remove
+	// event was processed (the watchedDirs entry may be stale).
 	if err := src.Add(clean); err != nil {
 		return
 	}
@@ -212,26 +215,77 @@ func (w *Watcher) handleEvent(src Source, ev fsnotify.Event) {
 	}
 
 	fi, statErr := os.Stat(ev.Name)
-	if statErr == nil && fi.IsDir() {
+	isDir := statErr == nil && fi.IsDir()
+	clean := filepath.Clean(ev.Name)
+	_, wasWatchedDir := w.watchedDirs[clean]
+
+	// A tracked directory can be replaced by a file before the removal event
+	// is handled. Queue removals for the old children and stop treating the
+	// path as a directory.
+	if wasWatchedDir && statErr == nil && !isDir {
+		w.dropDirectory(rel)
+		wasWatchedDir = false
+	}
+
+	if ev.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
+		if wasWatchedDir {
+			w.dropDirectory(rel)
+			if isDir {
+				// Remove+recreate raced; the path is a directory again. Watch
+				// the new inode and expand its current children.
+				w.watchTree(src, ev.Name, true)
+				return
+			}
+			if statErr != nil {
+				// The directory vanished. Its tracked children were queued as
+				// REMOVE events above; do not emit the directory path itself.
+				return
+			}
+			// It reappeared as a file; fall through and emit its final state.
+		} else if isDir {
+			// The directory was not in our index (for example the watch was
+			// already dropped): still expand its tracked descendants.
+			w.dropDirectory(rel)
+			w.watchTree(src, ev.Name, true)
+			return
+		}
+	} else if isDir {
 		// Directory events are never emitted directly; a newly visible
 		// directory is watched and its contained files are expanded.
-		if ev.Op&(fsnotify.Create|fsnotify.Rename) != 0 {
+		if ev.Op&fsnotify.Create != 0 {
 			w.watchTree(src, ev.Name, true)
 		}
 		return
 	}
 
-	if statErr != nil {
-		// A vanished directory was removed or renamed away. It is not a file
-		// event, so drop it instead of emitting the directory path itself.
-		clean := filepath.Clean(ev.Name)
-		if _, wasDir := w.watchedDirs[clean]; wasDir {
-			delete(w.watchedDirs, clean)
-			return
+	if isDir {
+		return
+	}
+	if statErr == nil {
+		w.knownFiles[rel] = struct{}{}
+	}
+	w.addPending(rel, ev.Op)
+}
+
+// dropDirectory removes bookkeeping for a directory and every watched
+// descendant, and queues a REMOVE event for each tracked child file. This is
+// what makes an atomic directory deletion or rename-away visible to the
+// reconciler even when the OS does not emit per-file events.
+func (w *Watcher) dropDirectory(dirRel string) {
+	prefix := dirRel + "/"
+
+	for file := range w.knownFiles {
+		if strings.HasPrefix(file, prefix) {
+			w.addPending(file, fsnotify.Remove)
 		}
 	}
-
-	w.addPending(rel, ev.Op)
+	for path := range w.watchedDirs {
+		rel, ok := w.relPath(path)
+		if !ok || (rel != dirRel && !strings.HasPrefix(rel, prefix)) {
+			continue
+		}
+		delete(w.watchedDirs, path)
+	}
 }
 
 func (w *Watcher) addPending(rel string, op fsnotify.Op) {
@@ -314,7 +368,22 @@ func (w *Watcher) loop(ctx context.Context, src Source) {
 				return
 			}
 			if errors.Is(err, fsnotify.ErrEventOverflow) {
-				// Drain the current batch, then ask for a full reconcile.
+				// Coalesce overflow notifications already queued by the source
+				// into a single reconcile episode.
+			drainErrors:
+				for {
+					select {
+					case _, ok := <-src.Errors():
+						if !ok {
+							break drainErrors
+						}
+					default:
+						break drainErrors
+					}
+				}
+				// Consume events the source buffered before the overflow, so
+				// their contents are emitted before the reconcile callback.
+				w.drainBuffered(src)
 				stopTimer()
 				w.flush()
 				w.fireFullReconcile()
@@ -333,6 +402,24 @@ func (w *Watcher) fireFullReconcile() {
 	w.needsReconcile = false
 	if w.onNeedsFullReconcile != nil {
 		w.onNeedsFullReconcile()
+	}
+}
+
+// drainBuffered applies events that are already queued by the source without
+// blocking. It is used after an overflow so the pending batch is complete
+// before the reconcile callback fires.
+func (w *Watcher) drainBuffered(src Source) {
+drain:
+	for {
+		select {
+		case ev, ok := <-src.Events():
+			if !ok {
+				break drain
+			}
+			w.handleEvent(src, ev)
+		default:
+			break drain
+		}
 	}
 }
 
@@ -357,8 +444,10 @@ func (w *Watcher) flush() {
 		w.emit(ev)
 		if effective&(fsnotify.Remove|fsnotify.Rename) != 0 {
 			delete(w.lastEmitted, rel)
+			delete(w.knownFiles, rel)
 		} else {
 			w.lastEmitted[rel] = ev.SHA256
+			w.knownFiles[rel] = struct{}{}
 		}
 	}
 }

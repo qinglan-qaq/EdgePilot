@@ -156,6 +156,32 @@ func startWatcher(t *testing.T, root string, debounce time.Duration, ignore []st
 	return nil, nil
 }
 
+// writeUntilEvent writes a file and waits for its watcher event. If the watch
+// was not installed yet the write is missed; a later attempt lands after the
+// watch exists. It never relies on a fixed sleep to infer completion.
+func writeUntilEvent(t *testing.T, target, rel string, debounce time.Duration, sink *eventSink) watcher.Event {
+	t.Helper()
+	deadline := time.Now().Add(testTimeout)
+	for attempt := 0; time.Now().Before(deadline); attempt++ {
+		content := []byte(fmt.Sprintf("content-%d", attempt))
+		if err := os.WriteFile(target, content, 0o644); err != nil {
+			t.Fatalf("write %s: %v", target, err)
+		}
+		waitUntil := time.Now().Add(3 * debounce)
+		for time.Now().Before(waitUntil) && time.Now().Before(deadline) {
+			if e, ok := sink.findPath(rel); ok {
+				if e.SHA256 != hashHex(content) {
+					t.Fatalf("%s SHA-256 = %q, want %q", rel, e.SHA256, hashHex(content))
+				}
+				return e
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	t.Fatalf("event for %s was never observed", rel)
+	return watcher.Event{}
+}
+
 func TestDebouncesRapidWrites(t *testing.T) {
 	root := t.TempDir()
 	debounce := 200 * time.Millisecond
@@ -401,29 +427,168 @@ func TestDynamicSubdirectoryEventsObserved(t *testing.T) {
 	if err := os.MkdirAll(deep, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	target := filepath.Join(deep, "new.txt")
+	writeUntilEvent(t, filepath.Join(deep, "new.txt"), "sub/deep/new.txt", debounce, sink)
+}
 
-	deadline := time.Now().Add(testTimeout)
-	for attempt := 0; time.Now().Before(deadline); attempt++ {
-		content := []byte(fmt.Sprintf("content-%d", attempt))
-		if err := os.WriteFile(target, content, 0o644); err != nil {
-			t.Fatalf("write: %v", err)
+func TestDirectoryRemovalExpandsChildRemovals(t *testing.T) {
+	seedTree := func(t *testing.T, root string) string {
+		t.Helper()
+		tree := filepath.Join(root, "tree")
+		if err := os.MkdirAll(filepath.Join(tree, "inner"), 0o755); err != nil {
+			t.Fatal(err)
 		}
-		// Give the debounce window a chance to flush before retrying. If the
-		// dynamic watch was not installed yet, this write was missed and the
-		// next attempt lands after the watch exists.
-		waitUntil := time.Now().Add(3 * debounce)
-		for time.Now().Before(waitUntil) && time.Now().Before(deadline) {
-			if e, ok := sink.findPath("sub/deep/new.txt"); ok {
-				if e.SHA256 != hashHex(content) {
-					t.Fatalf("SHA-256 = %q, want %q", e.SHA256, hashHex(content))
-				}
-				return
+		if err := os.WriteFile(filepath.Join(tree, "a.txt"), []byte("a"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(tree, "inner", "b.txt"), []byte("b"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return tree
+	}
+
+	assertChildRemovals := func(t *testing.T, sink *eventSink) {
+		t.Helper()
+		for _, rel := range []string{"tree/a.txt", "tree/inner/b.txt"} {
+			eventually(t, testTimeout, "REMOVE event for "+rel, func() bool {
+				_, ok := sink.findPathOp(rel, "REMOVE")
+				return ok
+			})
+			e, _ := sink.findPathOp(rel, "REMOVE")
+			if e.SHA256 != "" {
+				t.Fatalf("%s REMOVE SHA-256 = %q, want empty", rel, e.SHA256)
 			}
-			time.Sleep(10 * time.Millisecond)
 		}
 	}
-	t.Fatal("dynamic subdirectory event was never observed")
+
+	t.Run("remove-all", func(t *testing.T) {
+		root := t.TempDir()
+		tree := seedTree(t, root)
+		_, sink := startWatcher(t, root, 80*time.Millisecond, nil)
+
+		if err := os.RemoveAll(tree); err != nil {
+			t.Fatal(err)
+		}
+		assertChildRemovals(t, sink)
+	})
+
+	t.Run("rename-away", func(t *testing.T) {
+		root := t.TempDir()
+		tree := seedTree(t, root)
+
+		// Windows prevents renaming a directory that fsnotify holds open, so
+		// drive this case through the public Source boundary. No real watch
+		// handles exist, but the watcher's bookkeeping is identical.
+		src := newFakeSource()
+		sink := &eventSink{}
+		w, err := watcher.New(root, 80*time.Millisecond, nil, sink.emit)
+		if err != nil {
+			t.Fatalf("watcher.New: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			w.RunWithSource(ctx, src)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(testTimeout):
+				t.Errorf("watcher did not stop within %s", testTimeout)
+			}
+		})
+		eventually(t, testTimeout, "source to index the tree", func() bool {
+			return src.hasAdded(tree) && src.hasAdded(filepath.Join(tree, "inner"))
+		})
+
+		outside, err := os.MkdirTemp(filepath.Dir(root), "away-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.RemoveAll(outside)
+		if err := os.Rename(tree, filepath.Join(outside, "tree")); err != nil {
+			t.Fatalf("rename directory away: %v", err)
+		}
+		src.events <- fsnotify.Event{Name: tree, Op: fsnotify.Rename}
+
+		assertChildRemovals(t, sink)
+	})
+}
+
+func TestRecreatedDirectoryIsWatched(t *testing.T) {
+	root := t.TempDir()
+	debounce := 80 * time.Millisecond
+	_, sink := startWatcher(t, root, debounce, nil)
+
+	dir := filepath.Join(root, "recreated")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeUntilEvent(t, filepath.Join(dir, "first.txt"), "recreated/first.txt", debounce, sink)
+
+	// Remove and recreate without waiting for the removal event to be handled.
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeUntilEvent(t, filepath.Join(dir, "second.txt"), "recreated/second.txt", debounce, sink)
+}
+
+// TestDirectoryRecreateReaddsWatch simulates a remove notification that never
+// arrives: the fake source only ever reports CREATE for the same path. The
+// watcher must call Add again so the recreated inode is watched; early-returning
+// on a stale watchedDirs entry loses the new directory forever.
+func TestDirectoryRecreateReaddsWatch(t *testing.T) {
+	root := t.TempDir()
+	src := newFakeSource()
+	sink := &eventSink{}
+	w, err := watcher.New(root, 80*time.Millisecond, nil, sink.emit)
+	if err != nil {
+		t.Fatalf("watcher.New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.RunWithSource(ctx, src)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(testTimeout):
+			t.Errorf("watcher did not stop within %s", testTimeout)
+		}
+	})
+
+	eventually(t, testTimeout, "source to be initialized", func() bool {
+		return src.hasAdded(root)
+	})
+
+	dir := filepath.Join(root, "recreated")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src.events <- fsnotify.Event{Name: dir, Op: fsnotify.Create}
+	eventually(t, testTimeout, "initial directory watch", func() bool {
+		return src.addCount(dir) >= 1
+	})
+
+	// Replace the inode and report only CREATE, as if REMOVE were lost.
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src.events <- fsnotify.Event{Name: dir, Op: fsnotify.Create}
+	eventually(t, testTimeout, "directory watch re-added", func() bool {
+		return src.addCount(dir) >= 2
+	})
 }
 
 // fakeSource is a transport/filesystem boundary fake: it lets tests inject
@@ -464,6 +629,18 @@ func (f *fakeSource) hasAdded(path string) bool {
 	return false
 }
 
+func (f *fakeSource) addCount(path string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, p := range f.added {
+		if filepath.Clean(p) == filepath.Clean(path) {
+			n++
+		}
+	}
+	return n
+}
+
 func TestOverflowRequestsFullReconcile(t *testing.T) {
 	root := t.TempDir()
 	file := filepath.Join(root, "a.txt")
@@ -475,12 +652,25 @@ func TestOverflowRequestsFullReconcile(t *testing.T) {
 	sink := &eventSink{}
 	var reconcileCount atomic.Int32
 	reconcileSeen := make(chan struct{}, 4)
+	var seqMu sync.Mutex
+	var seq []string
 
-	w, err := watcher.New(root, 80*time.Millisecond, nil, sink.emit,
-		watcher.WithNeedsFullReconcile(func() {
-			reconcileCount.Add(1)
-			reconcileSeen <- struct{}{}
-		}))
+	emit := func(e watcher.Event) {
+		sink.emit(e)
+		seqMu.Lock()
+		seq = append(seq, "event:"+e.Path)
+		seqMu.Unlock()
+	}
+	reconcile := func() {
+		reconcileCount.Add(1)
+		seqMu.Lock()
+		seq = append(seq, "reconcile")
+		seqMu.Unlock()
+		reconcileSeen <- struct{}{}
+	}
+
+	w, err := watcher.New(root, 80*time.Millisecond, nil, emit,
+		watcher.WithNeedsFullReconcile(reconcile))
 	if err != nil {
 		t.Fatalf("watcher.New: %v", err)
 	}
@@ -516,9 +706,64 @@ func TestOverflowRequestsFullReconcile(t *testing.T) {
 		return reconcileCount.Load() == 1
 	})
 
-	// The pending write must still be drained even when the overflow wins the
+	// Buffered source events are drained before the callback, so the pending
+	// write is emitted first even when the overflow notification wins the
 	// select race.
 	eventually(t, testTimeout, "pending write drained", func() bool {
 		return sink.countPath("a.txt") == 1
+	})
+
+	seqMu.Lock()
+	got := append([]string(nil), seq...)
+	seqMu.Unlock()
+	want := []string{"event:a.txt", "reconcile"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("callback ordering = %v, want %v", got, want)
+	}
+}
+
+func TestOverflowBurstFiresOnce(t *testing.T) {
+	root := t.TempDir()
+	src := newFakeSource()
+	sink := &eventSink{}
+	var reconcileCount atomic.Int32
+	reconcileSeen := make(chan struct{}, 4)
+
+	w, err := watcher.New(root, 80*time.Millisecond, nil, sink.emit,
+		watcher.WithNeedsFullReconcile(func() {
+			reconcileCount.Add(1)
+			reconcileSeen <- struct{}{}
+		}))
+	if err != nil {
+		t.Fatalf("watcher.New: %v", err)
+	}
+
+	// Buffer a burst before the watcher starts, so both notifications are
+	// present when the loop drains the error channel.
+	src.errs <- fsnotify.ErrEventOverflow
+	src.errs <- fsnotify.ErrEventOverflow
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.RunWithSource(ctx, src)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(testTimeout):
+			t.Errorf("watcher did not stop within %s", testTimeout)
+		}
+	})
+
+	select {
+	case <-reconcileSeen:
+	case <-time.After(testTimeout):
+		t.Fatal("full-reconcile callback was not invoked")
+	}
+	consistently(t, 300*time.Millisecond, "overflow burst fires one reconcile", func() bool {
+		return reconcileCount.Load() == 1
 	})
 }
