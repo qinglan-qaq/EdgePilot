@@ -1605,18 +1605,24 @@ class HarnessRuntime:
                     )
                     interrupted = True
                     break
+                resolution = await self._consume_pending_interrupt(
+                    run_id, run, step_index
+                )
+                if resolution is not None:
+                    suspend, restart = resolution
+                    if suspend:
+                        return self._result(
+                            run_id, trace_id, run["status"], started
+                        )
+                    step_index = (
+                        restart if restart is not None else step_index + 1
+                    )
+                    interrupted = True
+                    break
                 # A tool may finish after a concurrent pause/cancel.  The
                 # result is then discarded: no TOOL_RESULT, no OBSERVING
                 # transition, and no second tool call.
                 self._raise_if_stopped(run_id)
-                run["tool_calls"] += 1
-                run["messages"].append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call["id"],
-                        "content": self._tool_content(result),
-                    }
-                )
                 result_payload = {
                     "step_id": call["id"],
                     "name": call["name"],
@@ -1630,7 +1636,34 @@ class HarnessRuntime:
                     ),
                     "forced": bool(_get(result, "forced", False)),
                 }
-                await self._append(run_id, "TOOL_RESULT", result_payload)
+                result_seq = await self._append_unless_interrupted(
+                    run_id, "TOOL_RESULT", result_payload
+                )
+                if result_seq is None:
+                    resolution = await self._consume_pending_interrupt(
+                        run_id, run, step_index
+                    )
+                    if resolution is not None:
+                        suspend, restart = resolution
+                        if suspend:
+                            return self._result(
+                                run_id, trace_id, run["status"], started
+                            )
+                        step_index = (
+                            restart
+                            if restart is not None
+                            else step_index + 1
+                        )
+                    interrupted = True
+                    break
+                run["tool_calls"] += 1
+                run["messages"].append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "content": self._tool_content(result),
+                    }
+                )
                 run["tool_progress_since_budget"] = True
                 await self._transition(run_id, RunState.OBSERVING)
 

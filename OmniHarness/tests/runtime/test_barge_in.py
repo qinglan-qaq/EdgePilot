@@ -287,6 +287,7 @@ async def test_barge_in_rewind(store: SQLiteStateStore) -> None:
     result = await task
 
     assert result.status == RunState.COMPLETED
+    assert result.finished_at is not None
     assert tools.cancelled == 1
     assert workspace.rolled_back_to == "step-2"
     assert workspace.rollback_head == "checkpoint-step-2"
@@ -498,6 +499,7 @@ async def test_low_confidence_voice_interrupt_waits_for_approval(
     result = await task
 
     assert result.status == RunState.WAITING_APPROVAL
+    assert result.finished_at is None
     assert await runtime.status(run_id) == RunState.WAITING_APPROVAL
     assert sandbox.killed == [("sb-5", None)]
 
