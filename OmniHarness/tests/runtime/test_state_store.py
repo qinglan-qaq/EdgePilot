@@ -237,6 +237,7 @@ def test_protocol_surface_has_no_mutation_api() -> None:
     public = {name for name in dir(StateStore) if not name.startswith("_")}
     assert public == {
         "append_event",
+        "claim_idempotent",
         "get_idempotent",
         "list_runs",
         "load_events",

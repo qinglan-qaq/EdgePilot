@@ -14,12 +14,20 @@ and persisted through the ``StateStore`` idempotency side table:
   to ``in_flight_timeout`` seconds and then return ``tool_in_flight``;
 * ``failed`` - the stored failure is returned and never retried implicitly.
   ``force=True`` starts a new attempt and records ``forced=true`` in the
-  persisted record.
+  persisted record and on the returned ``ToolResult``.
 
-Within one wrapper instance a per-key ``asyncio.Lock`` ensures concurrent
-callers cannot both execute.  Cross-instance concurrency (for example two
-processes sharing a store) is handled by the persisted ``running`` state.
+Within one wrapper instance a per-key ``asyncio.Lock`` protects only the claim
+decision and the settlement.  The lock is released before the tool runs, so a
+same-wrapper contender observes ``running`` and polls with the same bounded
+timeout instead of blocking indefinitely behind the lock.  Cross-instance
+concurrency is resolved by the store's atomic ``claim_idempotent`` INSERT /
+conditional UPDATE.
+
 The hash covers only the request identity, never the implementation's output.
+The §8.3 formula concatenates its four parts without delimiters, so distinct
+tuples can share a key (for example ``run_id="ab", step_id="c"`` and
+``run_id="a", step_id="bc"``).  This ambiguity is mandated by the spec; the
+formula must not be changed, and the collision is characterized by a test.
 
 Persisted ``result_json`` layout for an attempt::
 
@@ -39,17 +47,26 @@ import json
 import time
 from typing import Any
 
-from .models import ToolContext, ToolResult
+from .models import HarnessError, ToolContext, ToolResult
 
 _RUNNING = "running"
 _SUCCEEDED = "succeeded"
 _FAILED = "failed"
 
+_DONE = "done"
+_WAIT = "wait"
+_EXECUTE = "execute"
+
 
 def _canonical_json(value: Any) -> str:
-    """Canonical form used for the idempotency key (and only for the key)."""
+    """Canonical form used for the idempotency key.
+
+    Matches the engine's canonical JSON: ``ensure_ascii=False`` keeps unicode
+    arguments stable between the key computation and the event payloads.
+    """
     return json.dumps(
         value,
+        ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
         default=str,
@@ -106,72 +123,25 @@ class IdempotentToolWrapper:
             result = await self._invoke(
                 run_id, step_id, tool_name, args, ctx
             )
-            return result.model_copy(update={"idempotent_reused": False})
-
-        key = self._key(run_id, step_id, tool_name, args)
-        async with self._lock_for(key):
-            return await self._execute_locked(
-                key=key,
-                run_id=run_id,
-                step_id=step_id,
-                tool_name=tool_name,
-                args=args,
-                force=force,
-                ctx=ctx,
+            return result.model_copy(
+                update={"idempotent_reused": False, "forced": False}
             )
 
-    async def list_tools(self, agent_tools=None) -> list[Any]:
-        """Delegate tool discovery to the wrapped registry when available."""
-        lister = getattr(self.registry, "list_tools", None)
-        if not callable(lister):
-            return []
-        value = lister(agent_tools) if agent_tools is not None else lister()
-        if inspect.isawaitable(value):
-            value = await value
-        return list(value or [])
-
-    # -- execution ---------------------------------------------------------
-
-    async def _execute_locked(
-        self,
-        *,
-        key: str,
-        run_id: str,
-        step_id: str,
-        tool_name: str,
-        args: dict,
-        force: bool,
-        ctx: ToolContext | None,
-    ) -> ToolResult:
-        attempt = 1
-        forced = bool(force)
-        cached = self.store.get_idempotent(key)
-
-        if cached is not None:
-            status = cached.get("status")
-            record = _record_payload(cached)
-            if status == _SUCCEEDED:
-                # A completed side effect is never repeated, even with force.
-                return _result_from_record(record, ok=True)
-            if status == _FAILED and not force:
-                return _result_from_record(record, ok=False)
-            if status == _FAILED and force:
-                attempt = int(record.get("attempts") or 1) + 1
-                forced = True
-            elif status == _RUNNING:
-                return await self._wait_for_settled(
-                    key, tool_name, run_id=run_id, step_id=step_id
-                )
-
-        # Claim the key before crossing the tool boundary, so a concurrent
-        # process observes ``running`` instead of executing too.
-        self.store.put_idempotent(
-            key,
-            run_id,
-            step_id,
-            _RUNNING,
-            {"attempts": attempt, "forced": forced},
+        key = self._key(run_id, step_id, tool_name, args)
+        outcome, payload = await self._claim_or_reuse(
+            key=key,
+            run_id=run_id,
+            step_id=step_id,
+            force=force,
         )
+        if outcome == _DONE:
+            return payload
+        if outcome == _WAIT:
+            return await self._wait_for_settled(
+                key, tool_name, run_id=run_id, step_id=step_id
+            )
+
+        attempt, forced = payload
         try:
             result = await self._invoke(
                 run_id, step_id, tool_name, args, ctx
@@ -181,7 +151,7 @@ class IdempotentToolWrapper:
             # cancellation).  Overwriting ``running`` is the "always clear
             # running" step.
             error_code = getattr(exc, "code", None) or "tool_error"
-            self.store.put_idempotent(
+            await self._settle(
                 key,
                 run_id,
                 step_id,
@@ -208,7 +178,7 @@ class IdempotentToolWrapper:
             "attempts": attempts,
             "forced": forced,
         }
-        self.store.put_idempotent(
+        await self._settle(
             key,
             run_id,
             step_id,
@@ -219,8 +189,84 @@ class IdempotentToolWrapper:
             update={
                 "attempts": attempts,
                 "idempotent_reused": False,
+                "forced": forced,
             }
         )
+
+    async def list_tools(self, agent_tools=None) -> list[Any]:
+        """Delegate tool discovery to the wrapped registry when available."""
+        lister = getattr(self.registry, "list_tools", None)
+        if not callable(lister):
+            return []
+        value = lister(agent_tools) if agent_tools is not None else lister()
+        if inspect.isawaitable(value):
+            value = await value
+        return list(value or [])
+
+    # -- claim / settle ----------------------------------------------------
+
+    async def _claim_or_reuse(
+        self,
+        *,
+        key: str,
+        run_id: str,
+        step_id: str,
+        force: bool,
+    ) -> tuple[str, Any]:
+        """Decide under the per-key lock, then release it before executing.
+
+        Returns ``(_DONE, ToolResult)`` for a cached result, ``(_WAIT, None)``
+        when another attempt owns the key, or ``(_EXECUTE, (attempt, forced))``
+        after this caller atomically claimed the key.
+        """
+        async with self._lock_for(key):
+            while True:
+                attempt = 1
+                forced = bool(force)
+                expected_status: str | None = None
+                cached = self.store.get_idempotent(key)
+
+                if cached is not None:
+                    status = cached.get("status")
+                    record = _record_payload(cached)
+                    if status == _SUCCEEDED:
+                        # A completed side effect is never repeated, even with
+                        # force.
+                        return _DONE, _result_from_record(record, ok=True)
+                    if status == _FAILED:
+                        if not force:
+                            return _DONE, _result_from_record(record, ok=False)
+                        attempt = int(record.get("attempts") or 1) + 1
+                        forced = True
+                        expected_status = _FAILED
+                    else:
+                        # ``running`` (or any unknown in-flight state) is owned
+                        # by another attempt; poll outside the lock.
+                        return _WAIT, None
+
+                if self.store.claim_idempotent(
+                    key,
+                    run_id,
+                    step_id,
+                    {"attempts": attempt, "forced": forced},
+                    expected_status=expected_status,
+                ):
+                    return _EXECUTE, (attempt, forced)
+                # Lost an atomic claim race; re-read and decide again.
+
+    async def _settle(
+        self,
+        key: str,
+        run_id: str,
+        step_id: str,
+        status: str,
+        record: dict,
+    ) -> None:
+        """Re-acquire the per-key lock and overwrite ``running`` with the outcome."""
+        async with self._lock_for(key):
+            self.store.put_idempotent(
+                key, run_id, step_id, status, record
+            )
 
     async def _wait_for_settled(
         self, key: str, tool_name: str, *, run_id: str, step_id: str
@@ -263,8 +309,6 @@ class IdempotentToolWrapper:
     ) -> ToolResult:
         executor = getattr(self.registry, "execute", None)
         if not callable(executor):
-            from .models import HarnessError
-
             raise HarnessError(
                 "tool_executor_missing", "registry.execute is missing"
             )
@@ -334,6 +378,7 @@ def _result_from_record(record: dict, *, ok: bool) -> ToolResult:
         error_code=record.get("error_code"),
         attempts=int(record.get("attempts") or 1),
         idempotent_reused=True,
+        forced=bool(record.get("forced", False)),
     )
 
 

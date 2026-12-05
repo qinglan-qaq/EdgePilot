@@ -86,6 +86,7 @@ class ToolResult(BaseModel):
     error: dict | None = None
     attempts: int = 1
     idempotent_reused: bool = False
+    forced: bool = False
 
 
 class RuntimeConfig(BaseModel):

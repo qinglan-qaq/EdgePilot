@@ -77,6 +77,16 @@ class StateStore(Protocol):
 
     def get_idempotent(self, key: str) -> dict | None: ...
 
+    def claim_idempotent(
+        self,
+        key: str,
+        run_id: str,
+        step_id: str,
+        result: dict | None = None,
+        *,
+        expected_status: str | None = None,
+    ) -> bool: ...
+
     def put_idempotent(
         self, key: str, run_id: str, step_id: str, status: str, result: dict | None
     ) -> None: ...
@@ -307,6 +317,64 @@ class SQLiteStateStore:
             return None
         result = json.loads(row["result_json"]) if row["result_json"] is not None else None
         return {"status": row["status"], "result": result}
+
+    def claim_idempotent(
+        self,
+        key: str,
+        run_id: str,
+        step_id: str,
+        result: dict | None = None,
+        *,
+        expected_status: str | None = None,
+    ) -> bool:
+        """Atomically claim ``key`` for a new ``running`` attempt.
+
+        The first call inserts a ``running`` row and returns ``True``; an
+        existing row is left untouched and ``False`` is returned.  When
+        ``expected_status`` is given (for a forced retry of a ``failed`` row)
+        the transition is an atomic conditional update instead.
+        """
+        now = _utc_now()
+        result_json = None if result is None else _dump(result)
+        with self._lock, self._conn:
+            if expected_status is None:
+                cursor = self._conn.execute(
+                    """
+                    INSERT INTO idempotency_keys (
+                        key, run_id, step_id, status, result_json,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(key) DO NOTHING
+                    """,
+                    (
+                        key,
+                        run_id,
+                        step_id,
+                        "running",
+                        result_json,
+                        now,
+                        now,
+                    ),
+                )
+            else:
+                cursor = self._conn.execute(
+                    """
+                    UPDATE idempotency_keys
+                    SET run_id = ?, step_id = ?, status = ?,
+                        result_json = ?, updated_at = ?
+                    WHERE key = ? AND status = ?
+                    """,
+                    (
+                        run_id,
+                        step_id,
+                        "running",
+                        result_json,
+                        now,
+                        key,
+                        expected_status,
+                    ),
+                )
+        return cursor.rowcount == 1
 
     def put_idempotent(
         self, key: str, run_id: str, step_id: str, status: str, result: dict | None

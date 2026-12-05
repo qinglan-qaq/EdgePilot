@@ -27,6 +27,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
 
+from .idempotency import IdempotentToolWrapper
 from .models import (
     HarnessError,
     LLMResponse,
@@ -211,6 +212,9 @@ class HarnessRuntime:
     or an ``IdempotentToolWrapper``; the wrapper is detected from its
     ``execute`` signature.  ``tool_specs`` optionally injects the ToolSpec list
     (or name map); otherwise it is read once per run from ``list_tools()``.
+    Non-idempotent specs are routed through an ``IdempotentToolWrapper`` built
+    around the plain registry when the caller did not supply one; idempotent
+    specs and tools without specs execute directly.
     """
 
     def __init__(
@@ -236,8 +240,10 @@ class HarnessRuntime:
         self.tracer = tracer
         # Optional ToolSpec seam (Task 5): a list of ToolSpec or a
         # name -> ToolSpec map.  When absent the specs are read once per run
-        # from ``tools.list_tools()`` (or the wrapped registry).
+        # from ``tools.list_tools()`` (or the wrapped registry).  Non-idempotent
+        # specs are routed through an internally constructed wrapper.
         self.tool_specs = tool_specs
+        self._idempotent_wrapper = None
         self._runs: dict[str, dict[str, Any]] = {}
         self._statuses: dict[str, RunState] = {}
         self._controls: dict[str, _RunControl] = {}
@@ -642,6 +648,7 @@ class HarnessRuntime:
                             "idempotent_reused": bool(
                                 prior.get("idempotent_reused", False)
                             ),
+                            "forced": bool(prior.get("forced", False)),
                             "replayed": True,
                             "stale": False,
                         },
@@ -701,6 +708,7 @@ class HarnessRuntime:
                         "idempotent_reused": bool(
                             _get(result, "idempotent_reused", False)
                         ),
+                        "forced": bool(_get(result, "forced", False)),
                     },
                 )
                 await self._transition(run_id, RunState.OBSERVING)
@@ -1282,38 +1290,74 @@ class HarnessRuntime:
         call: dict,
         tool_specs: list[Any],
     ) -> ToolResult:
-        executor = getattr(self.tools, "execute", None)
-        if not callable(executor):
-            raise HarnessError("tool_executor_missing", "tools.execute is missing")
         ctx = ToolContext(
             run_id=run_id,
             step_id=call["id"],
             workspace_id=self._runs[run_id]["workspace_id"],
             trace_id=trace_id,
         )
-        try:
-            parameters = inspect.signature(executor).parameters
-        except (TypeError, ValueError):
-            parameters = {}
-        if "tool_name" in parameters:
-            # IdempotentToolWrapper seam (Task 5); no import required here.
-            spec = self._find_spec(tool_specs, call["name"])
+        spec = self._find_spec(tool_specs, call["name"])
+        if spec is not None and not bool(_get(spec, "idempotent", False)):
+            # Non-idempotent specs are routed through the idempotency wrapper,
+            # whether the caller supplied one or the runtime builds one around
+            # the plain registry.
+            wrapper = self._idempotency_wrapper()
             kwargs: dict[str, Any] = {
                 "run_id": run_id,
                 "step_id": call["id"],
                 "tool_name": call["name"],
                 "args": call["arguments"],
-                "idempotent": bool(_get(spec, "idempotent", False)),
+                "idempotent": False,
             }
+            try:
+                parameters = inspect.signature(wrapper.execute).parameters
+            except (TypeError, ValueError):
+                parameters = {}
             if "ctx" in parameters:
                 kwargs["ctx"] = ctx
-            return await self._call(executor, **kwargs)
+            if "force" in parameters:
+                kwargs["force"] = bool(call.get("force", False))
+            return await self._call(wrapper.execute, **kwargs)
+
+        # Idempotent specs and tools without specs always execute directly.
+        executor = self._direct_executor()
         return await self._call(
             executor,
             call["name"],
             call["arguments"],
             ctx,
         )
+
+    def _is_tool_wrapper(self, tools) -> bool:
+        executor = getattr(tools, "execute", None)
+        if not callable(executor):
+            return False
+        try:
+            parameters = inspect.signature(executor).parameters
+        except (TypeError, ValueError):
+            return False
+        return "tool_name" in parameters and "run_id" in parameters
+
+    def _direct_executor(self):
+        if self._is_tool_wrapper(self.tools):
+            registry = getattr(self.tools, "registry", None)
+            executor = getattr(registry, "execute", None)
+        else:
+            executor = getattr(self.tools, "execute", None)
+        if not callable(executor):
+            raise HarnessError(
+                "tool_executor_missing", "tools.execute is missing"
+            )
+        return executor
+
+    def _idempotency_wrapper(self):
+        if self._is_tool_wrapper(self.tools):
+            return self.tools
+        if self._idempotent_wrapper is None:
+            self._idempotent_wrapper = IdempotentToolWrapper(
+                self.tools, self.store
+            )
+        return self._idempotent_wrapper
 
     # -- helpers -----------------------------------------------------------
 
@@ -1496,7 +1540,16 @@ class HarnessRuntime:
                 step_id = f"{candidate}#{suffix}"
                 suffix += 1
             used.add(step_id)
-            calls.append({"id": step_id, "name": name, "arguments": args})
+            entry: dict[str, Any] = {
+                "id": step_id,
+                "name": name,
+                "arguments": args,
+            }
+            # Additive Task 5 seam: an explicitly forced retry is carried to
+            # the idempotency wrapper instead of being silently dropped.
+            if call.get("force") is True:
+                entry["force"] = True
+            calls.append(entry)
         return calls
 
     @staticmethod

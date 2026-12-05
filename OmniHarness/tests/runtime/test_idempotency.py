@@ -25,7 +25,10 @@ def idempotency_key(
 ) -> str:
     """Independent copy of the §8.3 key recipe, used to inspect the store."""
     raw = run_id + step_id + tool_name + json.dumps(
-        args, sort_keys=True, separators=(",", ":")
+        args,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
     )
     return hashlib.sha256(raw.encode()).hexdigest()
 
@@ -72,6 +75,14 @@ class SequenceTools(FakeTools):
         return self.results.pop(0)
 
 
+class RaisingTools(FakeTools):
+    """Boundary fake raising at the tool boundary."""
+
+    async def execute(self, name: str, args: dict, ctx):
+        self.executions.append(name)
+        raise RuntimeError("boom")
+
+
 class RunningObservingStore(SQLiteStateStore):
     """Real SQLite store that signals when a reader sees ``running``."""
 
@@ -109,9 +120,11 @@ async def test_non_idempotent_tool_runs_once(store: SQLiteStateStore) -> None:
 
     assert first.ok is True
     assert first.idempotent_reused is False
+    assert first.forced is False
     assert tools.executions == ["notify"]
     assert second.ok is True
     assert second.idempotent_reused is True
+    assert second.forced is False
     assert second.data == first.data
 
     cached = store.get_idempotent(
@@ -191,6 +204,7 @@ async def test_failed_result_is_not_retried(store: SQLiteStateStore) -> None:
     assert second.error == {"message": "boom"}
     assert second.attempts == 2
     assert second.idempotent_reused is True
+    assert second.forced is False
 
     cached = store.get_idempotent(
         idempotency_key("r", "s", "notify", {"x": 1})
@@ -224,9 +238,11 @@ async def test_force_retries_failed_result_and_marks_forced(
     )
 
     assert first.ok is False
+    assert first.forced is False
     assert retried.ok is True
     assert retried.data == {"retried": True}
     assert retried.idempotent_reused is False
+    assert retried.forced is True
     # The forced attempt is the third attempt overall (tool reported 2 on the
     # first failed attempt).
     assert retried.attempts == 3
@@ -394,3 +410,373 @@ async def test_runtime_uses_wrapper_for_non_idempotent_spec(
     ]
     assert len(tool_results) == 1
     assert tool_results[0]["payload"]["idempotent_reused"] is True
+
+
+@pytest.mark.asyncio
+async def test_same_wrapper_contender_times_out_instead_of_blocking(
+    tmp_path,
+) -> None:
+    """The per-key lock must not be held across the tool execution."""
+    store = RunningObservingStore(tmp_path / "same-wrapper.db")
+    tools = GatedTools()
+    wrapper = IdempotentToolWrapper(
+        tools, store, in_flight_timeout=0.05, poll_interval=0.005
+    )
+    try:
+        first_task = asyncio.create_task(
+            wrapper.execute(
+                run_id="r", step_id="s", tool_name="notify",
+                args={"x": 1}, idempotent=False,
+            )
+        )
+        await tools.started.wait()
+
+        result = await wrapper.execute(
+            run_id="r", step_id="s", tool_name="notify",
+            args={"x": 1}, idempotent=False,
+        )
+
+        assert result.ok is False
+        assert result.error_code == "tool_in_flight"
+        assert tools.executions == []
+
+        tools.release.set()
+        first = await first_task
+    finally:
+        tools.release.set()
+        store.close()
+
+    assert first.ok is True
+    assert tools.executions == ["notify"]
+
+
+@pytest.mark.asyncio
+async def test_two_wrappers_two_connections_execute_once(tmp_path) -> None:
+    path = tmp_path / "two-connections.db"
+    store_a = RunningObservingStore(path)
+    store_b = RunningObservingStore(path)
+    tools = GatedTools()
+    wrapper_a = IdempotentToolWrapper(
+        tools, store_a, in_flight_timeout=1.0, poll_interval=0.005
+    )
+    wrapper_b = IdempotentToolWrapper(
+        tools, store_b, in_flight_timeout=1.0, poll_interval=0.005
+    )
+    try:
+        first_task = asyncio.create_task(
+            wrapper_a.execute(
+                run_id="r", step_id="s", tool_name="notify",
+                args={"x": 1}, idempotent=False,
+            )
+        )
+        await tools.started.wait()
+
+        second_task = asyncio.create_task(
+            wrapper_b.execute(
+                run_id="r", step_id="s", tool_name="notify",
+                args={"x": 1}, idempotent=False,
+            )
+        )
+        await asyncio.wait_for(store_b.running_seen.wait(), timeout=1.0)
+        tools.release.set()
+
+        first, second = await asyncio.gather(first_task, second_task)
+    finally:
+        tools.release.set()
+        store_a.close()
+        store_b.close()
+
+    assert first.ok is True
+    assert second.ok is True
+    assert second.idempotent_reused is True
+    assert tools.executions == ["notify"]
+    assert tools.max_active == 1
+
+
+def test_claim_idempotent_is_atomic_across_connections(tmp_path) -> None:
+    path = tmp_path / "claim.db"
+    store_a = SQLiteStateStore(path)
+    store_b = SQLiteStateStore(path)
+    try:
+        assert store_a.claim_idempotent("k", "r", "s") is True
+        assert store_b.claim_idempotent("k", "r", "s") is False
+
+        store_a.put_idempotent(
+            "k", "r", "s", "failed", {"ok": False, "attempts": 1}
+        )
+        assert (
+            store_b.claim_idempotent(
+                "k", "r", "s", expected_status="failed"
+            )
+            is True
+        )
+        assert (
+            store_a.claim_idempotent(
+                "k", "r", "s", expected_status="failed"
+            )
+            is False
+        )
+    finally:
+        store_a.close()
+        store_b.close()
+
+
+@pytest.mark.asyncio
+async def test_raised_tool_exception_leaves_failed_not_running(
+    store: SQLiteStateStore,
+) -> None:
+    tools = RaisingTools()
+    wrapper = IdempotentToolWrapper(tools, store)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await wrapper.execute(
+            run_id="r", step_id="s", tool_name="notify", args={"x": 1},
+            idempotent=False,
+        )
+
+    cached = store.get_idempotent(
+        idempotency_key("r", "s", "notify", {"x": 1})
+    )
+    assert cached is not None
+    assert cached["status"] == "failed"
+    assert cached["result"]["ok"] is False
+    assert cached["result"]["error_code"] == "tool_error"
+    assert cached["result"]["error"]["type"] == "RuntimeError"
+    assert cached["result"]["forced"] is False
+
+
+@pytest.mark.asyncio
+async def test_cancellation_does_not_leave_running(
+    store: SQLiteStateStore,
+) -> None:
+    tools = GatedTools()
+    wrapper = IdempotentToolWrapper(tools, store)
+    key = idempotency_key("r", "s", "notify", {"x": 1})
+
+    task = asyncio.create_task(
+        wrapper.execute(
+            run_id="r", step_id="s", tool_name="notify", args={"x": 1},
+            idempotent=False,
+        )
+    )
+    await tools.started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    cached = store.get_idempotent(key)
+    assert cached is not None
+    assert cached["status"] == "failed"
+    assert cached["result"]["error"]["type"] == "CancelledError"
+    tools.release.set()
+
+
+@pytest.mark.asyncio
+async def test_unicode_args_use_engine_canonical_json(
+    store: SQLiteStateStore,
+) -> None:
+    tools = FakeTools()
+    wrapper = IdempotentToolWrapper(tools, store)
+    args = {"name": "工具", "emoji": "✅"}
+
+    first = await wrapper.execute(
+        run_id="r", step_id="s", tool_name="notify", args=args,
+        idempotent=False,
+    )
+    second = await wrapper.execute(
+        run_id="r", step_id="s", tool_name="notify", args=dict(args),
+        idempotent=False,
+    )
+
+    assert tools.executions == ["notify"]
+    assert first.idempotent_reused is False
+    assert second.idempotent_reused is True
+    cached = store.get_idempotent(
+        idempotency_key("r", "s", "notify", args)
+    )
+    assert cached is not None
+    assert cached["status"] == "succeeded"
+
+
+@pytest.mark.asyncio
+async def test_spec_mandated_key_concatenation_collision(
+    store: SQLiteStateStore,
+) -> None:
+    """Characterize the delimiter-free §8.3 key; the formula must not change."""
+    tools = FakeTools()
+    wrapper = IdempotentToolWrapper(tools, store)
+
+    assert idempotency_key("ab", "c", "notify", {}) == idempotency_key(
+        "a", "bc", "notify", {}
+    )
+
+    first = await wrapper.execute(
+        run_id="ab", step_id="c", tool_name="notify", args={},
+        idempotent=False,
+    )
+    second = await wrapper.execute(
+        run_id="a", step_id="bc", tool_name="notify", args={},
+        idempotent=False,
+    )
+
+    # Distinct logical calls collide by spec; the second is treated as a reuse.
+    assert first.ok is True
+    assert second.idempotent_reused is True
+    assert tools.executions == ["notify"]
+
+
+@pytest.mark.asyncio
+async def test_runtime_builds_wrapper_for_plain_registry(
+    store: SQLiteStateStore,
+) -> None:
+    specs = [ToolSpec(name="notify", idempotent=False)]
+    tools = FakeTools(specs=specs)
+    args = {"x": 1}
+    key = idempotency_key("run-plain", "s1", "notify", args)
+    store.put_idempotent(
+        key,
+        "run-plain",
+        "s1",
+        "succeeded",
+        {
+            "ok": True,
+            "data": {"cached": True},
+            "error": None,
+            "error_code": None,
+            "attempts": 1,
+            "forced": False,
+        },
+    )
+
+    runtime = HarnessRuntime(
+        store=store,
+        llm=ScriptedLLM(
+            [
+                LLMResponse(
+                    tool_calls=[
+                        {"id": "s1", "name": "notify", "arguments": args}
+                    ]
+                ),
+                LLMResponse(content="done"),
+            ]
+        ),
+        tools=tools,
+        workspace=FakeWorkspace(),
+        sandbox=object(),
+        tool_specs=specs,
+    )
+    result = await runtime.start({"goal": "plain registry"}, run_id="run-plain")
+
+    assert result.status == RunState.COMPLETED
+    assert tools.executions == []
+    tool_result = next(
+        event
+        for event in store.load_events("run-plain")
+        if event["type"] == "TOOL_RESULT"
+    )
+    assert tool_result["payload"]["idempotent_reused"] is True
+    assert tool_result["payload"]["result"] == {"cached": True}
+
+
+@pytest.mark.asyncio
+async def test_runtime_idempotent_spec_executes_directly(
+    store: SQLiteStateStore,
+) -> None:
+    specs = [ToolSpec(name="read", idempotent=True)]
+    tools = FakeTools(specs=specs)
+    args = {"path": "a.txt"}
+    key = idempotency_key("run-direct", "s1", "read", args)
+    store.put_idempotent(
+        key,
+        "run-direct",
+        "s1",
+        "succeeded",
+        {"ok": True, "data": {"cached": True}, "attempts": 1},
+    )
+
+    runtime = HarnessRuntime(
+        store=store,
+        llm=ScriptedLLM(
+            [
+                LLMResponse(
+                    tool_calls=[
+                        {"id": "s1", "name": "read", "arguments": args}
+                    ]
+                ),
+                LLMResponse(content="done"),
+            ]
+        ),
+        tools=tools,
+        workspace=FakeWorkspace(),
+        sandbox=object(),
+        tool_specs=specs,
+    )
+    result = await runtime.start({"goal": "direct"}, run_id="run-direct")
+
+    assert result.status == RunState.COMPLETED
+    assert tools.executions == ["read"]
+    tool_result = next(
+        event
+        for event in store.load_events("run-direct")
+        if event["type"] == "TOOL_RESULT"
+    )
+    assert tool_result["payload"]["idempotent_reused"] is False
+
+
+@pytest.mark.asyncio
+async def test_runtime_forced_retry_is_visible_in_tool_result_event(
+    store: SQLiteStateStore,
+) -> None:
+    specs = [ToolSpec(name="notify", idempotent=False)]
+    tools = FakeTools(specs=specs)
+    args = {"x": 1}
+    key = idempotency_key("run-force", "s1", "notify", args)
+    store.put_idempotent(
+        key,
+        "run-force",
+        "s1",
+        "failed",
+        {
+            "ok": False,
+            "data": None,
+            "error": {"message": "boom"},
+            "error_code": "tool_failed",
+            "attempts": 1,
+            "forced": False,
+        },
+    )
+
+    runtime = HarnessRuntime(
+        store=store,
+        llm=ScriptedLLM(
+            [
+                LLMResponse(
+                    tool_calls=[
+                        {
+                            "id": "s1",
+                            "name": "notify",
+                            "arguments": args,
+                            "force": True,
+                        }
+                    ]
+                ),
+                LLMResponse(content="done"),
+            ]
+        ),
+        tools=tools,
+        workspace=FakeWorkspace(),
+        sandbox=object(),
+        tool_specs=specs,
+    )
+    result = await runtime.start({"goal": "force"}, run_id="run-force")
+
+    assert result.status == RunState.COMPLETED
+    assert tools.executions == ["notify"]
+    tool_result = next(
+        event
+        for event in store.load_events("run-force")
+        if event["type"] == "TOOL_RESULT"
+    )
+    assert tool_result["payload"]["forced"] is True
+    assert tool_result["payload"]["attempts"] == 2
+    assert tool_result["payload"]["idempotent_reused"] is False
