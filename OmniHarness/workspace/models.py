@@ -126,3 +126,12 @@ class ReclaimReport(BaseModel):
     scanned: int
     removed: list[str]
     errors: list[dict]
+
+
+class FileBatchResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    applied: int
+    revision: int
+    failed: list[dict] = Field(default_factory=list)
+    conflicts: list[dict] = Field(default_factory=list)
