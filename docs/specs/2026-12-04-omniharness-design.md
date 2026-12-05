@@ -1337,8 +1337,9 @@ FastAPI 端点：
   6. 若配置了 `checkpoint_on_sync`，经 engine 的 `/checkpoints` 路由打点；
   7. 将 engine 返回的 revision 写入 `SyncStore` 并返回 `SYNC_ACK`。
 - 网关**不直接写** `/data/workspaces`，也不自行维护权威 revision；`SyncStore.revision` 只是 engine revision 的镜像。
-- 反向推送：`notify_cloud_change` 通过 `engine.read_file` 读取当前哈希，向端侧发送 `UPSERT/DELETE`；端侧 ACK 后记录 revision。
-- `SyncStore`：SQLite WAL，表 `workspaces(workspace_id, revision)`、`applied_events(event_id, revision)`、`conflicts(event_id, path, ...)`、`file_index(path, sha256, size, mode)`。
+- 反向推送：`notify_cloud_change` 通过 `engine.read_file` 读取当前哈希，向端侧发送 `UPSERT/DELETE`；端侧 ACK 后记录 revision。超过单帧 8 MiB 的内容按共享 `event_id` + `total_size` + chunk 偏移拆成多帧，端侧累积校验 `full_sha256` 后只应用一次。
+- `HELLO/RECONCILE`：网关校验端侧 manifest 与 `manifest_root`，用 `file_index` + `tombstones` 生成云端 manifest，按 §7.1.4 回 `RECONCILE`，再把 `to_download` 与冲突路径的云端内容推送回端侧；冲突推送带 `conflict` 元数据，端侧先保留 `.local.conflict` 再写云端版本。网关接受端侧 `CONFLICT`（落 SQLite）与 `SYNC_ACK`（镜像 revision）。
+- `SyncStore`：SQLite WAL，表 `workspaces(workspace_id, revision)`、`applied_events(event_id, revision)`、`conflicts(event_id, path, ...)`、`file_index(path, sha256, size, mode)`、`tombstones(path, sha256)`。
 - 单文件 100 MiB、单消息 8 MiB、单 workspace 10 GiB 配额；超限返回 `quota_exceeded`。
 - 网关不直接信任端侧路径；所有落盘路径由 `resolve_workspace_path(workspace_id, rel_path)` 校验。
 
@@ -2608,16 +2609,16 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4 → Phase 5
 | P1-R15 | 引擎/控制面/沙箱统一 `/data/workspaces`，worktree 绝对路径一致 | §3 D3/D4、§6.2.1–6.2.2、§6.4.1 | `test_paths.py::test_engine_sandbox_shared_volume_path`、`test_worktree_gitdir_points_to_engine_private_metadata` | T/A | DONE |
 | P1-R16 | 超时 kill 后显式关闭 Docker exec stream/socket | §6.2.3 | `test_sandbox_docker.py` | T/A | DONE |
 | P1-R17 | `workspace-engine` 9 条内部 HTTP 契约 + Bearer 鉴权 | §6.8 | `test_engine_api.py`（9 条路由 + 幂等/错误封套） | T/A | DONE |
-| P2-R1 | 协议信封字段完整 | §7.1.1 | `test_protocol.py` | P/T | TODO |
-| P2-R2 | fsnotify 监听 + 200ms 防抖 + 忽略规则 | §7.2.3 | `watcher_test.go` | P/T | TODO |
-| P2-R3 | SHA-256、增量 Diff/二进制块、WebSocket | §7.1.2、§7.2.5 | `test_gateway.py` | P/T | TODO |
-| P2-R4 | 断网 WAL、bbolt/SQLite | §7.2.4 | `store_test.go` | P/T | TODO |
-| P2-R5 | 重连交换 Merkle/清单/revision | §7.1.3、§7.2.6 | `reconciler_test.go` | P/T | TODO |
-| P2-R6 | 单端补发、双端冲突 `.local.conflict` | §7.1.4、§7.2.6 | `test_conflict.py`、E2E | P/T/A | TODO |
-| P2-R7 | Python FastAPI WebSocket 网关 | §7.3 | `test_gateway.py` | P/T | TODO |
-| P2-R8 | 云端 Agent 变更反向推送 | §7.3 | `test_gateway.py` | P/T | TODO |
-| P2-R9 | Go 分层 watcher/store/transport/reconciler | §7.2.1 | `go test ./...` | P/A | TODO |
-| P2-R10 | event_id 幂等 | §5.7、§7.2.4 | `store_test.go` | P/T | TODO |
+| P2-R1 | 协议信封字段完整 | §7.1.1 | `test_protocol.py` | T/A | DONE |
+| P2-R2 | fsnotify 监听 + 200ms 防抖 + 忽略规则 | §7.2.3 | `watcher_test.go` | T/A | DONE |
+| P2-R3 | SHA-256、增量 Diff/二进制块、WebSocket | §7.1.2、§7.2.5 | `transport_test.go`、`test_gateway.py` | T/A | DONE |
+| P2-R4 | 断网 WAL、bbolt/SQLite | §7.2.4 | `store_test.go`、`test_sync_store.py` | T/A | DONE |
+| P2-R5 | 重连交换 Merkle/清单/revision | §7.1.3、§7.2.6 | `reconciler_test.go`、`syncloop/loop_test.go` | T/A | DONE |
+| P2-R6 | 单端补发、双端冲突 `.local.conflict` | §7.1.4、§7.2.6 | `reconciler_test.go`、`syncloop/loop_test.go`、`tests/sync_e2e.py` | T/A | DONE |
+| P2-R7 | Python FastAPI WebSocket 网关 | §7.3 | `test_gateway.py`、`test_gateway_reconcile.py` | T/A | DONE |
+| P2-R8 | 云端 Agent 变更反向推送 | §7.3 | `test_gateway.py`、`tests/sync_e2e.py` | T/A | DONE |
+| P2-R9 | Go 分层 watcher/store/transport/reconciler | §7.2.1 | `go test ./...`、`go vet ./...` | T/A | DONE |
+| P2-R10 | event_id 幂等 | §5.7、§7.2.4 | `store_test.go`、`test_gateway_reconcile.py` | T/A | DONE |
 | P3-R1 | 事件溯源状态机，崩溃恢复 | §8.1 | `test_crash_resume.py` | P/T | TODO |
 | P3-R2 | pause/resume/cancel 持久化 | §8.2 | `test_pause_resume_cancel.py` | P/T | TODO |
 | P3-R3 | 非幂等工具 `run_id+step_id` 幂等键 | §8.3 | `test_idempotency.py` | P/T | TODO |

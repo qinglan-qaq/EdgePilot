@@ -247,7 +247,50 @@ Git shadow repo checkpoint；该元数据位于引擎私有卷 `/data/harness_me
 子 Agent 完成后由 SwarmCoordinator 执行 Merge Gate：合并、worktree 绑定校验、
 可选沙箱内 verify，失败则回滚主工作区并返回结构化冲突报告。
 
-## 8. 明确的非目标与后续
+## 8. OmniHarness Phase 2 端云同步对账时序
+
+```mermaid
+sequenceDiagram
+    participant D as Go Daemon
+    participant W as bbolt WAL
+    participant G as Sync Gateway
+    participant FS as Cloud Workspace
+
+    D->>W: 本地变更入队(event_id)
+    Note over D,G: 断网
+    D->>W: 继续入队
+    G->>FS: 云端 Agent 修改 a.py
+    D->>G: 重连 + HELLO(local_revision, manifest)
+    G-->>D: RECONCILE(server_revision, manifest)
+    D->>D: 三方比较
+    alt 双端修改同文件
+        D->>D: 本地版本改名 a.py.local.conflict
+        D->>G: CONFLICT
+        G-->>D: SYNC_ACK + 冲突记录
+    else 单端修改
+        D->>G: UPSERT/DELETE
+        G->>FS: 原子写入
+        G-->>D: SYNC_ACK
+    end
+```
+
+`cmd/edge-daemon` 的 watcher 先算 SHA-256，`syncloop` 把变更写入 bbolt
+`events`（断网期间持续追加），再由 WebSocket transport 发送。重连的第一帧总是
+`HELLO`：manifest 由本地目录扫描合并 store 中的 `files` 索引生成，已被删除但仍
+被 store 记住的路径以 `deleted` 墓碑出现，避免对账时被云端旧文件“复活”。网关
+用 SQLite `file_index` + `tombstones` 构造云端 manifest，按 §7.1.4 三方矩阵回
+`RECONCILE`，随后把 `to_download` 与冲突路径的内容推送回端侧；端侧收到
+`UPSERT/DELETE` 后临时文件 + fsync + 原子替换写入，并记录 `(path, sha256)` 抑制
+窗口，watcher 在窗口内命中该路径的事件不再上传，从而消除回声。双端都改同一
+文件时，端侧先把本地版本改名为 `<path>.local.conflict`，云端版本写回 `path`，
+再向网关发送 `CONFLICT`；网关把冲突记录写入 SQLite，`GET
+/internal/conflicts/{workspace_id}` 可查询。每条数据消息由 `msg_id` 跟踪，
+`SYNC_ACK` 超时后以同一 `msg_id`/`event_id` 重发；超过 8 MiB 的反向推送按
+共享 `event_id`、`full_sha256`、`total_size` 与 chunk 偏移多帧传输，接收端累积
+完整并校验 `full_sha256` 后只落盘一次。
+
+## 9. 明确的非目标与后续
+
 
 - 本期不做 Replay 与评测闭环（P8）：实验管理、LLM judge、数据标注不在仓库中。
 - 视觉只做**预训练 YOLO11n** CPU 推理：不做训练/微调/自定义数据集，
