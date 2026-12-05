@@ -20,7 +20,14 @@ from fastapi.responses import JSONResponse
 from runtime.barge_in import InterruptRequest
 from runtime.models import HarnessError
 
-from .models import CreateRunRequest, ResumeRequest, RunView
+from .models import (
+    CreateRunRequest,
+    ReplayRequest,
+    ResumeRequest,
+    RollbackRequest,
+    RunView,
+    TraceView,
+)
 from .service import HarnessControlService
 
 logger = logging.getLogger(__name__)
@@ -31,8 +38,12 @@ _STATUS_BY_CODE = {
     "run_exists": 409,
     "conflict": 409,
     "interrupt_conflict": 409,
+    "trace_not_found": 404,
     "invalid_argument": 422,
     "invalid_config": 422,
+    "trace_corrupt": 500,
+    "workspace_ops_unavailable": 503,
+    "replay_unavailable": 503,
     "internal_error": 500,
 }
 
@@ -168,6 +179,49 @@ def create_app(
     )
     async def list_runs() -> list[RunView]:
         return await service.list()
+
+    @application.get(
+        "/api/v1/runs/{run_id}/trace",
+        response_model=TraceView,
+        dependencies=[Depends(require_auth)],
+    )
+    async def get_run_trace(run_id: str) -> TraceView:
+        return await service.trace(run_id)
+
+    @application.get(
+        "/api/v1/runs/{run_id}/workspace/diff",
+        dependencies=[Depends(require_auth)],
+    )
+    async def get_run_diff(
+        run_id: str, from_hash: str, to_hash: str
+    ) -> dict[str, Any]:
+        return await service.diff(run_id, from_hash, to_hash)
+
+    @application.get(
+        "/api/v1/workspaces/{workspace_id}/checkpoints",
+        dependencies=[Depends(require_auth)],
+    )
+    async def list_checkpoints(workspace_id: str) -> Any:
+        data = await service.checkpoints(workspace_id)
+        if isinstance(data, dict):
+            return data
+        return {"checkpoints": data}
+
+    @application.post(
+        "/api/v1/workspaces/{workspace_id}/rollback",
+        dependencies=[Depends(require_auth)],
+    )
+    async def rollback_workspace(
+        workspace_id: str, body: RollbackRequest
+    ) -> Any:
+        return await service.rollback(workspace_id, body.step_id)
+
+    @application.post(
+        "/api/v1/runs/{run_id}/replay",
+        dependencies=[Depends(require_auth)],
+    )
+    async def replay_run(run_id: str, body: ReplayRequest) -> dict[str, Any]:
+        return await service.replay(run_id, body.mode, body.llm_mode)
 
     @application.get(
         "/api/v1/runs/{run_id}",

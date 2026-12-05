@@ -9,17 +9,22 @@ the handle so status stays queryable after the task settles.
 from __future__ import annotations
 
 import asyncio
+import inspect
+import json
 import logging
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from pydantic import ValidationError
 
+from eval.models import SpanRecord
+from eval.replayer import ReplayMode
 from runtime.models import HarnessError, RunResult, RunState, RuntimeConfig
 
-from .models import CreateRunRequest, RunView
+from .models import CreateRunRequest, RunView, SpanNode, TraceView
 
 logger = logging.getLogger(__name__)
 
@@ -60,9 +65,17 @@ class HarnessControlService:
         self,
         runtime_factory: Callable[[str], Any],
         trace_lifecycle: TraceLifecycle | None = None,
+        trace_root: str | Path | None = None,
+        trace_reader: Any = None,
+        workspace_ops: Any = None,
+        replayer_factory: Any = None,
     ) -> None:
         self.runtime_factory = runtime_factory
         self.trace_lifecycle = trace_lifecycle
+        self.trace_root = Path(trace_root) if trace_root is not None else None
+        self.trace_reader = trace_reader
+        self.workspace_ops = workspace_ops
+        self.replayer_factory = replayer_factory
         self._handles: dict[str, _RunHandle] = {}
 
     # -- run creation / observation ---------------------------------------
@@ -171,7 +184,274 @@ class HarnessControlService:
         handle = self._handle(run_id)
         return await handle.runtime.interrupt(run_id, request)
 
+    # -- trace / workspace / replay ---------------------------------------
+
+    async def trace(self, run_id: str) -> TraceView:
+        """Return the manifest and parent/child span tree for one run."""
+        handle = self._handle(run_id)
+        if not handle.trace_id:
+            raise HarnessError(
+                "trace_not_found",
+                f"run {run_id} has no trace",
+                detail={"run_id": run_id},
+            )
+        if self.trace_reader is not None:
+            manifest, spans = await self._read_injected_trace(handle.trace_id)
+        else:
+            manifest, spans = self._read_trace_from_disk(handle.trace_id)
+        return self._build_trace_view(handle.trace_id, manifest, spans)
+
+    async def diff(
+        self, run_id: str, from_hash: str, to_hash: str
+    ) -> dict[str, Any]:
+        handle = self._handle(run_id)
+        ops = self._require_workspace_ops()
+        result = await self._resolve(
+            ops.diff(handle.workspace_id, from_hash, to_hash)
+        )
+        return self._jsonable(result)
+
+    async def checkpoints(self, workspace_id: str) -> Any:
+        ops = self._require_workspace_ops()
+        result = await self._resolve(ops.checkpoints(workspace_id))
+        return self._jsonable(result)
+
+    async def rollback(self, workspace_id: str, step_id: str) -> Any:
+        ops = self._require_workspace_ops()
+        result = await self._resolve(ops.rollback(workspace_id, step_id))
+        return self._jsonable(result)
+
+    async def replay(
+        self,
+        run_id: str,
+        mode: ReplayMode | str,
+        llm_mode: str = "recorded",
+    ) -> dict[str, Any]:
+        handle = self._handle(run_id)
+        try:
+            replay_mode = ReplayMode(mode)
+        except ValueError as exc:
+            raise HarnessError(
+                "invalid_argument", f"invalid replay mode: {mode!r}"
+            ) from exc
+        if llm_mode not in ("live", "recorded"):
+            raise HarnessError(
+                "invalid_argument", f"invalid replay llm_mode: {llm_mode!r}"
+            )
+        replayer = self._replayer()
+        result = await self._resolve(
+            replayer.replay(
+                handle.trace_id, replay_mode, llm_mode=llm_mode
+            )
+        )
+        return self._jsonable(result)
+
     # -- internals --------------------------------------------------------
+
+    @staticmethod
+    async def _resolve(value: Any) -> Any:
+        if inspect.isawaitable(value):
+            return await value
+        return value
+
+    @staticmethod
+    def _jsonable(value: Any) -> Any:
+        if hasattr(value, "model_dump"):
+            return value.model_dump(mode="json")
+        if isinstance(value, list):
+            return [HarnessControlService._jsonable(item) for item in value]
+        return value
+
+    def _require_workspace_ops(self) -> Any:
+        if self.workspace_ops is None:
+            raise HarnessError(
+                "workspace_ops_unavailable",
+                "workspace operations are not configured",
+                retryable=True,
+            )
+        return self.workspace_ops
+
+    def _replayer(self) -> Any:
+        factory = self.replayer_factory
+        if factory is None:
+            raise HarnessError(
+                "replay_unavailable",
+                "replay is not configured",
+                retryable=True,
+            )
+        if hasattr(factory, "replay"):
+            return factory
+        return factory(self.trace_root)
+
+    async def _read_injected_trace(
+        self, trace_id: str
+    ) -> tuple[dict[str, Any], list[SpanRecord]]:
+        reader = self.trace_reader
+        read = getattr(reader, "read", reader)
+        if not callable(read):
+            raise HarnessError(
+                "trace_reader_invalid", "trace reader has no read()"
+            )
+        raw = await self._resolve(read(trace_id))
+        if isinstance(raw, dict) and "manifest" in raw:
+            manifest = raw.get("manifest", {})
+            spans_raw = raw.get("spans", [])
+        elif isinstance(raw, (tuple, list)) and len(raw) == 2:
+            manifest, spans_raw = raw
+        else:
+            raise HarnessError(
+                "trace_corrupt",
+                f"trace reader returned invalid data for {trace_id}",
+                detail={"trace_id": trace_id},
+            )
+        if not isinstance(manifest, dict):
+            raise HarnessError(
+                "trace_corrupt",
+                f"trace {trace_id} manifest is not an object",
+                detail={"trace_id": trace_id},
+            )
+        spans: list[SpanRecord] = []
+        for item in spans_raw:
+            if isinstance(item, SpanRecord):
+                spans.append(item)
+                continue
+            try:
+                spans.append(SpanRecord.model_validate(item))
+            except ValidationError as exc:
+                raise HarnessError(
+                    "trace_corrupt",
+                    f"trace {trace_id} has an invalid span record",
+                    detail={"trace_id": trace_id},
+                ) from exc
+        return manifest, spans
+
+    def _read_trace_from_disk(
+        self, trace_id: str
+    ) -> tuple[dict[str, Any], list[SpanRecord]]:
+        if self.trace_root is None:
+            raise HarnessError(
+                "trace_not_found",
+                f"trace {trace_id} not found",
+                detail={"trace_id": trace_id},
+            )
+        directory = self.trace_root / trace_id
+        if not directory.is_dir():
+            raise HarnessError(
+                "trace_not_found",
+                f"trace {trace_id} not found",
+                detail={"trace_id": trace_id},
+            )
+        manifest_path = directory / "manifest.json"
+        spans_path = directory / "spans.jsonl"
+        if not manifest_path.is_file():
+            raise HarnessError(
+                "trace_corrupt",
+                f"trace {trace_id} manifest.json is missing",
+                detail={"trace_id": trace_id},
+            )
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise HarnessError(
+                "trace_corrupt",
+                f"trace {trace_id} manifest.json is invalid",
+                detail={"trace_id": trace_id},
+            ) from exc
+        if not isinstance(manifest, dict):
+            raise HarnessError(
+                "trace_corrupt",
+                f"trace {trace_id} manifest is not an object",
+                detail={"trace_id": trace_id},
+            )
+
+        spans: list[SpanRecord] = []
+        if spans_path.is_file():
+            try:
+                text = spans_path.read_text(encoding="utf-8")
+            except OSError as exc:
+                raise HarnessError(
+                    "trace_corrupt",
+                    f"trace {trace_id} spans.jsonl is unreadable",
+                    detail={"trace_id": trace_id},
+                ) from exc
+            for line_number, line in enumerate(text.splitlines(), 1):
+                if not line.strip():
+                    continue
+                try:
+                    span = SpanRecord.model_validate_json(line)
+                except ValidationError as exc:
+                    raise HarnessError(
+                        "trace_corrupt",
+                        f"trace {trace_id} spans.jsonl line "
+                        f"{line_number} is invalid",
+                        detail={"trace_id": trace_id, "line": line_number},
+                    ) from exc
+                if span.trace_id != trace_id:
+                    raise HarnessError(
+                        "trace_corrupt",
+                        f"span {span.span_id} belongs to "
+                        f"{span.trace_id!r}, not {trace_id!r}",
+                        detail={"trace_id": trace_id, "line": line_number},
+                    )
+                spans.append(span)
+        return manifest, spans
+
+    def _build_trace_view(
+        self,
+        trace_id: str,
+        manifest: dict[str, Any],
+        spans: list[SpanRecord],
+    ) -> TraceView:
+        nodes: dict[str, SpanNode] = {}
+        for span in spans:
+            if span.span_id in nodes:
+                raise HarnessError(
+                    "trace_corrupt",
+                    f"trace {trace_id} has duplicate span id {span.span_id}",
+                    detail={"trace_id": trace_id},
+                )
+            nodes[span.span_id] = SpanNode(
+                span_id=span.span_id,
+                parent_span_id=span.parent_span_id,
+                type=span.type,
+                name=span.name,
+                status=span.status,
+                start_time=span.start_time,
+                end_time=span.end_time,
+                workspace_commit_before=span.workspace_commit_before,
+                workspace_commit_after=span.workspace_commit_after,
+            )
+
+        roots: list[SpanNode] = []
+        for span in spans:
+            node = nodes[span.span_id]
+            parent = (
+                nodes.get(span.parent_span_id)
+                if span.parent_span_id
+                else None
+            )
+            if parent is not None and parent is not node:
+                parent.children.append(node)
+            else:
+                roots.append(node)
+
+        self._sort_tree(roots)
+        manifest_trace_id = manifest.get("trace_id")
+        return TraceView(
+            trace_id=(
+                manifest_trace_id
+                if isinstance(manifest_trace_id, str)
+                else trace_id
+            ),
+            manifest=manifest,
+            tree=roots,
+        )
+
+    @classmethod
+    def _sort_tree(cls, nodes: list[SpanNode]) -> None:
+        nodes.sort(key=lambda node: (node.start_time, node.span_id))
+        for node in nodes:
+            cls._sort_tree(node.children)
 
     @staticmethod
     def _validate_config(
