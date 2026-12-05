@@ -1059,17 +1059,39 @@ def test_linear_trace_is_not_rewritten() -> None:
 
 def test_rewind_without_post_target_execution_falls_back_loudly() -> None:
     spans = _rewind_fixture()
-    # Remove the post-rewind write so the trajectory cannot be reconstructed.
+    # Remove the pre-interrupt target tool: the trajectory cannot be anchored.
     broken = [
         span
         for span in spans
         if not (
             span.type == "TOOL_EXEC"
             and span.attributes.get("step_id") == "call-mock-step-2"
-            and span.start_time >= spans[6].start_time
+            and span.start_time < spans[6].start_time
         )
     ]
-    # Falling back to the raw span list means replay will fail on the missing
-    # ordinal instead of inventing a trajectory.
-    assert _final_replay_spans(broken) == broken
+    with pytest.raises(HarnessError) as exc:
+        _final_replay_spans(broken)
+    assert exc.value.code == "replay_trace_invalid"
 
+
+def test_rewind_uses_the_post_rewind_plan_not_the_pre_rewind_one() -> None:
+    spans = _rewind_fixture()
+    # Re-plan the target with a different assistant turn name/id.  The final
+    # trajectory must carry the post plan into the replay, otherwise a changed
+    # plan would execute the old tool against the new recorded output.
+    interrupt = spans[6]
+    replayed_plan = [
+        span
+        for span in spans
+        if span.type == "LLM_CALL"
+        and span.start_time >= interrupt.end_time
+    ][0]
+    replayed_plan.name = "plan-1b"
+    replay_spans = _final_replay_spans(spans)
+    assert [span.name for span in replay_spans if span.type == "LLM_CALL"] == [
+        "plan-0",
+        "plan-1b",
+        "plan-2",
+        "plan-3",
+        "plan-4",
+    ]

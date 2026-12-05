@@ -92,6 +92,7 @@ app = FastAPI(
 _manager: SandboxManager | None = None
 _manager_lock = threading.Lock()
 _workspace_locks: OrderedDict[str, "WorkspaceRWLock"] = OrderedDict()
+_batch_locks: OrderedDict[str, threading.Lock] = OrderedDict()
 _state_lock = threading.RLock()
 _state_ledger = JsonLedger(META_ROOT / "engine_state.json")
 
@@ -491,6 +492,40 @@ def _workspace_lease(
         lock.release(token)
 
 
+def _batch_lock(workspace_id: str) -> threading.Lock:
+    """Serialize file batches per workspace.
+
+    The batch lease is shared with exec so a long tool does not block sync, but
+    the optimistic ``base_sha256`` check and the write must still be one atomic
+    critical section for two sync writers.  This mutex covers only that short
+    check+apply window; it is separate from the readers/writer workspace lease.
+    """
+    _assert_workspace_id(workspace_id)
+    with _state_lock:
+        lock = _batch_locks.get(workspace_id)
+        if lock is None:
+            lock = threading.Lock()
+            _batch_locks[workspace_id] = lock
+        else:
+            _batch_locks.move_to_end(workspace_id)
+        while len(_batch_locks) > _LOCK_LIMIT:
+            oldest_id, oldest_lock = next(iter(_batch_locks.items()))
+            if oldest_lock.locked():
+                break
+            _batch_locks.pop(oldest_id)
+        return lock
+
+
+@contextmanager
+def _batch_lease(workspace_id: str) -> Iterator[None]:
+    lock = _batch_lock(workspace_id)
+    lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+
+
 def _revision_for(workspace_id: str) -> int:
     stored = _state_ledger.get(("revision", workspace_id))
     return int(stored) if isinstance(stored, int) else 0
@@ -722,6 +757,7 @@ def create_branch(workspace_id: str, body: BranchBody) -> dict[str, str]:
     with _workspace_lease(workspace_id):
         with log_context(workspace_id=workspace_id):
             snapshotter = _snapshotter(workspace_id)
+            resolved = snapshotter.resolve_commit(body.commit_hash)
             existing = snapshotter.git(
                 "show-ref",
                 "--verify",
@@ -730,12 +766,19 @@ def create_branch(workspace_id: str, body: BranchBody) -> dict[str, str]:
                 check=False,
             )
             if existing.returncode == 0:
+                current = snapshotter.git(
+                    "rev-parse", "--verify", f"refs/heads/{name}"
+                ).stdout.strip()
+                if current == resolved:
+                    # Recovery after a crash between branch creation and the
+                    # REWIND event must be able to retry the same branch.
+                    return {"branch": name, "commit_hash": resolved}
                 raise HarnessError(
                     "branch_exists",
                     f"branch {name!r} already exists",
                     detail={"branch": name},
                 )
-            resolved = snapshotter.create_branch(name, body.commit_hash)
+            resolved = snapshotter.create_branch(name, resolved)
             logger.info(
                 "workspace branch created",
                 extra={
@@ -903,6 +946,11 @@ def read_file(workspace_id: str, path: str | None = None) -> Any:
 
 @app.post("/internal/v1/workspaces/{workspace_id}/files/batch")
 def files_batch(workspace_id: str, body: FileBatchBody) -> dict[str, Any]:
+    with _batch_lease(workspace_id):
+        return _files_batch_locked(workspace_id, body)
+
+
+def _files_batch_locked(workspace_id: str, body: FileBatchBody) -> dict[str, Any]:
     root = _workspace_root(workspace_id)
     key = ("batch", workspace_id, body.batch_id)
     # Shared with exec: sync must not wait for a long-running tool.  Checkpoint

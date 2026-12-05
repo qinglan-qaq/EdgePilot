@@ -336,11 +336,16 @@ def _final_replay_spans(spans: list[SpanRecord]) -> list[SpanRecord]:
     """Collapse a rewind branch to its final successful trajectory.
 
     A ``REWIND_AND_BRANCH`` interrupt leaves two attempts in one trace: the
-    interrupted prefix and the post-rewind re-execution.  Replaying all of it
-    would hand the runtime a duplicate plan (and skip the recorded tool
-    ordinal).  The final trajectory is the prefix up to the target's plan plus
-    the post-interrupt spans starting at the re-executed target tool.  Traces
-    without such an interrupt are returned unchanged.
+    interrupted prefix and the post-rewind re-execution.  The final trajectory
+    is the prefix *before* the pre-rewind plan that produced the target tool,
+    followed by the entire post-interrupt branch.  The post branch starts at the
+    replayed plan, not at the target tool, so a re-plan that changes the tool
+    id/arguments is replayed as it actually happened.  Older rewinds inside the
+    prefix are collapsed recursively.
+
+    A trace that claims a rewind but cannot expose both a target tool and a
+    post-rewind plan/tool cannot be reconstructed safely; fail typed instead of
+    replaying both branches.
     """
     rewinds = [
         span
@@ -354,32 +359,76 @@ def _final_replay_spans(spans: list[SpanRecord]) -> list[SpanRecord]:
     payload = interrupt.input or {}
     target = payload.get("rewound_to_step_id") or payload.get("target_step_id")
     if not isinstance(target, str) or not target:
-        return list(spans)
+        raise HarnessError(
+            "replay_trace_invalid",
+            "rewind interrupt has no target step id",
+            detail={"span_id": interrupt.span_id},
+        )
 
     prefix = [span for span in spans if span.start_time < interrupt.start_time]
     post = [span for span in spans if span.start_time >= interrupt.end_time]
 
-    cut = next(
+    # Last occurrence wins: after a second rewind the live branch is the most
+    # recent execution, not the first one with this step id.
+    target_index = next(
         (
             index
-            for index, span in enumerate(prefix)
-            if span.type == "TOOL_EXEC" and _span_step_id(span) == target
+            for index in range(len(prefix) - 1, -1, -1)
+            if prefix[index].type == "TOOL_EXEC"
+            and _span_step_id(prefix[index]) == target
         ),
         None,
     )
-    start = next(
-        (
-            index
-            for index, span in enumerate(post)
-            if span.type == "TOOL_EXEC" and _span_step_id(span) == target
-        ),
-        None,
+    if target_index is None:
+        raise HarnessError(
+            "replay_trace_invalid",
+            f"rewind target {target!r} has no pre-interrupt tool span",
+            detail={"span_id": interrupt.span_id},
+        )
+    target_tool = prefix[target_index]
+
+    plan_index = None
+    if target_tool.parent_span_id:
+        plan_index = next(
+            (
+                index
+                for index, span in enumerate(prefix)
+                if span.type == "LLM_CALL"
+                and span.span_id == target_tool.parent_span_id
+            ),
+            None,
+        )
+    if plan_index is None:
+        plan_index = next(
+            (
+                index
+                for index in range(target_index - 1, -1, -1)
+                if prefix[index].type == "LLM_CALL"
+            ),
+            None,
+        )
+    if plan_index is None:
+        raise HarnessError(
+            "replay_trace_invalid",
+            f"rewind target {target!r} has no planning span",
+            detail={"span_id": interrupt.span_id},
+        )
+
+    head = _final_replay_spans(prefix[:plan_index])
+    combined = head + post
+    post_has_work = any(
+        span.type in ("LLM_CALL", "TOOL_EXEC") for span in post
     )
-    if cut is None or start is None:
-        # The trace does not expose the target execution on both sides; never
-        # guess a trajectory that could fabricate outputs.
-        return list(spans)
-    combined = prefix[:cut] + post[start:]
+    if (
+        not post_has_work
+        or not any(span.type == "LLM_CALL" for span in combined)
+        or not any(span.type == "TOOL_EXEC" for span in combined)
+    ):
+        raise HarnessError(
+            "replay_trace_invalid",
+            "rewind trajectory has no replayed plan and tool execution",
+            detail={"span_id": interrupt.span_id},
+        )
     return [
         span for span in combined if span.type in ("LLM_CALL", "TOOL_EXEC")
     ]

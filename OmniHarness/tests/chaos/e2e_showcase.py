@@ -435,6 +435,22 @@ def _pid_starttimes(container_id: str, pids: list[int]) -> dict[int, str]:
     return identities
 
 
+def _branch_commit(branch: str) -> str:
+    result = _compose(
+        "exec",
+        "-T",
+        "workspace-engine",
+        "git",
+        f"--git-dir=/data/harness_meta/{WORKSPACE_ID}",
+        "rev-parse",
+        "--verify",
+        f"refs/heads/{branch}",
+    )
+    if result.returncode != 0:
+        raise ScenarioError(f"cannot resolve branch {branch!r}: {result.stderr.strip()}")
+    return result.stdout.strip()
+
+
 def _rewind_branches() -> list[str]:
     """Read the shadow repo (engine-private metadata, read-only)."""
     result = _compose(
@@ -1086,6 +1102,11 @@ def scenario_interrupt_replay(run_dir: Path) -> str:
         container_id: _pid_starttimes(container_id, pids)
         for container_id, pids in old_pids.items()
     }
+    if not any(old_starttimes.values()):
+        raise ScenarioError(
+            "step 3 reached EXECUTING_TOOL but no live sleep 5 was captured "
+            f"before the interrupt: {before!r}"
+        )
 
     outcome = _control(
         "POST",
@@ -1103,6 +1124,10 @@ def scenario_interrupt_replay(run_dir: Path) -> str:
     if outcome.get("action") != "rewind_and_branch" or not outcome.get("branch"):
         raise ScenarioError(f"interrupt did not rewind/branch: {outcome!r}")
     branch = str(outcome["branch"])
+    if _branch_commit(branch) != checkpoint_commit:
+        raise ScenarioError(
+            f"rewind branch {branch!r} does not point at checkpoint {checkpoint_commit}"
+        )
 
     # The interrupted process must be gone.  A *new* `sleep 5` is expected
     # almost immediately because the rewound step 3 is re-executed, so the

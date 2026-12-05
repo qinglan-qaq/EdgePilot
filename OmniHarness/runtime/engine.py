@@ -1111,7 +1111,7 @@ class HarnessRuntime:
                     ),
                     "tool_calls": int(payload.get("tool_calls") or 0),
                     "seq": int(event["seq"]),
-                    "messages": None,
+                    "messages": payload.get("messages"),
                 }
         return None
 
@@ -2512,6 +2512,11 @@ class HarnessRuntime:
                     for value in restored_used
                     if isinstance(value, str) and value
                 }
+                rewind_force_step_ids.update(
+                    str(value)
+                    for value in (payload.get("stale_step_ids") or [])
+                    if isinstance(value, str) and value
+                )
                 step = int(payload.get("step") or 0)
                 tool_calls = int(payload.get("tool_calls") or 0)
                 commit = payload.get("workspace_commit")
@@ -2991,6 +2996,10 @@ class HarnessRuntime:
                 "workspace_commit": commit,
                 "step": int(run.get("step") or 0),
                 "tool_calls": int(run.get("tool_calls") or 0),
+                # Persist the pre-call conversation so a REWIND after a
+                # control-plane restart can restore it (the in-memory
+                # checkpoint map does not survive a new runtime instance).
+                "messages": _json_safe(run["messages"]),
             },
         )
         if seq is None:

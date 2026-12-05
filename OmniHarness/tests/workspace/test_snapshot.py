@@ -151,6 +151,24 @@ def test_duplicate_step_returns_first_commit_even_after_new_changes(tmp_path: Pa
     assert snapshotter.current_head() == first.commit_hash
 
 
+def test_recheckpoint_after_rewind_captures_new_tree(tmp_path: Path) -> None:
+    snapshotter = WorkspaceSnapshotter(tmp_path)
+    snapshotter.init()
+    (tmp_path / "a.py").write_text("one\n", encoding="utf-8")
+    snapshotter.create_checkpoint("step-1")
+    (tmp_path / "a.py").write_text("plan-a\n", encoding="utf-8")
+    first_step_two = snapshotter.create_checkpoint("step-2")
+
+    snapshotter.rollback_to_step("step-1")
+    (tmp_path / "a.py").write_text("plan-b\n", encoding="utf-8")
+    second_step_two = snapshotter.create_checkpoint("step-2")
+
+    assert second_step_two.commit_hash != first_step_two.commit_hash
+    assert snapshotter.resolve_step_commit("step-2") == second_step_two.commit_hash
+    assert snapshotter.current_head() == second_step_two.commit_hash
+    assert (tmp_path / "a.py").read_text(encoding="utf-8") == "plan-b\n"
+
+
 def test_duplicate_step_survives_restart(tmp_path: Path) -> None:
     root = tmp_path / "workspace"
     root.mkdir()

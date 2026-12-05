@@ -156,6 +156,14 @@ def test_branch_route_creates_refs_and_rejects_bad_input(
     assert duplicate.status_code == 409
     assert duplicate.json()["code"] == "branch_exists"
 
+    retry = client.post(
+        "/internal/v1/workspaces/ws1/branches",
+        json={"name": "rewind/run/prev", "commit_hash": baseline},
+        headers=_headers(),
+    )
+    assert retry.status_code == 200
+    assert retry.json() == {"branch": "rewind/run/prev", "commit_hash": baseline}
+
     for bad_name in ("bad name", "-oops", "a..b", "a//b", "/leading"):
         rejected = client.post(
             "/internal/v1/workspaces/ws1/branches",
@@ -308,6 +316,59 @@ def test_files_batch_is_allowed_while_exec_holds_shared_lease(
     assert response.status_code == 200, response.text
     assert response.json()["applied"] == 1
     assert (workspace_root / "synced.txt").read_bytes() == b"edge\n"
+
+
+def test_concurrent_files_batches_with_same_base_are_serialized(
+    tmp_path, monkeypatch
+) -> None:
+    """Two sync writers must not both pass the same base_sha256 check.
+
+    The workspace lease is shared with exec, so files/batch needs its own
+    per-workspace batch mutex around the optimistic check-and-write.
+    """
+    workspace_root = tmp_path / "ws1"
+    workspace_root.mkdir()
+    engine_mod = _reload_engine(monkeypatch, tmp_path)
+    base = b"base\n"
+    (workspace_root / "file.txt").write_bytes(base)
+    base_sha = hashlib.sha256(base).hexdigest()
+    barrier = threading.Barrier(2)
+
+    def worker(content: bytes, batch_id: str):
+        barrier.wait()
+        return engine_mod.files_batch(
+            "ws1",
+            engine_mod.FileBatchBody(
+                batch_id=batch_id,
+                ops=[
+                    engine_mod.FileOpBody(
+                        op="UPSERT",
+                        path="file.txt",
+                        sha256=hashlib.sha256(content).hexdigest(),
+                        base_sha256=base_sha,
+                        patch_or_content={
+                            "kind": "full",
+                            "data_b64": _b64(content),
+                        },
+                    )
+                ],
+            ),
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [
+            future.result()
+            for future in (
+                pool.submit(worker, b"one\n", "batch-one"),
+                pool.submit(worker, b"two\n", "batch-two"),
+            )
+        ]
+
+    applied = [result for result in results if result["applied"] == 1]
+    conflicted = [result for result in results if result["conflicts"]]
+    assert len(applied) == 1
+    assert len(conflicted) == 1
+    assert conflicted[0]["conflicts"][0]["base_sha256"] == base_sha
 
 
 def test_rollback_kills_active_exec_and_resets(tmp_path, monkeypatch) -> None:

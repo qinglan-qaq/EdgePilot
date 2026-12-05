@@ -1042,6 +1042,10 @@ async def test_live_rewind_after_resume_reexecutes_target(
 
     assert result.status == RunState.COMPLETED
     assert fresh_tools.executions == ["write"]
+    # The checkpoint event persisted the pre-call conversation; after a fresh
+    # runtime resumes, REWIND must truncate the discarded branch.
+    resumed_view = fresh_llm.seen_messages[1]
+    assert [message["content"] for message in resumed_view] == ["live", "重来"]
     rewind_seq = events_of(store, run_id, "REWIND")[0]["seq"]
     later = [
         event

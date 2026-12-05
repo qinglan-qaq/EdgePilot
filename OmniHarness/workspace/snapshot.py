@@ -175,6 +175,13 @@ class WorkspaceSnapshotter:
             first.setdefault(str(record["step_id"]), record)
         return first
 
+    def _ledger_last(self) -> dict[str, dict[str, Any]]:
+        """Latest record per step id; a rewind may create a new generation."""
+        last: dict[str, dict[str, Any]] = {}
+        for record in self._ledger_records():
+            last[str(record["step_id"])] = record
+        return last
+
     def _append_ledger(self, checkpoint: Checkpoint) -> None:
         record = {
             "step_id": checkpoint.step_id,
@@ -218,9 +225,22 @@ class WorkspaceSnapshotter:
 
     def create_checkpoint(self, step_id: str, metadata: dict | None = None) -> Checkpoint:
         with self.lock:
-            existing = self._ledger_first().get(step_id)
+            existing = self._ledger_last().get(step_id)
             if existing is not None:
-                return self._checkpoint_from_record(existing, noop=True)
+                commit = str(existing["commit_hash"])
+                # A duplicate step normally reuses its first checkpoint.  After
+                # a REWIND, however, that commit lives on a discarded branch and
+                # is not an ancestor of the restored HEAD; a re-execution must
+                # capture the new tree instead of restoring the old branch.
+                ancestor = self._git(
+                    "merge-base",
+                    "--is-ancestor",
+                    commit,
+                    self.current_head(),
+                    check=False,
+                )
+                if ancestor.returncode == 0:
+                    return self._checkpoint_from_record(existing, noop=True)
 
             self._git("add", "-A")
             diff = self._git("diff", "--cached", "--quiet", check=False)
@@ -264,6 +284,10 @@ class WorkspaceSnapshotter:
     def create_checkpoint_hash(self, step_id: str, metadata: dict | None = None) -> str:
         return self.create_checkpoint(step_id, metadata).commit_hash
 
+    def resolve_commit(self, ref: str) -> str:
+        """Public read-only commit resolution used by the branch protocol."""
+        return self._resolve_commit(ref)
+
     # -------------------------------------------------------------- branches
     def has_checkpoint(self, step_id: str) -> bool:
         """Return whether ``step_id`` has a resolvable checkpoint commit."""
@@ -300,9 +324,9 @@ class WorkspaceSnapshotter:
         return resolved
 
     def resolve_step_commit(self, step_id: str) -> str:
-        """Read-only lookup of the first commit recorded for ``step_id``."""
+        """Read-only lookup of the latest commit recorded for ``step_id``."""
         with self.lock:
-            record = self._ledger_first().get(step_id)
+            record = self._ledger_last().get(step_id)
             if record is not None:
                 return str(record["commit_hash"])
             for checkpoint in self._list_checkpoints_locked():

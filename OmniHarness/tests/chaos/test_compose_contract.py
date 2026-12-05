@@ -150,6 +150,10 @@ def test_sandbox_image_has_a_long_running_default_command() -> None:
     text = dockerfile.read_text(encoding="utf-8")
 
     assert 'CMD ["sleep", "infinity"]' in text
+    # tini is PID 1 so interrupted exec children are reaped instead of staying
+    # zombies under `sleep infinity`.
+    assert "tini" in text
+    assert 'ENTRYPOINT ["/usr/bin/tini", "--"]' in text
 
 
 def _run_lines_before_user(dockerfile: Path, user_instruction: str) -> list[str]:
