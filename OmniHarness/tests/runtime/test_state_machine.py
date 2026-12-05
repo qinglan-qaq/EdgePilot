@@ -640,7 +640,7 @@ async def test_duplicate_start_with_existing_run_id_is_rejected(
 
 
 @pytest.mark.asyncio
-async def test_budget_check_tool_failure_fails_with_stable_code(
+async def test_budget_check_tool_failure_suspends_with_stable_code(
     store: SQLiteStateStore,
 ) -> None:
     runtime = make_runtime(
@@ -654,13 +654,17 @@ async def test_budget_check_tool_failure_fails_with_stable_code(
 
     result = await runtime.start({"goal": "budget stops tool"})
 
-    assert result.status == RunState.FAILED
+    # §8.5: budget/loop violations are graceful suspensions for human
+    # approval, not technical failures.
+    assert result.status == RunState.WAITING_APPROVAL
     assert result.error_code == "budget_exceeded"
     assert result.tool_calls == 0
     events = store.load_events(result.run_id)
     assert not [event for event in events if event["type"] == "TOOL_REQUEST"]
-    assert events[-1]["payload"]["error_code"] == "budget_exceeded"
-    assert transitions(store, result.run_id)[-1] == "FAILED"
+    exceeded = next(event for event in events if event["type"] == "BUDGET_EXCEEDED")
+    assert exceeded["payload"]["code"] == "budget_exceeded"
+    assert "FAILED" not in transitions(store, result.run_id)
+    assert store.load_latest_snapshot(result.run_id)["state"] == "WAITING_APPROVAL"
 
 
 @pytest.mark.asyncio

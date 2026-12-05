@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .governance import BudgetConfig, BudgetGuard
 from .idempotency import IdempotentToolWrapper
 from .models import (
     HarnessError,
@@ -17,6 +18,8 @@ from .models import (
 from .state_store import SQLiteStateStore, StateStore
 
 __all__ = [
+    "BudgetConfig",
+    "BudgetGuard",
     "HarnessError",
     "IdempotentToolWrapper",
     "LLMResponse",

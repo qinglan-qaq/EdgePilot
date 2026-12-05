@@ -234,6 +234,8 @@ class SQLiteStateStore:
             return _status_text(payload.get("to"))
         if event_type == "PAUSE":
             return RunState.INTERRUPTED.value
+        if event_type == "BUDGET_EXCEEDED":
+            return RunState.WAITING_APPROVAL.value
         if event_type == "CANCEL":
             return RunState.FAILED.value
         if event_type == "RUN_FINISHED":

@@ -27,6 +27,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
 
+from .governance import BudgetConfig, BudgetGuard
 from .idempotency import IdempotentToolWrapper
 from .models import (
     HarnessError,
@@ -40,6 +41,10 @@ from .models import (
 from .state_store import StateStore
 
 _TERMINAL_STATES = frozenset({RunState.COMPLETED, RunState.FAILED})
+
+# A budget or loop violation is not a technical failure: the run is suspended
+# and handed to a human instead of being rewritten to FAILED (spec §8.5).
+_SUSPENSION_CODES = frozenset({"budget_exceeded", "loop_detected"})
 
 logger = logging.getLogger(__name__)
 
@@ -205,7 +210,9 @@ class HarnessRuntime:
     """Five-step event-sourced runtime.
 
     ``budget`` is expected to expose ``check_llm``, ``record_llm_usage`` and
-    ``check_tool``.  ``compactor`` exposes ``compact(run_id, messages)``.
+    ``check_tool``.  A ``BudgetConfig`` (or plain mapping) is wrapped in a
+    ``BudgetGuard`` so callers may pass either the policy or the guard.
+    ``compactor`` exposes ``compact(run_id, messages)``.
     ``tracer`` exposes ``span(trace_id, type, name, *, parent_span_id=None,
     input=None)`` returning an async context manager.  Runtime fields such as
     ``run_id`` and ``step_id`` travel inside ``input``.  ``tools`` may be a plain ``ToolRegistryProtocol``
@@ -235,6 +242,10 @@ class HarnessRuntime:
         self.tools = tools
         self.workspace = workspace
         self.sandbox = sandbox
+        if isinstance(budget, BudgetConfig):
+            budget = BudgetGuard(budget)
+        elif isinstance(budget, dict):
+            budget = BudgetGuard(BudgetConfig.model_validate(budget))
         self.budget = budget
         self.compactor = compactor
         self.tracer = tracer
@@ -897,6 +908,40 @@ class HarnessRuntime:
         else:
             run["terminal_error_code"] = None
 
+    async def _suspend_for_budget(
+        self, run_id: str, exc: Exception
+    ) -> None:
+        """Park the run in WAITING_APPROVAL without deleting the workspace.
+
+        The legal transition table has no ``EXECUTING_TOOL``/``OBSERVING`` ->
+        ``WAITING_APPROVAL`` edge, so the suspension follows the PAUSE pattern:
+        append the reason event, switch the in-memory state and save a snapshot
+        at that event's seq.  No illegal ``STATE_CHANGED`` is written, and the
+        event projection maps ``BUDGET_EXCEEDED`` to ``WAITING_APPROVAL`` for
+        recovery.
+        """
+        code = getattr(exc, "code", None) or "budget_exceeded"
+        reason = getattr(exc, "message", None) or str(exc)
+        detail = getattr(exc, "detail", None) or {}
+        async with self._lock_for(run_id):
+            run = self._runs[run_id]
+            if run.get("finished") or run["status"] in _TERMINAL_STATES:
+                return
+            await self._append_locked(
+                run_id,
+                "BUDGET_EXCEEDED",
+                {
+                    "code": code,
+                    "reason": reason,
+                    "detail": detail,
+                    "previous_state": run["status"].value,
+                },
+            )
+            run["status"] = RunState.WAITING_APPROVAL
+            run["budget_error_code"] = code
+            self._statuses[run_id] = RunState.WAITING_APPROVAL
+            await self._save_snapshot(run_id)
+
     @staticmethod
     def _status_from_events(events: list[dict]) -> RunState | None:
         status: RunState | None = None
@@ -909,6 +954,11 @@ class HarnessRuntime:
                 status = _coerce_state(payload.get("to")) or status
             elif event_type == "PAUSE":
                 status = RunState.INTERRUPTED
+            elif event_type == "BUDGET_EXCEEDED":
+                # Budget/loop suspension is recorded like PAUSE: the event
+                # itself is the authoritative reason for WAITING_APPROVAL and
+                # no illegal STATE_CHANGED row is fabricated.
+                status = RunState.WAITING_APPROVAL
             elif event_type == "CANCEL":
                 status = RunState.FAILED
             elif event_type == "RUN_FINISHED":
@@ -1057,6 +1107,8 @@ class HarnessRuntime:
                 previous = _coerce_state(payload.get("previous_state"))
                 if previous is not None:
                     previous_state = previous
+            elif event_type == "BUDGET_EXCEEDED":
+                status = RunState.WAITING_APPROVAL
             elif event_type == "CANCEL":
                 status = RunState.FAILED
                 finished = True
@@ -1670,6 +1722,22 @@ class HarnessRuntime:
                 run["status"],
                 started,
                 error_code=error_code,
+            )
+        if (
+            code in _SUSPENSION_CODES
+            and run is not None
+            and not run.get("finished")
+        ):
+            # budget_exceeded / loop_detected are graceful suspensions, never
+            # technical failures: park the run for human approval and keep the
+            # workspace exactly as it is.
+            await self._suspend_for_budget(run_id, exc)
+            return self._result(
+                run_id,
+                trace_id,
+                RunState.WAITING_APPROVAL,
+                started,
+                error_code=code,
             )
         if run is not None:
             try:
