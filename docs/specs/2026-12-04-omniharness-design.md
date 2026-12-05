@@ -2012,7 +2012,9 @@ class TrajectoryReplayer:
         tool_registry: ToolRegistryProtocol,
         sandbox_manager: SandboxManager,
         snapshotter_factory: Callable[[str], WorkspaceSnapshotter],
-        llm_factory: Callable[[], LLMProtocol],
+        llm_factory: Callable[..., LLMProtocol],
+        worktree_root: Path | None = None,
+        live_tool_registry_factory: Callable[[Path], ToolRegistryProtocol] | None = None,
     ) -> None: ...
 
     async def replay(
@@ -2021,8 +2023,15 @@ class TrajectoryReplayer:
         mode: ReplayMode,
         *,
         llm_mode: Literal["live", "recorded"] = "live",
+        llm_label: str | None = None,
     ) -> ReplayResult: ...
 ```
+
+- `llm_factory` 可接受一个 label 参数（位置参数或关键字 `label=`）；`replay` 传入
+  `llm_label` 区分 baseline/candidate，未提供时沿用 factory 自身默认值。
+- `worktree_root` 可选：提供时 Live 回放 worktree 固定落在
+  `<worktree_root>/<trace_id>`，否则使用唯一临时目录；该路径不得位于源工作区内。
+- `live_tool_registry_factory` 可选：提供时以实际 worktree 路径构造真实工具注册表。
 
 **DETERMINISTIC_MOCK**
 
@@ -2034,10 +2043,11 @@ class TrajectoryReplayer:
 
 **SANDBOX_LIVE**
 
-- 创建新沙箱，`git checkout manifest.initial_commit`（或新 worktree）。
+- 从 `manifest.initial_commit` 创建 detached Git worktree（默认在唯一临时目录，可用
+  `worktree_root` 指定）；不 checkout 或回滚源工作区，也不创建新的 Docker 沙箱。
 - 真实执行所有工具；LLM 可 live 或 recorded。
 - 验证端到端结果：最终 workspace tree hash、任务状态、产物文件、工具错误率。
-- 必须清理沙箱与临时 worktree。
+- 必须清理临时 worktree；源工作区保持不变。
 
 **ReplayResult**
 
@@ -2103,8 +2113,8 @@ class RegressionReport(BaseModel):
 | `tests/eval/test_recorder.py` | `test_recorder_failure_does_not_block_runtime` | Given 注入失败的 trace sink → 运行 1 步任务 | 任务仍 `COMPLETED`；仅记录 `trace_recorder_error` | 异步单测（sink 边界替身） |
 | `tests/eval/test_replayer_mock.py` | `test_mock_replay_reuses_recorded_tool_outputs` | Given 固定 Trace → `replay(DETERMINISTIC_MOCK)` 两次 | 两次工具序列/输出一致；`ReplayResult.status == "ok"`；无真实副作用 | 单测（fixture Trace） |
 | `tests/eval/test_replayer_mock.py` | `test_missing_recorded_output_fails_loudly` | Given Trace 中不存在对应 `(tool_call_seq, tool_name, args_hash)` → 回放 | 抛 `replay_tool_output_missing`，不伪造输出 | 单测 |
-| `tests/eval/test_replayer_live.py` | `test_live_replay_restores_initial_commit` | Given Trace 的 `initial_commit` → `replay(SANDBOX_LIVE)` | workspace 从该 commit 检出；最终 tree hash 等于录制值；沙箱与 worktree 清理 | 集成（Docker） |
-| `tests/eval/test_regression.py` | `test_regression_report_metrics` | Given baseline/candidate 两组 fixture Trace → `RegressionRunner.run` | 完成率/工具报错率/平均延迟/Token 成本与固定期望一致；Markdown 每 trace 一行 | 单测 |
+| `tests/eval/test_replayer_live.py` | `test_live_replay_restores_initial_commit` | Given Trace 的 `initial_commit` → `replay(SANDBOX_LIVE)` | workspace 从该 commit 检出；最终 tree hash 等于录制值；临时 worktree 清理 | 集成（真实临时 Git 仓库/worktree，非 Docker 标记） |
+| `tests/eval/test_regression.py` | `test_regression_report_metrics_and_markdown` | Given baseline/candidate 两组 fixture Trace → `RegressionRunner.run` | 完成率/工具报错率/平均延迟/Token 成本与固定期望一致；Markdown 每 trace 一行 | 单测 |
 
 **测试顺序（Red → Green Tracer Bullets）**
 
@@ -2644,13 +2654,13 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4 → Phase 5
 | P3-R11 | LLM/Tool Protocol，可接 MCP | §8.7 | 代码评审 + 单测 | P/T | PARTIAL |
 | P3-R12 | `tests/runtime` 覆盖打断/熔断 | §8.8 | `pytest tests/runtime` | P/T/A | DONE |
 | P3-R13 | `InterruptRequest` 多模态字段与 API 严格一致 | §8.4、§10.2 | `test_interrupt_contract.py` | P/T | DONE |
-| P4-R1 | Trace→Span 因果树，6 类 Span | §9.1 | `test_recorder.py` | P/T | TODO |
-| P4-R2 | 记录 commit before/after、token、I/O | §9.1、§9.2 | `test_recorder.py` | P/T | TODO |
-| P4-R3 | 异步批量落盘、脱敏、故障隔离 | §9.2 | `test_recorder.py` | P/T | TODO |
-| P4-R4 | DETERMINISTIC_MOCK 回放 | §9.3 | `test_replayer_mock.py` | P/T | TODO |
-| P4-R5 | SANDBOX_LIVE 恢复 commit 真实重跑 | §9.3 | `test_replayer_live.py` | P/T | TODO |
-| P4-R6 | RegressionRunner 四项指标 + Markdown | §9.4 | `test_regression.py` | P/T | TODO |
-| P4-R7 | `tests/eval` 覆盖录制 + 双模式回放 | §9.5 | `pytest tests/eval` | P/T | TODO |
+| P4-R1 | Trace→Span 因果树，6 类 Span | §9.1 | `test_records_span_tree_with_commits`、`test_nested_spans_preserve_parent_ids`、`test_record_event_appears_as_typed_span`、`test_unknown_span_type_rejects_span` | T/A | DONE |
+| P4-R2 | 记录 commit before/after、token、I/O | §9.1、§9.2 | `test_records_span_tree_with_commits`、`test_runtime_annotates_tool_and_llm_spans`、`test_empty_llm_usage_records_none_token_usage`、`test_total_cost_is_summed_only_when_every_usage_has_cost` | T/A | DONE |
+| P4-R3 | 异步批量落盘、脱敏、故障隔离 | §9.2 | `test_batch_size_triggers_flush`、`test_flush_interval_triggers_flush`、`test_redacts_secrets_in_span_input`、`test_recorder_failure_does_not_block_runtime`、`test_backpressure_strips_large_attributes`、`test_write_failure_surfaces_typed_error_without_hanging` | T/A | DONE |
+| P4-R4 | DETERMINISTIC_MOCK 回放 | §9.3 | `test_mock_replay_reuses_recorded_tool_outputs`、`test_missing_recorded_output_fails_loudly`、`test_replay_uses_sanitized_tool_args_hash` | T/A | DONE |
+| P4-R5 | SANDBOX_LIVE 恢复 commit 真实重跑 | §9.3 | `test_live_replay_restores_initial_commit`、`test_live_resolves_final_commit_tree`、`test_live_failure_cleans_up_temp_worktree` | T/A | PARTIAL |
+| P4-R6 | RegressionRunner 六项指标 + Markdown | §9.4 | `test_regression_report_metrics_and_markdown`、`test_regression_cost_is_null_when_either_arm_missing`、`test_regression_exception_becomes_error_case` | T/A | DONE |
+| P4-R7 | `tests/eval` 覆盖录制 + 双模式回放 | §9.5 | `pytest tests/eval -q`（连续 3 次 92 passed） | T/A | DONE |
 | P5-R1 | EdgePilot 接入 Sandbox/Daemon/Runtime | §10.1–10.2 | `test_harness_*` | P/T | TODO |
 | P5-R2 | 保留 Vue3 前端，Inspector 看 Trace/Diff | §10.3 | `test_harness_inspector.spec.ts` | P/T | TODO |
 | P5-R3 | 4 场景混沌演示 | §10.5 | `e2e_showcase.py` | P/T/A | TODO |
@@ -2665,6 +2675,9 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4 → Phase 5
 > - P3-R7：checkpoint 回滚、`rewind/<run_id>/<n>` 分支、checkpoint 缺失拒绝与 REWIND 事件重放均有测试；但进程重启后 `_find_checkpoint` 只能从事件恢复 checkpoint 存在性与顺序，不能恢复当时的 messages 副本，因此“实时 resume 后再 REWIND 恢复旧对话内容”仍受限，故记 `PARTIAL`。
 > - P3-R10：确定性截断、system + 最近 K 轮保留、原始日志落盘及可选 summarizer 路径均有测试；summarizer 的 LLM 用量尚未接入 `BudgetGuard`/Trace（`ContextCompactor` 无预算依赖），故记 `PARTIAL`。
 > - P3-R11：LLM/Tool/Workspace/Sandbox 均按 Protocol 形状鸭子类型注入并有边界替身测试；仓库内尚未提供独立的 `LLMProtocol`/`ToolRegistryProtocol` 声明或 MCP 适配器，故记 `PARTIAL`。
+
+> **P4 实施状态说明（v1.7）**：
+> - P4-R5：`SANDBOX_LIVE` 已交付“从 `manifest.initial_commit` 创建 detached Git worktree、使用真实工具重跑、清理临时 worktree、对比最终 tree hash”的隔离回放，并由 `test_replayer_live.py` 的 `test_live_replay_restores_initial_commit`、`test_live_resolves_final_commit_tree`、`test_live_failure_cleans_up_temp_worktree` 覆盖；回放不创建 Docker 沙箱，Docker 沙箱生命周期仍属 P1/P5 范围，故记 `PARTIAL`。
 
 > **P2-R3 说明**：网关已实现并测试 `unified_diff` 应用、失败回退 `full`、256 KiB 二进制 chunks 与 WebSocket 传输；Go daemon 因 bbolt 只保存哈希、不保存 base 内容，上传时只发送 `full`（<5 MiB）或 `chunks`（≥5 MiB），不生成 `unified_diff`；daemon 入站也只接受 `full`/`chunks`，不接受 `unified_diff`（网关反向推送始终发送 full/chunks）。因此该行记为 `PARTIAL`，缺口为“端侧生成/应用 diff”，不影响内容正确性。
 

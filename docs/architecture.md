@@ -328,10 +328,53 @@ stateDiagram-v2
 `INTERRUPT_REJECTED(checkpoint_not_found)` 并转 `WAITING_APPROVAL`，不猜测目标。
 被打断的工具结果标记 `stale=true` 丢弃，不计入工具调用或状态。
 
-## 10. 明确的非目标与后续
+## 10. OmniHarness Phase 4 Trace 录制与回放
+
+录制侧每个 Trace 独占一个目录和一条异步写入队列，Span 以 JSONL 追加落盘，大负载落
+`artifacts/`；回放侧从同一份 Trace 重建工具与 LLM 序列，Mock 只复用历史输出，Live 在
+隔离 worktree 中真实执行。两条路径都不比较时间戳，缺失成本保持 `null`。录制器失败
+只记 `trace_recorder_error` 并丢弃受影响记录，不会让 Runtime 步骤失败；回放未命中
+录制的工具输出时立即以 `replay_tool_output_missing` 失败，不伪造结果。
+
+```mermaid
+flowchart LR
+    T[Trace JSONL] --> R[TrajectoryReplayer]
+    R --> M{Mode}
+    M -->|DETERMINISTIC_MOCK| P[Proxy ToolRegistry\n返回历史输出]
+    M -->|SANDBOX_LIVE| S[恢复 initial_commit\n隔离 Git worktree]
+    P --> E[Runtime 重跑]
+    S --> E
+    E --> C[对比状态/工具/Token/产物]
+    C --> G[RegressionRunner]
+    G --> MD[Markdown 报告]
+```
+
+- **目录布局**：`<trace_root>/<trace_id>/` 固定包含 `manifest.json`、`spans.jsonl`
+  与 `artifacts/`；manifest 记录 `initial_commit`、`final_commit` 与终态，`spans.jsonl`
+  每行一个 `SpanRecord`，超过阈值的长文本落 `artifacts/` 并在 JSONL 内保留指针。
+- **脱敏**：键名命中 `api_key|authorization|token|secret|password|cookie`，或值命中
+  `sk-...`、`Bearer ...` 时替换为 `[REDACTED]`；属性、输入/输出与落盘 artifact 走
+  同一套递归脱敏流程，artifact 写失败时只保留有界、已脱敏的截断标记，绝不回退明文。
+- **异步写入与故障隔离**：每个 Trace 一条队列与 writer task，按 `batch_size` 或
+  `flush_interval_ms` 批量 flush；待写字节超过预算时剥离大 `attributes` 并标记
+  `trace_backpressure=true`，仍超限则丢弃该 Span。录制器自身的脱敏、序列化、队列与
+  文件错误统一记 `trace_recorder_error`，只影响观测数据，不影响业务执行。
+- **Mock 回放**：按 `(tool_call_seq, tool_name, args_hash)` 建立索引，代理
+  `ToolRegistry` 直接返回录制输出；`tool_call_seq` 是 Trace 内成功 `TOOL_EXEC` 的
+  序号，`args_hash` 基于脱敏后的参数计算。未命中抛 `replay_tool_output_missing`，
+  不调用真实工具、不伪造输出。
+- **Live 回放**：`SANDBOX_LIVE` 从 `manifest.initial_commit` 创建 detached Git
+  worktree，使用真实工具与可选 live LLM 重跑，结束后对比最终 tree hash；源工作区
+  不被 checkout 或回滚，临时 worktree 在成功或失败后都会清理。
+- **回归对比**：`RegressionRunner` 对 baseline/candidate 两臂分别回放同一组 Trace，
+  计算完成率、工具报错率、平均延迟、平均恢复耗时、总 Token 与总成本；Markdown 每个
+  Trace 一行、汇总一行，差异列用 `+`/`-`/`=` 标记（`+` 表示候选更好）。
+
+## 11. 明确的非目标与后续
 
 
-- 本期不做 Replay 与评测闭环（P8）：实验管理、LLM judge、数据标注不在仓库中。
+- 评测范围内本期只交付 Trace 录制、Mock/Live 回放与回归对比；实验管理、LLM judge、
+  数据标注仍不在范围。
 - 视觉只做**预训练 YOLO11n** CPU 推理：不做训练/微调/自定义数据集，
   不做 TensorRT / ONNX 导出，不把 GPU 作为运行前提；不做目标跟踪；
   不做 K8s 多节点调度。推理失败返回明确失败原因，不使用 Mock 或模拟结果兜底。

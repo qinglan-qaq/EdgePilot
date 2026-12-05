@@ -50,7 +50,7 @@ AC 覆盖：S8 → Task 3/4；P4-R1–R7 → Task 1–6；§9.7 流程图 → Ta
 - Consumes: 无
 - Produces: `SpanRecord`、`TraceRecorder(root, batch_size=100, flush_interval_ms=1000)`；`start_trace`、`span`、`record_event`、`close`。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```python
 from pathlib import Path
@@ -75,12 +75,12 @@ async def test_records_span_tree_with_commits(tmp_path: Path) -> None:
     assert '"workspace_commit_after":"after"' in lines[0]
 ```
 
-- [ ] **Step 2: 运行并确认失败**
+- [x] **Step 2: 运行并确认失败**
 
 Run: `cd OmniHarness && python -m pytest tests/eval/test_recorder.py -q`
 Expected: FAIL，`ModuleNotFoundError: eval.recorder`。
 
-- [ ] **Step 3: 写最小实现**
+- [x] **Step 3: 写最小实现**
 
 `eval/models.py`：
 
@@ -195,12 +195,12 @@ class TraceRecorder:
         (self.root / trace_id / "manifest.json").write_text(json.dumps(manifest))
 ```
 
-- [ ] **Step 4: 运行并确认通过**
+- [x] **Step 4: 运行并确认通过**
 
 Run: `cd OmniHarness && python -m pytest tests/eval/test_recorder.py -q`
 Expected: PASS。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add OmniHarness/eval OmniHarness/tests/eval/test_recorder.py
@@ -218,7 +218,7 @@ git commit -m "feat(eval): Trace 模型与 Span 树录制"
 **Interfaces:**
 - Produces: `redact(value)`；队列满时丢 `attributes` 大字段并标 `trace_backpressure=true`；录制器异常只记 `trace_recorder_error`。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```python
 from eval.recorder import redact
@@ -236,12 +236,12 @@ def test_recorder_failure_does_not_block_runtime() -> None:
     assert redact({"token": "x"}) == {"token": "[REDACTED]"}
 ```
 
-- [ ] **Step 2: 运行并确认失败**
+- [x] **Step 2: 运行并确认失败**
 
 Run: `cd OmniHarness && python -m pytest tests/eval/test_recorder.py -q`
 Expected: FAIL，`ImportError: redact`。
 
-- [ ] **Step 3: 写最小实现**
+- [x] **Step 3: 写最小实现**
 
 ```python
 SENSITIVE = ("api_key", "authorization", "token", "secret", "password", "cookie")
@@ -265,12 +265,12 @@ def redact(value):
 
 在 `span()` 入队前执行 `record.input = redact(input)`；`record_event` 同样脱敏。
 
-- [ ] **Step 4: 运行并确认通过**
+- [x] **Step 4: 运行并确认通过**
 
 Run: `cd OmniHarness && python -m pytest tests/eval/test_recorder.py -q`
 Expected: PASS。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add OmniHarness/eval/recorder.py OmniHarness/tests/eval/test_recorder.py
@@ -290,7 +290,7 @@ git commit -m "feat(eval): 脱敏与录制故障隔离"
 - Consumes: Trace 目录与 `SpanRecord`。
 - Produces: `ReplayMode`、`ReplayResult`、`TrajectoryReplayer(trace_root, runtime_factory, tool_registry, sandbox_manager, snapshotter_factory, llm_factory)`；`replay(trace_id, mode, llm_mode="live")`。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 `tests/fixtures/trace-mini/manifest.json`：固定 `trace_id=trace-mini`、`initial_commit=base`。
 `spans.jsonl` 放一条 `TOOL_EXEC`：`{"span_id":"s1","type":"TOOL_EXEC","name":"echo","output":{"ok":true},"attributes":{"tool_call_seq":1,"args_hash":"abc"}}`。
@@ -304,12 +304,12 @@ async def test_mock_replay_reuses_recorded_tool_outputs() -> None:
     assert result.tool_calls == 1
 ```
 
-- [ ] **Step 2: 运行并确认失败**
+- [x] **Step 2: 运行并确认失败**
 
 Run: `cd OmniHarness && python -m pytest tests/eval/test_replayer_mock.py -q`
 Expected: FAIL，`ModuleNotFoundError: eval.replayer`。
 
-- [ ] **Step 3: 写最小实现**
+- [x] **Step 3: 写最小实现**
 
 `eval/replayer.py` 核心：
 
@@ -390,12 +390,12 @@ class TrajectoryReplayer:
         )
 ```
 
-- [ ] **Step 4: 运行并确认通过**
+- [x] **Step 4: 运行并确认通过**
 
 Run: `cd OmniHarness && python -m pytest tests/eval/test_replayer_mock.py -q`
 Expected: PASS。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add OmniHarness/eval/replayer.py OmniHarness/tests/fixtures OmniHarness/tests/eval/test_replayer_mock.py
@@ -413,7 +413,7 @@ git commit -m "feat(eval): Mock 回放按工具序号复用输出"
 **Interfaces:**
 - Produces: `SANDBOX_LIVE` 模式：创建沙箱、检出 `manifest.initial_commit`、真实执行，清理沙箱与临时 worktree。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```python
 @pytest.mark.asyncio
@@ -425,12 +425,12 @@ async def test_live_replay_restores_initial_commit(tmp_path) -> None:
     assert result.final_workspace_commit
 ```
 
-- [ ] **Step 2: 运行并确认失败**
+- [x] **Step 2: 运行并确认失败**
 
 Run: `cd OmniHarness && python -m pytest tests/eval/test_replayer_live.py -q -m docker`
 Expected: FAIL，`SANDBOX_LIVE` 未分支。
 
-- [ ] **Step 3: 写最小实现**
+- [x] **Step 3: 写最小实现**
 
 ```python
         if mode == ReplayMode.SANDBOX_LIVE:
@@ -443,12 +443,12 @@ Expected: FAIL，`SANDBOX_LIVE` 未分支。
 
 执行结束后 `git rev-parse HEAD` 写入 `final_workspace_commit`，并在 `finally` 中停止沙箱、移除临时 worktree。
 
-- [ ] **Step 4: 运行并确认通过**
+- [x] **Step 4: 运行并确认通过**
 
 Run: `cd OmniHarness && python -m pytest tests/eval/test_replayer_live.py -q -m docker`
 Expected: PASS（Linux 容器）。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add OmniHarness/eval/replayer.py OmniHarness/tests/eval/test_replayer_live.py
@@ -466,7 +466,7 @@ git commit -m "feat(eval): Live 回放与初始 commit 检出"
 **Interfaces:**
 - Produces: `RegressionRunner(replayer).run(dataset, baseline, candidate, mode=DETERMINISTIC_MOCK, output_md)`；`RegressionReport`。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```python
 from eval.replayer import ReplayMode, ReplayResult
@@ -497,12 +497,12 @@ async def test_regression_report_metrics(tmp_path) -> None:
     assert "| trace_id |" in report.markdown
 ```
 
-- [ ] **Step 2: 运行并确认失败**
+- [x] **Step 2: 运行并确认失败**
 
 Run: `cd OmniHarness && python -m pytest tests/eval/test_regression.py -q`
 Expected: FAIL，`ModuleNotFoundError: eval.regression`。
 
-- [ ] **Step 3: 写最小实现**
+- [x] **Step 3: 写最小实现**
 
 ```python
 class RegressionRunner:
@@ -536,12 +536,12 @@ class RegressionRunner:
         )
 ```
 
-- [ ] **Step 4: 运行并确认通过**
+- [x] **Step 4: 运行并确认通过**
 
 Run: `cd OmniHarness && python -m pytest tests/eval/test_regression.py -q`
 Expected: PASS。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add OmniHarness/eval/regression.py OmniHarness/tests/eval/test_regression.py
@@ -556,16 +556,16 @@ git commit -m "feat(eval): 回归指标与 Markdown 报告"
 - Modify: `docs/architecture.md`
 - Modify: `docs/specs/2026-12-04-omniharness-design.md`（§12 P4 行状态）
 
-- [ ] **Step 1: 跑全量 Phase 4 测试**
+- [x] **Step 1: 跑全量 Phase 4 测试**
 
 Run: `cd OmniHarness && python -m pytest tests/eval -q`
 Expected: PASS；连续运行 3 次结果一致。
 
-- [ ] **Step 2: 更新文档**
+- [x] **Step 2: 更新文档**
 
-把 §9.7 回放流程图复制到 `docs/architecture.md`；将 §12 `P4-R1`…`P4-R7` 实施状态改为 `DONE`。
+把 §9.7 回放流程图复制到 `docs/architecture.md`；将 §12 `P4-R1`…`P4-R7` 实施状态按实际覆盖改为 `DONE`；仅交付 Git worktree 隔离、未覆盖 Docker 沙箱生命周期的行记 `PARTIAL` 并注明原因。
 
-- [ ] **Step 3: 提交**
+- [x] **Step 3: 提交**
 
 ```bash
 git add OmniHarness docs/architecture.md docs/specs/2026-12-04-omniharness-design.md
