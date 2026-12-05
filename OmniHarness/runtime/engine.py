@@ -39,6 +39,30 @@ from .state_store import StateStore
 
 _TERMINAL_STATES = frozenset({RunState.COMPLETED, RunState.FAILED})
 
+
+class _RunPaused(Exception):
+    """Internal control-flow signal: the loop must stop and stay INTERRUPTED."""
+
+
+class _RunCancelled(Exception):
+    """Internal control-flow signal: the loop must stop after a cancel."""
+
+
+class _RunControl:
+    """Per-loop cooperative stop flags.
+
+    ``pause``/``cancel`` are called from outside the loop while it is awaiting
+    the LLM, a tool or the store.  The flags are observed at every await
+    boundary; they are never persisted (events are the only persisted truth).
+    """
+
+    __slots__ = ("pause", "cancel")
+
+    def __init__(self) -> None:
+        self.pause = False
+        self.cancel = False
+
+
 # Spec §8.1.1.  FAILED is reachable from every active state via cancel, and the
 # runtime uses it for terminal failures too.
 _LEGAL_TRANSITIONS: dict[RunState, frozenset[RunState]] = {
@@ -207,6 +231,11 @@ class HarnessRuntime:
         self.tracer = tracer
         self._runs: dict[str, dict[str, Any]] = {}
         self._statuses: dict[str, RunState] = {}
+        self._controls: dict[str, _RunControl] = {}
+        # One mutation lock per run.  It serializes event appends, transitions
+        # and the terminal cancel sequence so a late loop append can never land
+        # after RUN_FINISHED.
+        self._locks: dict[str, asyncio.Lock] = {}
 
     # -- public API --------------------------------------------------------
 
@@ -238,6 +267,80 @@ class HarnessRuntime:
                 if persisted is not None:
                     return persisted
         return RunState.INIT
+
+    async def pause(self, run_id: str) -> None:
+        """Pause an active run and leave it ``INTERRUPTED``.
+
+        The legal transition table has no ``PLANNING``/``OBSERVING`` ->
+        ``INTERRUPTED`` edge, so the PAUSE event is appended directly and the
+        event projection (and ``status``) maps it to ``INTERRUPTED``.  A run
+        already paused is a no-op; a terminal run raises ``run_terminal``.
+        A paused run's prior state is persisted and restored by ``resume``.
+        """
+        run = await self._load_run(run_id)
+        status = run["status"]
+        if status in _TERMINAL_STATES:
+            raise HarnessError(
+                "run_terminal",
+                f"cannot pause a terminal run: {run_id}",
+                detail={"status": status.value},
+            )
+        if status == RunState.INTERRUPTED:
+            return
+
+        control = self._controls.get(run_id)
+        if control is not None:
+            control.pause = True
+        lock = self._lock_for(run_id)
+        async with lock:
+            # The loop may have reached a terminal state while we waited.
+            status = run["status"]
+            if status in _TERMINAL_STATES:
+                raise HarnessError(
+                    "run_terminal",
+                    f"cannot pause a terminal run: {run_id}",
+                    detail={"status": status.value},
+                )
+            if status == RunState.INTERRUPTED:
+                return
+            run["status"] = RunState.INTERRUPTED
+            self._statuses[run_id] = RunState.INTERRUPTED
+            await self._append_locked(
+                run_id,
+                "PAUSE",
+                {"previous_state": status.value, "reason": "paused"},
+            )
+
+    async def cancel(self, run_id: str, reason: str = "cancelled") -> None:
+        """Cancel an active run, persist FAILED and release its sandbox.
+
+        ``reason`` is metadata only: the stable error code is always
+        ``"cancelled"``.  An unknown run raises ``run_not_found``; a terminal
+        run is an idempotent no-op (no duplicate ``RUN_FINISHED`` and no second
+        sandbox release).  Only the sandbox process group is killed; the
+        runtime never stops or deletes the sandbox/workspace volume.
+        """
+        run = await self._load_run(run_id)
+        if run["status"] in _TERMINAL_STATES:
+            return
+
+        control = self._controls.get(run_id)
+        if control is not None:
+            control.cancel = True
+
+        lock = self._lock_for(run_id)
+        async with lock:
+            if run["status"] in _TERMINAL_STATES:
+                return
+            await self._append_locked(run_id, "CANCEL", {"reason": reason})
+            await self._transition_locked(run_id, RunState.FAILED)
+            await self._finish_locked(
+                run_id,
+                RunState.FAILED,
+                error_code="cancelled",
+                reason=reason,
+            )
+        await self._release_sandbox(run)
 
     async def start(
         self,
@@ -273,6 +376,8 @@ class HarnessRuntime:
         }
         self._runs[run_id] = run
         self._statuses[run_id] = RunState.INIT
+        control = _RunControl()
+        self._controls[run_id] = control
 
         try:
             await self._append(
@@ -291,8 +396,23 @@ class HarnessRuntime:
             )
             await self._transition(run_id, RunState.PLANNING)
             return await self._continue(run_id, trace_id, started)
+        except _RunPaused:
+            return self._result(
+                run_id, trace_id, RunState.INTERRUPTED, started
+            )
+        except _RunCancelled:
+            return self._result(
+                run_id,
+                trace_id,
+                RunState.FAILED,
+                started,
+                error_code="cancelled",
+            )
         except Exception as exc:  # keep the run result machine-readable
             return await self._fail(run_id, trace_id, started, exc)
+        finally:
+            if self._controls.get(run_id) is control:
+                del self._controls[run_id]
 
     async def resume(
         self, run_id: str, human_input: str | None = None
@@ -313,21 +433,36 @@ class HarnessRuntime:
         if run["status"] in _TERMINAL_STATES:
             return self._replay_result(run, replay)
 
-        # Settle requests that crashed mid-tool as interrupted results before
-        # any new planning happens.  They are recorded once, never executed.
-        for interrupted in replay["interrupted_results"]:
-            await self._append(run_id, "TOOL_RESULT", interrupted)
-
+        control = _RunControl()
+        self._controls[run_id] = control
         trace_id = replay["trace_id"]
         started = replay["started_at"]
         try:
+            # Settle requests that crashed mid-tool as interrupted results
+            # before any new planning happens.  They are recorded once, never
+            # executed.
+            for interrupted in replay["interrupted_results"]:
+                await self._append(run_id, "TOOL_RESULT", interrupted)
+
             if run["status"] == RunState.INTERRUPTED:
-                # Task 4 owns pause semantics; Task 3 only has to tolerate the
-                # PAUSE event and return to the recorded previous state.
+                # Restore exactly the state recorded on the latest PAUSE and
+                # then make the resume itself explicit in the event stream.
                 previous = replay["previous_state"] or RunState.PLANNING
                 if previous == RunState.INIT:
+                    # INIT has no legal INTERRUPTED edge; planning is the only
+                    # meaningful continuation for a run paused before planning.
                     previous = RunState.PLANNING
                 await self._transition(run_id, previous)
+                await self._append(
+                    run_id,
+                    "RESUME",
+                    {
+                        "state": previous.value,
+                        "previous_state": previous.value,
+                        "reason": "paused",
+                    },
+                )
+            self._raise_if_stopped(run_id)
             return await self._continue(
                 run_id,
                 trace_id,
@@ -336,8 +471,23 @@ class HarnessRuntime:
                 human_input=human_input,
                 completed_results=replay["completed_results"],
             )
+        except _RunPaused:
+            return self._result(
+                run_id, trace_id, RunState.INTERRUPTED, started
+            )
+        except _RunCancelled:
+            return self._result(
+                run_id,
+                trace_id,
+                RunState.FAILED,
+                started,
+                error_code="cancelled",
+            )
         except Exception as exc:  # keep the run result machine-readable
             return await self._fail(run_id, trace_id, started, exc)
+        finally:
+            if self._controls.get(run_id) is control:
+                del self._controls[run_id]
 
     async def _continue(
         self,
@@ -364,6 +514,7 @@ class HarnessRuntime:
                 {"role": "user", "content": str(human_input)}
             )
 
+        self._raise_if_stopped(run_id)
         await self._ensure_planning(run_id)
         tool_specs = await self._load_tool_specs()
         for step_index in range(int(start_step), cfg.max_steps):
@@ -371,6 +522,7 @@ class HarnessRuntime:
             messages = run["messages"]
             await self._compact_context(run_id, messages)
             await self._check_llm(run_id, messages)
+            self._raise_if_stopped(run_id)
 
             llm_step_id = f"{run_id}:plan-{step_index}"
             await self._append(
@@ -395,9 +547,13 @@ class HarnessRuntime:
                     run_id=run_id,
                     step_id=llm_step_id,
                 )
+            # The first await boundary after the LLM: a pause/cancel must not
+            # record the response or plan any tool work.
+            self._raise_if_stopped(run_id)
             await self._record_llm_response(run_id, run, llm_step_id, response)
 
             if not response.tool_calls:
+                self._raise_if_stopped(run_id)
                 output = response.content
                 await self._transition(run_id, RunState.COMPLETED)
                 await self._finish(
@@ -435,6 +591,7 @@ class HarnessRuntime:
             )
 
             for index, call in enumerate(calls):
+                self._raise_if_stopped(run_id)
                 if index > 0:
                     # OBSERVING -> PLANNING -> EXECUTING_TOOL is the legal
                     # path for a second call in the same LLM response.
@@ -472,6 +629,7 @@ class HarnessRuntime:
 
                 await self._check_tool(run_id, call)
                 await self._checkpoint_if_needed(run_id, run, call, tool_specs)
+                self._raise_if_stopped(run_id)
                 await self._append(
                     run_id,
                     "TOOL_REQUEST",
@@ -495,6 +653,10 @@ class HarnessRuntime:
                     result = await self._execute_tool(
                         run_id, trace_id, call, tool_specs
                     )
+                # A tool may finish after a concurrent pause/cancel.  The
+                # result is then discarded: no TOOL_RESULT, no OBSERVING
+                # transition, and no second tool call.
+                self._raise_if_stopped(run_id)
                 run["tool_calls"] += 1
                 run["messages"].append(
                     {
@@ -559,23 +721,60 @@ class HarnessRuntime:
 
     # -- events and snapshots ---------------------------------------------
 
+    def _lock_for(self, run_id: str) -> asyncio.Lock:
+        lock = self._locks.get(run_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[run_id] = lock
+        return lock
+
+    def _raise_if_stopped(self, run_id: str) -> None:
+        """Cooperative stop check at every loop await boundary."""
+        control = self._controls.get(run_id)
+        if control is None:
+            return
+        if control.cancel:
+            raise _RunCancelled()
+        if control.pause:
+            raise _RunPaused()
+
     async def _append(self, run_id: str, event_type: str, payload: dict) -> int:
+        async with self._lock_for(run_id):
+            return await self._append_locked(run_id, event_type, payload)
+
+    async def _append_locked(
+        self, run_id: str, event_type: str, payload: dict
+    ) -> int:
+        run = self._runs.get(run_id)
+        if run is not None and run.get("finished"):
+            # Immutability rule: once RUN_FINISHED is written the stream is
+            # closed.  A late loop write is a bug, not a new fact.
+            raise HarnessError(
+                "run_terminal", f"run {run_id} is already finished"
+            )
         seq = await self._call(
             self.store.append_event,
             run_id,
             event_type,
             _json_safe(payload),
         )
-        run = self._runs.get(run_id)
         if run is not None:
             run["last_seq"] = int(seq)
         return int(seq)
 
     async def _transition(self, run_id: str, target: RunState) -> None:
+        async with self._lock_for(run_id):
+            await self._transition_locked(run_id, target)
+
+    async def _transition_locked(self, run_id: str, target: RunState) -> None:
         run = self._runs[run_id]
         previous = run["status"]
         if previous == target:
             return
+        if run.get("finished"):
+            raise HarnessError(
+                "run_terminal", f"run {run_id} is already finished"
+            )
         allowed = _LEGAL_TRANSITIONS.get(previous, frozenset())
         if target not in allowed:
             raise HarnessError(
@@ -585,7 +784,7 @@ class HarnessRuntime:
             )
         run["status"] = target
         self._statuses[run_id] = target
-        await self._append(
+        await self._append_locked(
             run_id,
             "STATE_CHANGED",
             {"from": previous.value, "to": target.value},
@@ -632,10 +831,16 @@ class HarnessRuntime:
         )
 
     async def _finish(self, run_id: str, status: RunState, **payload: Any) -> None:
+        async with self._lock_for(run_id):
+            await self._finish_locked(run_id, status, **payload)
+
+    async def _finish_locked(
+        self, run_id: str, status: RunState, **payload: Any
+    ) -> None:
         run = self._runs[run_id]
         if run.get("finished"):
             return
-        await self._append(
+        await self._append_locked(
             run_id,
             "RUN_FINISHED",
             {"status": status.value, **payload},
@@ -1103,6 +1308,57 @@ class HarnessRuntime:
         )
         if self.budget is not None:
             await self._call(self.budget.record_llm_usage, run_id, usage)
+
+    async def _load_run(self, run_id: str) -> dict[str, Any]:
+        """Return the live run, restoring it from the event stream if needed.
+
+        Used by ``pause``/``cancel`` so they also work from a different
+        runtime instance (for example a control plane after a restart).
+        Unknown runs raise ``run_not_found`` instead of inventing state.
+        """
+        run = self._runs.get(run_id)
+        if run is not None:
+            return run
+        replay = await self._replay_state(run_id)
+        run = replay["run"]
+        self._runs[run_id] = run
+        self._statuses[run_id] = run["status"]
+        return run
+
+    async def _release_sandbox(self, run: dict[str, Any]) -> None:
+        """Kill the run's sandbox process group; never touch the workspace.
+
+        Cancellation is terminal before this runs, so a failed release only
+        means an orphaned process group; it must not make ``cancel`` raise or
+        delete the workspace/volume.
+        """
+        killer = getattr(self.sandbox, "kill_process_group", None)
+        if not callable(killer):
+            return
+        sandbox_id = self._sandbox_id(run)
+        if not sandbox_id:
+            return
+        try:
+            await self._call(killer, sandbox_id, None)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _sandbox_id(run: dict[str, Any]) -> str | None:
+        """Resolve the sandbox id from the task payload or run config."""
+        task = run.get("task") or {}
+        value = task.get("sandbox_id") if isinstance(task, dict) else None
+        if not value and isinstance(task, dict):
+            sandbox = task.get("sandbox")
+            if isinstance(sandbox, dict):
+                value = sandbox.get("sandbox_id") or sandbox.get("id")
+        if not value:
+            config = run.get("config") or {}
+            if isinstance(config, dict):
+                value = config.get("sandbox_id")
+            else:
+                value = getattr(config, "sandbox_id", None)
+        return str(value) if value else None
 
     async def _run_exists(self, run_id: str) -> bool:
         if run_id in self._runs:
