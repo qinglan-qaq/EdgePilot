@@ -40,6 +40,8 @@ _STATUS_BY_CODE = {
     "conflict": 409,
     "interrupt_conflict": 409,
     "trace_not_found": 404,
+    "auth_failed": 401,
+    "conflict_not_found": 404,
     "invalid_argument": 422,
     "invalid_config": 422,
     "trace_corrupt": 500,
@@ -136,8 +138,15 @@ def create_app(
         trace_id = (
             service.trace_id_for(run_id) if isinstance(run_id, str) else None
         )
+        status_code = _status_for(exc.code)
+        if request.url.path.startswith(("/internal/", "/ws/sync/")):
+            # Co-hosted sync gateway: keep the standalone gateway's status
+            # semantics (e.g. *_not_found -> 404, quota_exceeded -> 413).
+            from workspace.sync_server import sync_http_status
+
+            status_code = sync_http_status(exc.code)
         return _error(
-            _status_for(exc.code),
+            status_code,
             exc.code,
             exc.message,
             detail=exc.detail,

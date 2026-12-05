@@ -1,0 +1,16 @@
+FROM python:3.11-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /app
+
+# Build context is the OmniHarness package root (tests/chaos/../..).
+COPY . /app
+RUN pip install -e .
+
+EXPOSE 8100
+
+# The production app serves both the control API and /ws/sync/{workspace_id}
+# in one process; Toxiproxy forwards 8666 -> this port (spec §10.4).
+CMD ["uvicorn", "harness_control.production:create_production_app", "--factory", "--host", "0.0.0.0", "--port", "8100"]

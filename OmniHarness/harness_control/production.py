@@ -12,6 +12,8 @@ Environment:
 - ``HARNESS_TRACE_ROOT``: trace directory root (shared singleton recorder).
 - ``HARNESS_LLM_URL`` / ``HARNESS_LLM_TOKEN``: OpenAI-compatible endpoint.
 - ``HARNESS_CONTROL_TOKEN``: Bearer token for this control plane.
+- ``HARNESS_SYNC_DB``: SQLite path for the co-hosted sync gateway index.
+- ``HARNESS_SYNC_TOKEN``: Bearer token for edge sync (shared with the daemon).
 """
 
 from __future__ import annotations
@@ -31,6 +33,9 @@ from eval.replayer import TrajectoryReplayer
 from runtime.engine import HarnessRuntime
 from runtime.models import HarnessError, LLMResponse
 from runtime.state_store import SQLiteStateStore
+from workspace.engine_client import EngineClient
+from workspace.sync_server import create_sync_router
+from workspace.sync_store import SyncStore
 
 from .app import create_app
 from .service import HarnessControlService
@@ -308,9 +313,26 @@ def create_production_app() -> FastAPI:
             engine_url, engine_token, resolved_root
         ),
     )
-    return create_app(
+    application = create_app(
         service, token=os.environ.get("HARNESS_CONTROL_TOKEN", "")
     )
+
+    # Serve the edge sync WebSocket from the same process as the control API.
+    # Toxiproxy forwards 8666 -> this app's 8100 port, so the edge daemon never
+    # needs a separate gateway deployment (spec §10.4).
+    sync_store = SyncStore(_required_env("HARNESS_SYNC_DB"))
+    sync_router = create_sync_router(
+        store=sync_store,
+        engine=EngineClient(engine_url, engine_token),
+        workspaces_root=os.environ.get("HARNESS_WORKSPACES_ROOT"),
+        token=os.environ.get("HARNESS_SYNC_TOKEN"),
+    )
+    application.include_router(sync_router)
+    application.state.sync_store = sync_store
+    application.state.sync_gateway = sync_router.sync_gateway  # type: ignore[attr-defined]
+    application.state.connections = sync_router.sync_connections  # type: ignore[attr-defined]
+    application.state.sync_token = sync_router.sync_token  # type: ignore[attr-defined]
+    return application
 
 
 def _initial_app() -> FastAPI | None:

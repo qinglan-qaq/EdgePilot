@@ -28,7 +28,7 @@ from typing import Annotated, Any, Protocol
 
 import jsonschema
 import patch_ng
-from fastapi import Depends, FastAPI, Header, Request, WebSocket
+from fastapi import APIRouter, Depends, FastAPI, Header, Request, WebSocket
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -274,6 +274,15 @@ def _status_for(code: str) -> int:
     if code == "internal_error":
         return 500
     return 400
+
+
+def sync_http_status(code: str) -> int:
+    """HTTP status for a sync ``HarnessError`` code.
+
+    The co-hosted control plane delegates sync-prefixed routes to this mapping
+    so a mounted gateway keeps the same status semantics as the standalone app.
+    """
+    return _status_for(code)
 
 
 def _default_workspaces_root() -> str:
@@ -1744,24 +1753,16 @@ class SyncGateway:
         return messages
 
 
-def create_app(
-    store: SyncStore | None = None,
-    engine: WorkspaceEngineClient | None = None,
-    checkpoint_on_sync: bool = False,
-    workspaces_root: str | os.PathLike[str] | None = None,
-    token: str | None = None,
-    allow_insecure: bool | None = None,
-    workspace_quota_bytes: int = DEFAULT_WORKSPACE_QUOTA_BYTES,
-) -> FastAPI:
-    """Build the gateway FastAPI app.
-
-    ``token`` overrides ``HARNESS_SYNC_TOKEN`` for this app instance; the
-    module-level ``app`` reads the environment so production and E2E can inject
-    a real SQLite store and a real engine client via ``HARNESS_SYNC_DB`` /
-    ``HARNESS_ENGINE_URL``.  Missing sync auth fails closed unless
-    ``HARNESS_ALLOW_INSECURE=1`` (or ``allow_insecure=True``) explicitly opts
-    into an unauthenticated development gateway.
-    """
+def _build_sync_gateway(
+    store: SyncStore | None,
+    engine: WorkspaceEngineClient | None,
+    checkpoint_on_sync: bool,
+    workspaces_root: str | os.PathLike[str] | None,
+    token: str | None,
+    allow_insecure: bool | None,
+    workspace_quota_bytes: int,
+) -> tuple[SyncStore, str, SyncGateway, ConnectionManager]:
+    """Resolve auth/store configuration and build the gateway state."""
     sync_store = store if store is not None else SyncStore(":memory:")
     expected_token = _sync_token() if token is None else token
     if allow_insecure is None:
@@ -1780,74 +1781,40 @@ def create_app(
     )
     connections = ConnectionManager()
     gateway.connections = connections
+    return sync_store, expected_token, gateway, connections
 
-    application = FastAPI(title="OmniHarness sync gateway", version="0.1.0")
-    application.state.sync_store = sync_store
-    application.state.sync_gateway = gateway
-    application.state.connections = connections
-    application.state.sync_token = expected_token
 
-    @application.exception_handler(HarnessError)
-    async def harness_error_handler(
-        request: Request, exc: HarnessError
-    ) -> JSONResponse:
-        return JSONResponse(
-            status_code=_status_for(exc.code), content=_error_body(exc, request)
-        )
+def create_sync_router(
+    store: SyncStore | None = None,
+    engine: WorkspaceEngineClient | None = None,
+    checkpoint_on_sync: bool = False,
+    workspaces_root: str | os.PathLike[str] | None = None,
+    token: str | None = None,
+    allow_insecure: bool | None = None,
+    workspace_quota_bytes: int = DEFAULT_WORKSPACE_QUOTA_BYTES,
+) -> APIRouter:
+    """Build the sync gateway routes for mounting into another FastAPI app.
 
-    @application.exception_handler(RequestValidationError)
-    async def validation_error_handler(
-        request: Request, exc: RequestValidationError
-    ) -> JSONResponse:
-        return JSONResponse(
-            status_code=422,
-            content={
-                "code": "invalid_argument",
-                "message": "request validation failed",
-                "detail": {"errors": jsonable_encoder(exc.errors())},
-                "trace_id": request.headers.get("X-Request-Id", ""),
-            },
-        )
+    The returned router owns no ``/health`` route, so a control-plane app can
+    keep its own healthcheck while serving ``/ws/sync/{workspace_id}`` in the
+    same process.  The store, gateway, connection manager and resolved token
+    are attached to the router for the caller to publish as app state.
 
-    @application.exception_handler(StarletteHTTPException)
-    async def http_error_handler(
-        request: Request, exc: StarletteHTTPException
-    ) -> JSONResponse:
-        detail = exc.detail
-        if isinstance(detail, dict):
-            code = str(detail.get("code") or "http_error")
-            message = str(detail.get("message") or detail.get("detail") or detail)
-        else:
-            code = "http_error"
-            message = str(detail)
-        return JSONResponse(
-            status_code=exc.status_code,
-            content={
-                "code": code,
-                "message": message,
-                "detail": {},
-                "trace_id": request.headers.get("X-Request-Id", ""),
-            },
-        )
-
-    @application.exception_handler(Exception)
-    async def unhandled_exception_handler(
-        request: Request, exc: Exception
-    ) -> JSONResponse:
-        logger.exception("unhandled sync gateway error")
-        return JSONResponse(
-            status_code=500,
-            content={
-                "code": "internal_error",
-                "message": "internal server error",
-                "detail": None,
-                "trace_id": request.headers.get("X-Request-Id", ""),
-            },
-        )
-
-    @application.get("/health")
-    def health() -> dict[str, str]:
-        return {"status": "ok"}
+    Auth semantics match :func:`create_app`: ``token`` overrides
+    ``HARNESS_SYNC_TOKEN`` and a missing token fails closed unless
+    ``HARNESS_ALLOW_INSECURE=1`` (or ``allow_insecure=True``) explicitly opts
+    into an unauthenticated development gateway.
+    """
+    sync_store, expected_token, gateway, connections = _build_sync_gateway(
+        store,
+        engine,
+        checkpoint_on_sync,
+        workspaces_root,
+        token,
+        allow_insecure,
+        workspace_quota_bytes,
+    )
+    router = APIRouter()
 
     def require_app_bearer(
         authorization: Annotated[str | None, Header(alias="Authorization")] = None,
@@ -1855,7 +1822,7 @@ def create_app(
         if not _authorized(authorization, expected_token=expected_token):
             raise HarnessError("auth_failed", "invalid or missing bearer token")
 
-    @application.post(
+    @router.post(
         "/internal/notify_cloud_change",
         dependencies=[Depends(require_app_bearer)],
     )
@@ -1865,14 +1832,14 @@ def create_app(
         )
         return {"notified": notified}
 
-    @application.get(
+    @router.get(
         "/internal/conflicts/{workspace_id}",
         dependencies=[Depends(require_app_bearer)],
     )
     def list_conflicts(workspace_id: str) -> dict[str, list[dict[str, Any]]]:
         return {"conflicts": sync_store.list_conflicts(workspace_id)}
 
-    @application.post(
+    @router.post(
         "/internal/conflicts/{workspace_id}/{event_id}/resolve",
         dependencies=[Depends(require_app_bearer)],
     )
@@ -1885,7 +1852,7 @@ def create_app(
             )
         return {"resolved": True, "event_id": event_id}
 
-    @application.websocket("/ws/sync/{workspace_id}")
+    @router.websocket("/ws/sync/{workspace_id}")
     async def sync_websocket(websocket: WebSocket, workspace_id: str) -> None:
         if not _authorized(
             websocket.headers.get("authorization"),
@@ -1980,6 +1947,115 @@ def create_app(
         finally:
             await connections.disconnect(workspace_id, connection)
 
+    # The caller publishes these as app state; keeping them on the router lets
+    # both create_app and the production control plane share one construction
+    # path without exposing a second public entrypoint.
+    router.sync_store = sync_store  # type: ignore[attr-defined]
+    router.sync_gateway = gateway  # type: ignore[attr-defined]
+    router.sync_connections = connections  # type: ignore[attr-defined]
+    router.sync_token = expected_token  # type: ignore[attr-defined]
+    return router
+
+
+def create_app(
+    store: SyncStore | None = None,
+    engine: WorkspaceEngineClient | None = None,
+    checkpoint_on_sync: bool = False,
+    workspaces_root: str | os.PathLike[str] | None = None,
+    token: str | None = None,
+    allow_insecure: bool | None = None,
+    workspace_quota_bytes: int = DEFAULT_WORKSPACE_QUOTA_BYTES,
+) -> FastAPI:
+    """Build the standalone gateway FastAPI app.
+
+    ``token`` overrides ``HARNESS_SYNC_TOKEN`` for this app instance; the
+    module-level ``app`` reads the environment so production and E2E can inject
+    a real SQLite store and a real engine client via ``HARNESS_SYNC_DB`` /
+    ``HARNESS_ENGINE_URL``.  Missing sync auth fails closed unless
+    ``HARNESS_ALLOW_INSECURE=1`` (or ``allow_insecure=True``) explicitly opts
+    into an unauthenticated development gateway.
+    """
+    router = create_sync_router(
+        store=store,
+        engine=engine,
+        checkpoint_on_sync=checkpoint_on_sync,
+        workspaces_root=workspaces_root,
+        token=token,
+        allow_insecure=allow_insecure,
+        workspace_quota_bytes=workspace_quota_bytes,
+    )
+    sync_store = router.sync_store  # type: ignore[attr-defined]
+    expected_token = router.sync_token  # type: ignore[attr-defined]
+
+    application = FastAPI(title="OmniHarness sync gateway", version="0.1.0")
+    application.state.sync_store = sync_store
+    application.state.sync_gateway = router.sync_gateway  # type: ignore[attr-defined]
+    application.state.connections = router.sync_connections  # type: ignore[attr-defined]
+    application.state.sync_token = expected_token
+
+    @application.exception_handler(HarnessError)
+    async def harness_error_handler(
+        request: Request, exc: HarnessError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=_status_for(exc.code), content=_error_body(exc, request)
+        )
+
+    @application.exception_handler(RequestValidationError)
+    async def validation_error_handler(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "code": "invalid_argument",
+                "message": "request validation failed",
+                "detail": {"errors": jsonable_encoder(exc.errors())},
+                "trace_id": request.headers.get("X-Request-Id", ""),
+            },
+        )
+
+    @application.exception_handler(StarletteHTTPException)
+    async def http_error_handler(
+        request: Request, exc: StarletteHTTPException
+    ) -> JSONResponse:
+        detail = exc.detail
+        if isinstance(detail, dict):
+            code = str(detail.get("code") or "http_error")
+            message = str(detail.get("message") or detail.get("detail") or detail)
+        else:
+            code = "http_error"
+            message = str(detail)
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "code": code,
+                "message": message,
+                "detail": {},
+                "trace_id": request.headers.get("X-Request-Id", ""),
+            },
+        )
+
+    @application.exception_handler(Exception)
+    async def unhandled_exception_handler(
+        request: Request, exc: Exception
+    ) -> JSONResponse:
+        logger.exception("unhandled sync gateway error")
+        return JSONResponse(
+            status_code=500,
+            content={
+                "code": "internal_error",
+                "message": "internal server error",
+                "detail": None,
+                "trace_id": request.headers.get("X-Request-Id", ""),
+            },
+        )
+
+    @application.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    application.include_router(router)
     return application
 
 

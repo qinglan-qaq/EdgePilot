@@ -1,0 +1,152 @@
+name: omniharness-showcase
+
+services:
+  # One-shot build of the sandbox image used by scenarios 3 and 4.  Tagging it
+  # in this compose project makes it local to the daemon the engine talks to.
+  sandbox-image:
+    build:
+      context: ../..
+      dockerfile: workspace/Dockerfile.workspace
+    image: omniharness/workspace:local
+    entrypoint: ["true"]
+    restart: "no"
+
+  workspace-engine:
+    build:
+      context: ../..
+      dockerfile: workspace/Dockerfile.engine
+    environment:
+      HARNESS_WORKSPACES_ROOT: /data/workspaces
+      HARNESS_META_ROOT: /data/harness_meta
+      HARNESS_WORKSPACE_ROOT: /data/workspaces
+      HARNESS_ENGINE_TOKEN: ${HARNESS_ENGINE_TOKEN:-dev-token}
+      DOCKER_HOST: tcp://docker-proxy:2375
+    volumes:
+      - workspace_data:/data/workspaces
+      - harness_meta:/data/harness_meta
+    ports: ["8101:8101"]
+    depends_on:
+      docker-proxy:
+        condition: service_started
+      sandbox-image:
+        condition: service_completed_successfully
+
+  docker-proxy:
+    image: tecnativa/docker-socket-proxy:0.2
+    environment:
+      CONTAINERS: "1"
+      EXEC: "1"
+      IMAGES: "1"
+      INFO: "1"
+      NETWORKS: "1"
+      VERSION: "1"
+      VOLUMES: "1"
+      POST: "1"
+      DELETE: "1"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    ports: ["2375:2375"]
+
+  harness-control:
+    build:
+      context: ../..
+      dockerfile: tests/chaos/Dockerfile.control
+    environment:
+      HARNESS_ENGINE_URL: http://workspace-engine:8101
+      HARNESS_ENGINE_TOKEN: ${HARNESS_ENGINE_TOKEN:-dev-token}
+      HARNESS_LLM_URL: http://mock-llm:8102
+      HARNESS_STATE_DB: /data/state/harness.db
+      HARNESS_TRACE_ROOT: /data/artifacts/traces
+      # The control API is authenticated; e2e sends this bearer token.
+      HARNESS_CONTROL_TOKEN: ${HARNESS_CONTROL_TOKEN:-dev-control-token}
+      # Co-hosted sync gateway: same process as the control API (spec §10.4).
+      HARNESS_SYNC_DB: /data/state/sync.db
+      HARNESS_SYNC_TOKEN: ${HARNESS_SYNC_TOKEN:-dev-sync-token}
+      HARNESS_WORKSPACES_ROOT: /data/workspaces
+    volumes:
+      - state_data:/data/state
+      # Read-only: workspace-engine is the only writer of workspace_data.
+      - workspace_data:/data/workspaces:ro
+      - ./artifacts:/data/artifacts
+    ports: ["8100:8100"]
+    depends_on: [workspace-engine, mock-llm]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8100/health')"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  edge-daemon:
+    build:
+      context: ../..
+      dockerfile: cmd/edge-daemon/Dockerfile
+    command:
+      - --workspace-id=demo-ws
+      - --local-dir=/data/local
+      - --cloud-ws-url=ws://toxiproxy:8666/ws/sync/demo-ws
+      - --db=/data/edge/.harness_sync.db
+      - --debounce-ms=200
+    environment:
+      # Must match harness-control's HARNESS_SYNC_TOKEN exactly.
+      HARNESS_SYNC_TOKEN: ${HARNESS_SYNC_TOKEN:-dev-sync-token}
+    volumes:
+      - local_data:/data/local
+      - edge_db:/data/edge
+    depends_on:
+      toxiproxy-init:
+        condition: service_completed_successfully
+
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.9.0
+    ports: ["8474:8474", "8666:8666"]
+
+  # One-shot bootstrap: creates the sync proxy before the daemon ever dials
+  # 8666, removing the cold-start race (spec §10.4).
+  toxiproxy-init:
+    image: curlimages/curl:8.10.1
+    depends_on:
+      toxiproxy:
+        condition: service_started
+      harness-control:
+        condition: service_healthy
+    volumes:
+      - ./toxiproxy-init.sh:/init.sh:ro
+    entrypoint: ["/bin/sh", "/init.sh"]
+    restart: "no"
+
+  mock-llm:
+    build:
+      context: ../..
+      dockerfile: tests/chaos/Dockerfile.mockllm
+    ports: ["8102:8102"]
+
+  # Opt-in egress allowlist proxy: `docker compose --profile egress up`.
+  egress-proxy:
+    profiles: ["egress"]
+    image: vimagick/tinyproxy:1.11.2
+    volumes:
+      - ./tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
+    ports: ["8888:8888"]
+
+  # Opt-in UI profile.  The OmniHarness tree has no web/Dockerfile, so this
+  # service points at an existing repository Dockerfile to keep the compose
+  # contract loadable; the UI itself is served by the sibling web/ project.
+  web:
+    profiles: ["web"]
+    build:
+      context: ../../..
+      dockerfile: docker/api.Dockerfile
+    ports: ["5173:5173"]
+    environment:
+      VITE_API_BASE: http://127.0.0.1:8100
+
+volumes:
+  # Fixed physical volume name: workspace-engine references workspace_data
+  # directly when it creates sandboxes, and snapshots depend on the same name.
+  workspace_data:
+    name: workspace_data
+  # Engine-private Git metadata; never mounted into a sandbox.
+  harness_meta:
+  state_data:
+  local_data:
+  edge_db:

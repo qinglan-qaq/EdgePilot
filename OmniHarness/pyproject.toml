@@ -7,6 +7,7 @@ dependencies = [
   "docker>=7.1,<8",
   "fastapi>=0.110",
   "uvicorn[standard]>=0.29",
+  "httpx>=0.27",
   "prometheus-client>=0.20",
   "patch-ng>=1.18",
   "filelock>=3.13",
