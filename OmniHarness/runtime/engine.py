@@ -112,6 +112,47 @@ def _estimate_tokens(messages: list[dict]) -> int:
     return max(1, len(payload) // 4)
 
 
+def _usage_tokens(usage: dict | None) -> int:
+    usage = usage or {}
+    total = usage.get("total_tokens")
+    if total is None:
+        total = int(usage.get("input_tokens") or 0) + int(
+            usage.get("output_tokens") or 0
+        )
+    return int(total or 0)
+
+
+def _assistant_message(payload: dict) -> dict:
+    return {
+        "role": "assistant",
+        "content": payload.get("content"),
+        "tool_calls": [
+            {
+                "id": call.get("id"),
+                "type": "function",
+                "function": {
+                    "name": call.get("name"),
+                    "arguments": _canonical_json(call.get("arguments") or {}),
+                },
+            }
+            for call in (payload.get("tool_calls") or [])
+            if isinstance(call, dict)
+        ],
+    }
+
+
+def _parse_datetime(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
 def _get(value: object, name: str, default: Any = None) -> Any:
     if isinstance(value, dict):
         return value.get(name, default)
@@ -227,116 +268,170 @@ class HarnessRuntime:
                     "task": task_payload,
                     "config": run["config"],
                     "status": RunState.INIT.value,
+                    # Recovery metadata: a resumed terminal run returns the
+                    # same trace identity and start time without needing a
+                    # second result table.
+                    "trace_id": trace_id,
+                    "started_at": started.isoformat(),
                 },
             )
             await self._transition(run_id, RunState.PLANNING)
+            return await self._continue(run_id, trace_id, started)
+        except Exception as exc:  # keep the run result machine-readable
+            return await self._fail(run_id, trace_id, started, exc)
 
-            tool_specs = await self._load_tool_specs()
-            for step_index in range(cfg.max_steps):
-                run["step"] = step_index
-                messages = run["messages"]
-                await self._compact_context(run_id, messages)
-                await self._check_llm(run_id, messages)
+    async def resume(
+        self, run_id: str, human_input: str | None = None
+    ) -> RunResult:
+        """Rebuild ``run_id`` from its snapshot/event stream and continue it.
 
-                llm_step_id = f"{run_id}:plan-{step_index}"
-                await self._append(
+        The latest snapshot is restored and only events after its ``seq`` are
+        replayed.  A missing or non-contiguous event sequence is corruption:
+        the runtime refuses to guess which side effects already happened.
+        Settled tool results are never executed again.  Terminal runs return
+        their persisted result without calling the LLM or any tool.
+        """
+        replay = await self._replay_state(run_id)
+        run = replay["run"]
+        self._runs[run_id] = run
+        self._statuses[run_id] = run["status"]
+
+        if run["status"] in _TERMINAL_STATES:
+            return self._replay_result(run, replay)
+
+        trace_id = replay["trace_id"]
+        started = replay["started_at"]
+        try:
+            if run["status"] == RunState.INTERRUPTED:
+                # Task 4 owns pause semantics; Task 3 only has to tolerate the
+                # PAUSE event and return to the recorded previous state.
+                previous = replay["previous_state"] or RunState.PLANNING
+                if previous == RunState.INIT:
+                    previous = RunState.PLANNING
+                await self._transition(run_id, previous)
+            return await self._continue(
+                run_id,
+                trace_id,
+                started,
+                start_step=replay["next_step"],
+                human_input=human_input,
+                completed_results=replay["completed_results"],
+            )
+        except Exception as exc:  # keep the run result machine-readable
+            return await self._fail(run_id, trace_id, started, exc)
+
+    async def _continue(
+        self,
+        run_id: str,
+        trace_id: str,
+        started: datetime,
+        *,
+        start_step: int = 0,
+        human_input: str | None = None,
+        completed_results: dict[str, dict] | None = None,
+    ) -> RunResult:
+        """Run the five-step loop from the current in-memory state.
+
+        ``start`` starts at step zero; ``resume`` starts after the last fully
+        planned step and passes the already-settled tool results so a repeated
+        step id is recorded as replayed instead of executed again.
+        """
+        run = self._runs[run_id]
+        cfg = RuntimeConfig.model_validate(run["config"])
+        completed = dict(completed_results or {})
+
+        if human_input is not None:
+            run["messages"].append(
+                {"role": "user", "content": str(human_input)}
+            )
+
+        await self._ensure_planning(run_id)
+        tool_specs = await self._load_tool_specs()
+        for step_index in range(int(start_step), cfg.max_steps):
+            run["step"] = step_index
+            messages = run["messages"]
+            await self._compact_context(run_id, messages)
+            await self._check_llm(run_id, messages)
+
+            llm_step_id = f"{run_id}:plan-{step_index}"
+            await self._append(
+                run_id,
+                "LLM_REQUEST",
+                {"step_id": llm_step_id, "message_count": len(messages)},
+            )
+            async with self._span(
+                trace_id,
+                "llm",
+                llm_step_id,
+                input={
+                    "run_id": run_id,
+                    "step_id": llm_step_id,
+                    "message_count": len(messages),
+                },
+            ):
+                response = await self._call(
+                    self.llm.complete,
+                    messages,
+                    tool_specs,
+                    run_id=run_id,
+                    step_id=llm_step_id,
+                )
+            await self._record_llm_response(run_id, run, llm_step_id, response)
+
+            if not response.tool_calls:
+                output = response.content
+                await self._transition(run_id, RunState.COMPLETED)
+                await self._finish(
                     run_id,
-                    "LLM_REQUEST",
-                    {"step_id": llm_step_id, "message_count": len(messages)},
+                    RunState.COMPLETED,
+                    final_output=output,
                 )
-                async with self._span(
+                return self._result(
+                    run_id,
                     trace_id,
-                    "llm",
-                    llm_step_id,
-                    input={
-                        "run_id": run_id,
-                        "step_id": llm_step_id,
-                        "message_count": len(messages),
-                    },
-                ):
-                    response = await self._call(
-                        self.llm.complete,
-                        messages,
-                        tool_specs,
-                        run_id=run_id,
-                        step_id=llm_step_id,
-                    )
-                await self._record_llm_response(run_id, run, llm_step_id, response)
-
-                if not response.tool_calls:
-                    output = response.content
-                    await self._transition(run_id, RunState.COMPLETED)
-                    await self._finish(
-                        run_id,
-                        RunState.COMPLETED,
-                        final_output=output,
-                    )
-                    return self._result(
-                        run_id,
-                        trace_id,
-                        RunState.COMPLETED,
-                        started,
-                        final_output=output,
-                    )
-
-                calls = self._normalise_tool_calls(run_id, run, response.tool_calls)
-                run["messages"].append(
-                    {
-                        "role": "assistant",
-                        "content": response.content,
-                        "tool_calls": [
-                            {
-                                "id": call["id"],
-                                "type": "function",
-                                "function": {
-                                    "name": call["name"],
-                                    "arguments": _canonical_json(call["arguments"]),
-                                },
-                            }
-                            for call in calls
-                        ],
-                    }
+                    RunState.COMPLETED,
+                    started,
+                    final_output=output,
                 )
 
-                for index, call in enumerate(calls):
-                    if index > 0:
-                        # OBSERVING -> PLANNING -> EXECUTING_TOOL is the legal
-                        # path for a second call in the same LLM response.
-                        await self._transition(run_id, RunState.PLANNING)
-                    await self._transition(run_id, RunState.EXECUTING_TOOL)
-                    await self._check_tool(run_id, call)
-                    await self._checkpoint_if_needed(
-                        run_id, run, call, tool_specs
-                    )
-                    await self._append(
-                        run_id,
-                        "TOOL_REQUEST",
+            calls = self._normalise_tool_calls(
+                run_id, run, response.tool_calls, completed
+            )
+            run["messages"].append(
+                {
+                    "role": "assistant",
+                    "content": response.content,
+                    "tool_calls": [
                         {
-                            "step_id": call["id"],
-                            "name": call["name"],
-                            "arguments": call["arguments"],
-                        },
-                    )
-                    async with self._span(
-                        trace_id,
-                        "tool",
-                        call["name"],
-                        input={
-                            "run_id": run_id,
-                            "step_id": call["id"],
-                            "tool": call["name"],
-                            "arguments": call["arguments"],
-                        },
-                    ):
-                        result = await self._execute_tool(
-                            run_id, trace_id, call, tool_specs
-                        )
-                    run["tool_calls"] += 1
+                            "id": call["id"],
+                            "type": "function",
+                            "function": {
+                                "name": call["name"],
+                                "arguments": _canonical_json(call["arguments"]),
+                            },
+                        }
+                        for call in calls
+                    ],
+                }
+            )
+
+            for index, call in enumerate(calls):
+                if index > 0:
+                    # OBSERVING -> PLANNING -> EXECUTING_TOOL is the legal
+                    # path for a second call in the same LLM response.
+                    await self._transition(run_id, RunState.PLANNING)
+                await self._transition(run_id, RunState.EXECUTING_TOOL)
+
+                if call.get("replayed"):
+                    # The step id already has a settled TOOL_RESULT.  Do not
+                    # re-run the side effect or emit a second TOOL_REQUEST;
+                    # record the replay explicitly instead.
+                    prior = completed.get(call["id"]) or {}
                     run["messages"].append(
                         {
                             "role": "tool",
                             "tool_call_id": call["id"],
-                            "content": self._tool_content(result),
+                            "content": self._tool_content_from_payload(prior),
                         }
                     )
                     await self._append(
@@ -345,31 +440,101 @@ class HarnessRuntime:
                         {
                             "step_id": call["id"],
                             "name": call["name"],
-                            "ok": bool(_get(result, "ok", False)),
-                            "result": _get(result, "data"),
-                            "error_code": _get(result, "error_code"),
+                            "ok": bool(prior.get("ok", True)),
+                            "result": prior.get("result"),
+                            "error_code": prior.get("error_code"),
+                            "replayed": True,
+                            "stale": False,
                         },
                     )
                     await self._transition(run_id, RunState.OBSERVING)
+                    continue
 
-                if calls:
-                    await self._transition(run_id, RunState.PLANNING)
+                await self._check_tool(run_id, call)
+                await self._checkpoint_if_needed(run_id, run, call, tool_specs)
+                await self._append(
+                    run_id,
+                    "TOOL_REQUEST",
+                    {
+                        "step_id": call["id"],
+                        "name": call["name"],
+                        "arguments": call["arguments"],
+                    },
+                )
+                async with self._span(
+                    trace_id,
+                    "tool",
+                    call["name"],
+                    input={
+                        "run_id": run_id,
+                        "step_id": call["id"],
+                        "tool": call["name"],
+                        "arguments": call["arguments"],
+                    },
+                ):
+                    result = await self._execute_tool(
+                        run_id, trace_id, call, tool_specs
+                    )
+                run["tool_calls"] += 1
+                run["messages"].append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "content": self._tool_content(result),
+                    }
+                )
+                await self._append(
+                    run_id,
+                    "TOOL_RESULT",
+                    {
+                        "step_id": call["id"],
+                        "name": call["name"],
+                        "ok": bool(_get(result, "ok", False)),
+                        "result": _get(result, "data"),
+                        "error_code": _get(result, "error_code"),
+                    },
+                )
+                await self._transition(run_id, RunState.OBSERVING)
 
-            await self._transition(run_id, RunState.FAILED)
-            await self._finish(
-                run_id,
-                RunState.FAILED,
-                error_code="max_steps",
-            )
-            return self._result(
-                run_id,
-                trace_id,
-                RunState.FAILED,
-                started,
-                error_code="max_steps",
-            )
-        except Exception as exc:  # keep the run result machine-readable
-            return await self._fail(run_id, trace_id, started, exc)
+            if calls:
+                await self._transition(run_id, RunState.PLANNING)
+
+        await self._transition(run_id, RunState.FAILED)
+        await self._finish(
+            run_id,
+            RunState.FAILED,
+            error_code="max_steps",
+        )
+        return self._result(
+            run_id,
+            trace_id,
+            RunState.FAILED,
+            started,
+            error_code="max_steps",
+        )
+
+    async def _ensure_planning(self, run_id: str) -> None:
+        """Move a restored run to PLANNING using only legal transitions."""
+        status = self._runs[run_id]["status"]
+        if status == RunState.PLANNING:
+            return
+        if status in (RunState.INIT, RunState.OBSERVING, RunState.WAITING_APPROVAL):
+            await self._transition(run_id, RunState.PLANNING)
+            return
+        if status == RunState.EXECUTING_TOOL:
+            # A crash can leave the tool result already settled while the
+            # transition was not written yet.
+            await self._transition(run_id, RunState.OBSERVING)
+            await self._transition(run_id, RunState.PLANNING)
+            return
+        if status == RunState.INTERRUPTED:
+            await self._transition(run_id, RunState.PLANNING)
+            return
+        raise HarnessError(
+            "resume_from_invalid_state",
+            f"cannot resume from {status.value}",
+            detail={"status": status.value},
+        )
 
     # -- events and snapshots ---------------------------------------------
 
@@ -413,7 +578,7 @@ class HarnessRuntime:
         status: RunState = run["status"]
         commit = run.get("workspace_commit")
         head = getattr(self.workspace, "current_head", None)
-        if callable(head):
+        if callable(head) and not run.get("workspace_commit_restored"):
             try:
                 value = await self._call(head)
                 if isinstance(value, str) and value:
@@ -473,6 +638,230 @@ class HarnessRuntime:
             elif event_type == "RUN_FINISHED":
                 status = _coerce_state(payload.get("status")) or status
         return status
+
+    async def _replay_state(self, run_id: str) -> dict[str, Any]:
+        """Restore the latest snapshot and replay only its event tail.
+
+        The event stream must be contiguous from seq 1 and the snapshot seq
+        must name an existing event.  Otherwise recovery would have to guess
+        whether a tool side effect happened, so it raises
+        ``state_store_corrupt`` instead.
+        """
+        events = await self._call(self.store.load_events, run_id)
+        if not events:
+            raise HarnessError(
+                "run_not_found", f"run {run_id} has no events"
+            )
+
+        seqs = [int(event["seq"]) for event in events]
+        if seqs != list(range(1, len(seqs) + 1)):
+            raise HarnessError(
+                "state_store_corrupt",
+                f"run {run_id} event stream is not contiguous from seq 1",
+                detail={"seqs": seqs},
+            )
+
+        snapshot = await self._call(self.store.load_latest_snapshot, run_id)
+        snapshot_seq = 0
+        if isinstance(snapshot, dict):
+            snapshot_seq = int(snapshot.get("snapshot_seq") or 0)
+            if snapshot_seq > 0 and snapshot_seq not in seqs:
+                raise HarnessError(
+                    "state_store_corrupt",
+                    f"snapshot seq {snapshot_seq} has no matching event",
+                    detail={"snapshot_seq": snapshot_seq, "last_seq": seqs[-1]},
+                )
+        tail = [event for event in events if int(event["seq"]) > snapshot_seq]
+        if tail and int(tail[0]["seq"]) != snapshot_seq + 1:
+            raise HarnessError(
+                "state_store_corrupt",
+                "event tail does not start at snapshot_seq + 1",
+                detail={
+                    "snapshot_seq": snapshot_seq,
+                    "next_seq": int(tail[0]["seq"]),
+                },
+            )
+
+        created_event = next(
+            (event for event in events if event["type"] == "RUN_CREATED"), None
+        )
+        created = (created_event or {}).get("payload") or {}
+
+        if isinstance(snapshot, dict):
+            status = (
+                _coerce_state(snapshot.get("state") or snapshot.get("status"))
+                or RunState.INIT
+            )
+            messages = _json_safe(snapshot.get("messages") or [])
+            tool_calls = int(snapshot.get("tool_calls") or 0)
+            total_tokens = int(snapshot.get("tokens") or 0)
+            config = _json_safe(
+                snapshot.get("config") or created.get("config") or {}
+            )
+            task = _json_safe(snapshot.get("task") or created.get("task") or {})
+            step = int(snapshot.get("step") or 0)
+            workspace_id = snapshot.get("workspace_id")
+            workspace_commit = snapshot.get("workspace_commit")
+            used_step_ids = {
+                str(value)
+                for value in (snapshot.get("step_ids") or [])
+                if isinstance(value, str) and value
+            }
+        else:
+            status = _coerce_state(created.get("status")) or RunState.INIT
+            task = _json_safe(created.get("task") or {})
+            config = _json_safe(created.get("config") or {})
+            messages = [{"role": "user", "content": task.get("goal", "")}]
+            tool_calls = 0
+            total_tokens = 0
+            step = 0
+            workspace_id = None
+            workspace_commit = None
+            used_step_ids = set()
+
+        cfg = RuntimeConfig.model_validate(config)
+        if not workspace_id:
+            workspace_id = self._resolve_workspace_id(task, cfg, run_id)
+
+        # Seed ids from the whole stream (not only the tail): snapshot step_ids
+        # may already cover everything before snapshot_seq.
+        completed_results: dict[str, dict] = {}
+        previous_state: RunState | None = None
+        for event in events:
+            event_type = event["type"]
+            payload = event.get("payload") or {}
+            if event_type in {"TOOL_REQUEST", "TOOL_RESULT"}:
+                step_id = payload.get("step_id")
+                if isinstance(step_id, str) and step_id:
+                    used_step_ids.add(step_id)
+            if event_type == "TOOL_RESULT":
+                step_id = payload.get("step_id")
+                if isinstance(step_id, str) and step_id:
+                    completed_results[step_id] = payload
+            elif event_type == "CHECKPOINT_CREATED":
+                commit = payload.get("workspace_commit")
+                if isinstance(commit, str) and commit:
+                    workspace_commit = commit
+            elif event_type == "PAUSE":
+                previous = _coerce_state(payload.get("previous_state"))
+                if previous is not None:
+                    previous_state = previous
+
+        finished = False
+        finish_payload: dict | None = None
+        last_final_output: str | None = None
+
+        for event in tail:
+            event_type = event["type"]
+            payload = event.get("payload") or {}
+            if event_type == "STATE_CHANGED":
+                target = _coerce_state(payload.get("to"))
+                if target is not None:
+                    status = target
+            elif event_type == "PAUSE":
+                status = RunState.INTERRUPTED
+                previous = _coerce_state(payload.get("previous_state"))
+                if previous is not None:
+                    previous_state = previous
+            elif event_type == "CANCEL":
+                status = RunState.FAILED
+                finished = True
+                finish_payload = {
+                    "status": RunState.FAILED.value,
+                    "error_code": payload.get("reason") or "cancelled",
+                }
+            elif event_type == "RUN_FINISHED":
+                target = _coerce_state(payload.get("status"))
+                if target is not None:
+                    status = target
+                finished = True
+                finish_payload = payload
+            elif event_type == "LLM_RESPONSE":
+                total_tokens += _usage_tokens(payload.get("usage"))
+                if payload.get("tool_calls"):
+                    messages.append(_assistant_message(payload))
+                elif payload.get("content") is not None:
+                    last_final_output = payload.get("content")
+            elif event_type == "TOOL_RESULT":
+                step_id = payload.get("step_id")
+                if step_id and not payload.get("replayed") and not payload.get(
+                    "stale"
+                ):
+                    tool_calls += 1
+                if step_id:
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": step_id,
+                            "content": self._tool_content_from_payload(payload),
+                        }
+                    )
+
+        if finish_payload is None:
+            for event in reversed(events):
+                if event["type"] == "RUN_FINISHED":
+                    finish_payload = event.get("payload") or {}
+                    break
+                if event["type"] == "CANCEL":
+                    finish_payload = {
+                        "status": RunState.FAILED.value,
+                        "error_code": (event.get("payload") or {}).get("reason")
+                        or "cancelled",
+                    }
+                    break
+
+        next_step = sum(1 for event in events if event["type"] == "LLM_RESPONSE")
+        started = _parse_datetime(created.get("started_at")) or _utc_now()
+        run: dict[str, Any] = {
+            "status": status,
+            "messages": messages,
+            "tool_calls": tool_calls,
+            "total_tokens": total_tokens,
+            "config": config,
+            "task": task,
+            "step": max(int(next_step) - 1, 0),
+            "workspace_id": workspace_id,
+            "workspace_commit": workspace_commit,
+            "used_step_ids": used_step_ids,
+            "last_seq": seqs[-1],
+            "finished": finished,
+            # A restored HEAD is the authoritative recovery point until a new
+            # checkpoint supersedes it.
+            "workspace_commit_restored": workspace_commit is not None,
+        }
+        return {
+            "run_id": run_id,
+            "run": run,
+            "next_step": int(next_step),
+            "completed_results": completed_results,
+            "previous_state": previous_state,
+            "finish_payload": finish_payload,
+            "last_final_output": last_final_output,
+            "trace_id": created.get("trace_id") or uuid.uuid4().hex,
+            "started_at": started,
+        }
+
+    def _replay_result(
+        self, run: dict[str, Any], replay: dict[str, Any]
+    ) -> RunResult:
+        """Return a terminal run's persisted result without executing anything."""
+        payload = replay.get("finish_payload") or {}
+        status: RunState = run["status"]
+        final_output = payload.get("final_output")
+        if final_output is None and status == RunState.COMPLETED:
+            final_output = replay.get("last_final_output")
+        error_code = payload.get("error_code")
+        return RunResult(
+            run_id=replay["run_id"],
+            trace_id=replay["trace_id"],
+            status=status,
+            final_output=final_output,
+            error_code=error_code,
+            tool_calls=int(run["tool_calls"]),
+            total_tokens=int(run["total_tokens"]),
+            started_at=replay["started_at"],
+            finished_at=_utc_now(),
+        )
 
     # -- optional seams ----------------------------------------------------
 
@@ -551,6 +940,7 @@ class HarnessRuntime:
         commit = _get(value, "commit_hash") or _get(value, "commit")
         if isinstance(commit, str) and commit:
             run["workspace_commit"] = commit
+            run["workspace_commit_restored"] = False
         await self._append(
             run_id,
             "CHECKPOINT_CREATED",
@@ -674,11 +1064,15 @@ class HarnessRuntime:
 
     @staticmethod
     def _normalise_tool_calls(
-        run_id: str, run: dict[str, Any], tool_calls: list[dict]
+        run_id: str,
+        run: dict[str, Any],
+        tool_calls: list[dict],
+        completed_results: dict[str, dict] | None = None,
     ) -> list[dict]:
         calls: list[dict] = []
         base = int(run.get("tool_calls", 0))
         used: set[str] = run.setdefault("used_step_ids", set())
+        completed = completed_results or {}
         for index, call in enumerate(tool_calls):
             if not isinstance(call, dict):
                 raise HarnessError("invalid_tool_call", "tool call is not an object")
@@ -701,6 +1095,20 @@ class HarnessRuntime:
             if not isinstance(candidate, str) or not candidate:
                 candidate = f"{run_id}:{base + index + 1}"
             step_id = candidate
+            if step_id in completed:
+                # A resumed LLM may re-issue a step whose result is already in
+                # the event stream.  Keep the id so the loop can record a
+                # replay instead of executing the side effect again.
+                calls.append(
+                    {
+                        "id": step_id,
+                        "name": name,
+                        "arguments": args,
+                        "replayed": True,
+                    }
+                )
+                used.add(step_id)
+                continue
             suffix = 1
             while step_id in used:
                 step_id = f"{candidate}#{suffix}"
@@ -721,6 +1129,17 @@ class HarnessRuntime:
             return _canonical_json(error)
         error_code = _get(result, "error_code")
         return "" if error_code is None else str(error_code)
+
+    @staticmethod
+    def _tool_content_from_payload(payload: dict) -> str:
+        result = payload.get("result")
+        if isinstance(result, str):
+            return result
+        if result is not None:
+            return _canonical_json(result)
+        error_code = payload.get("error_code")
+        return "" if error_code is None else str(error_code)
+
 
     async def _call(self, fn, *args, **kwargs):
         """Await async seams; run sync seams in a worker thread."""
