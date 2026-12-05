@@ -238,6 +238,7 @@ def test_protocol_surface_has_no_mutation_api() -> None:
     assert public == {
         "append_event",
         "claim_idempotent",
+        "delete_idempotent_for_step",
         "get_idempotent",
         "list_runs",
         "load_events",
@@ -245,3 +246,17 @@ def test_protocol_surface_has_no_mutation_api() -> None:
         "put_idempotent",
         "save_snapshot",
     }
+
+
+def test_delete_idempotent_for_step_clears_only_that_step(
+    store: SQLiteStateStore,
+) -> None:
+    store.put_idempotent("key-1", "run-1", "step-1", "succeeded", {"ok": True})
+    store.put_idempotent("key-2", "run-1", "step-2", "failed", {"ok": False})
+    store.put_idempotent("key-3", "run-2", "step-1", "succeeded", {"ok": True})
+
+    store.delete_idempotent_for_step("run-1", "step-1")
+
+    assert store.get_idempotent("key-1") is None
+    assert store.get_idempotent("key-2") is not None
+    assert store.get_idempotent("key-3") is not None

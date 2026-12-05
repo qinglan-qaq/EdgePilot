@@ -1,6 +1,6 @@
 FROM python:3.11-slim
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git procps bash util-linux \
+ && apt-get install -y --no-install-recommends git procps bash util-linux tini \
  && rm -rf /var/lib/apt/lists/* \
  && pip install --no-cache-dir 'pytest>=8'
 COPY workspace/assets/harness-exec /usr/local/bin/harness-exec
@@ -16,4 +16,8 @@ WORKDIR /data/workspaces
 # Sandboxes are long-lived exec targets.  Without an explicit command the
 # python base image exits immediately when stdin closes, so every readiness
 # probe would fail with "container not running".
+# tini is PID 1 so interrupted exec children are reaped.  Without it a killed
+# `sleep` reparents to `sleep infinity`, stays a zombie forever, and every
+# barge-in appears to leave a live process behind.
+ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["sleep", "infinity"]

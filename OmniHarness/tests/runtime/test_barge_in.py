@@ -246,13 +246,13 @@ SIDE_EFFECT_SPECS = [
 def make_runtime(
     store, llm, tools, workspace, sandbox, **kwargs
 ) -> HarnessRuntime:
+    kwargs.setdefault("tool_specs", SIDE_EFFECT_SPECS)
     return HarnessRuntime(
         store=store,
         llm=llm,
         tools=tools,
         workspace=workspace,
         sandbox=sandbox,
-        tool_specs=SIDE_EFFECT_SPECS,
         **kwargs,
     )
 
@@ -917,6 +917,82 @@ async def test_rewind_replay_reexecutes_target_tool(store: SQLiteStateStore) -> 
         and not event["payload"].get("stale")
     ]
     assert len(results) == 1
+
+
+@pytest.mark.asyncio
+async def test_rewind_replays_non_idempotent_tool_side_effect(
+    store: SQLiteStateStore,
+) -> None:
+    """A rolled-back non-idempotent step must execute again, not reuse its record.
+
+    The idempotency table is keyed by (run, step, tool, args), so a reissued
+    step would otherwise return the pre-rewind result and never re-apply the
+    side effect to the restored workspace.
+    """
+    workspace = FakeWorkspace()
+    tools = BlockingTools(block_at=3)
+    llm = GatedLLM(
+        [
+            tool_response("step-1"),
+            tool_response("step-2"),
+            tool_response("step-3"),
+            LLMResponse(content="first-final"),
+        ],
+        gate_on_call=4,
+    )
+    runtime = make_runtime(
+        store,
+        llm,
+        tools,
+        workspace,
+        FakeSandbox(),
+        tool_specs=[ToolSpec(name="write", side_effect=True)],
+    )
+    controller = DuplexInterruptController(runtime)
+    run_id = "run-reexecute-nonidempotent"
+
+    task = asyncio.create_task(
+        runtime.start({"goal": "reexecute", "sandbox_id": "sb-rx2"}, run_id=run_id)
+    )
+    await wait_for(tools.blocked.is_set)
+    await controller.interrupt(
+        run_id,
+        InterruptRequest(
+            instruction="重来",
+            mode=InterruptMode.REWIND_AND_BRANCH,
+            target_step_id="step-2",
+        ),
+    )
+    await wait_for(llm.entered.is_set)
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
+
+    fresh_tools = FakeTools()
+    fresh = make_runtime(
+        store,
+        ScriptedLLM([tool_response("step-2"), LLMResponse(content="done")]),
+        fresh_tools,
+        workspace,
+        FakeSandbox(),
+        tool_specs=[ToolSpec(name="write", side_effect=True)],
+    )
+    resumed = await fresh.resume(run_id)
+
+    assert resumed.status == RunState.COMPLETED
+    assert fresh_tools.executions == ["write"]
+    rewind_seq = events_of(store, run_id, "REWIND")[0]["seq"]
+    replayed_results = [
+        event["payload"]
+        for event in store.load_events(run_id)
+        if event["seq"] > rewind_seq
+        and event["type"] == "TOOL_RESULT"
+        and event["payload"].get("step_id") == "step-2"
+        and not event["payload"].get("replayed")
+        and not event["payload"].get("stale")
+    ]
+    assert len(replayed_results) == 1
+    assert replayed_results[0]["forced"] is True
 
 
 @pytest.mark.asyncio

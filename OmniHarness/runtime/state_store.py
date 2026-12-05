@@ -91,6 +91,8 @@ class StateStore(Protocol):
         self, key: str, run_id: str, step_id: str, status: str, result: dict | None
     ) -> None: ...
 
+    def delete_idempotent_for_step(self, run_id: str, step_id: str) -> None: ...
+
     def list_runs(self, status: str | None = None) -> list[dict]: ...
 
 
@@ -401,6 +403,20 @@ class SQLiteStateStore:
                     updated_at = excluded.updated_at
                 """,
                 (key, run_id, step_id, status, result_json, now, now),
+            )
+
+    def delete_idempotent_for_step(self, run_id: str, step_id: str) -> None:
+        """Forget attempts for a step that a REWIND rolled back.
+
+        The step result no longer describes the restored workspace, so both
+        ``succeeded`` and ``failed`` records must stop short-circuiting a
+        reissued call.  Keys include the tool name and arguments, which the
+        runtime does not have at rewind time, hence the (run, step) delete.
+        """
+        with self._lock, self._conn:
+            self._conn.execute(
+                "DELETE FROM idempotency_keys WHERE run_id = ? AND step_id = ?",
+                (run_id, step_id),
             )
 
     # -- runs --------------------------------------------------------------

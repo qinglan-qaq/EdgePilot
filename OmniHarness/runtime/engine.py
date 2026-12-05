@@ -650,6 +650,24 @@ class HarnessRuntime:
         run["checkpoint_order"] = order
         run.pop("interrupted_rollback_step", None)
 
+        # A rollback restores the workspace to the checkpoint, so reissuing one
+        # of these step ids must re-apply its side effect.  Without forcing, the
+        # idempotency table would return the pre-rewind result (or a cancelled
+        # failure) and the side effect would never happen again.
+        force_ids = run.get("rewind_force_step_ids")
+        if not isinstance(force_ids, set):
+            force_ids = set()
+            run["rewind_force_step_ids"] = force_ids
+        force_ids.update(stale_ids)
+        # Succeeded records are never retried by ``force`` (a completed side
+        # effect must not repeat), so a rewind must remove them entirely.
+        delete_for_step = getattr(
+            self.store, "delete_idempotent_for_step", None
+        )
+        if callable(delete_for_step):
+            for stale_step in stale_ids:
+                await self._call(delete_for_step, run_id, stale_step)
+
         # Drop rolled-back completions from the live loop view as well.  A
         # resumed run shares this dict with ``_continue``; pruning only
         # ``used_step_ids`` would still classify a reissued id as replayed.
@@ -685,6 +703,7 @@ class HarnessRuntime:
             "used_step_ids": sorted(used_step_ids)
             if isinstance(used_step_ids, set)
             else [],
+            "stale_step_ids": sorted(stale_ids),
             "n": n,
         }
         await self._append(run_id, "REWIND", rewind_payload)
@@ -1978,6 +1997,7 @@ class HarnessRuntime:
             # copies) is enough to validate a REWIND target after a crash.
             "checkpoint_order": list(run.get("checkpoint_order") or []),
             "rewind_count": int(run.get("rewind_count") or 0),
+            "rewind_force_step_ids": sorted(run.get("rewind_force_step_ids") or []),
             "stale_results": int(run.get("stale_results") or 0),
         }
         await self._call(
@@ -2275,6 +2295,11 @@ class HarnessRuntime:
                 if isinstance(value, str) and value
             ]
             rewind_count = int(snapshot.get("rewind_count") or 0)
+            rewind_force_step_ids = {
+                str(value)
+                for value in (snapshot.get("rewind_force_step_ids") or [])
+                if isinstance(value, str) and value
+            }
             stale_results = int(snapshot.get("stale_results") or 0)
         else:
             status = _coerce_state(created.get("status")) or RunState.INIT
@@ -2291,6 +2316,7 @@ class HarnessRuntime:
             budget_started_at = None
             checkpoint_order = []
             rewind_count = 0
+            rewind_force_step_ids = set()
             stale_results = 0
 
         if budget_started_at is None:
@@ -2376,6 +2402,11 @@ class HarnessRuntime:
                 }
                 next_step = int(payload.get("step") or 0)
                 rewind_count = max(rewind_count, int(payload.get("n") or 0))
+                rewind_force_step_ids.update(
+                    str(value)
+                    for value in (payload.get("stale_step_ids") or [])
+                    if isinstance(value, str) and value
+                )
                 tool_progress_since_budget = True
             elif event_type == "LLM_RESPONSE":
                 next_step += 1
@@ -2631,6 +2662,7 @@ class HarnessRuntime:
             "checkpoints": {},
             "checkpoint_order": checkpoint_order,
             "rewind_count": rewind_count,
+            "rewind_force_step_ids": rewind_force_step_ids,
             "stale_results": stale_results,
             "completed_results": completed_results,
             "completed_seqs": result_seqs,
@@ -3245,7 +3277,14 @@ class HarnessRuntime:
             }
             # Additive Task 5 seam: an explicitly forced retry is carried to
             # the idempotency wrapper instead of being silently dropped.
-            if call.get("force") is True:
+            forced = call.get("force") is True
+            force_ids = run.get("rewind_force_step_ids")
+            if isinstance(force_ids, set) and step_id in force_ids:
+                # REWIND rolled this step back; its old idempotency record no
+                # longer describes the workspace, so execute it again.
+                force_ids.discard(step_id)
+                forced = True
+            if forced:
                 entry["force"] = True
             calls.append(entry)
         return calls
