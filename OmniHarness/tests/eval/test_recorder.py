@@ -1,0 +1,262 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+
+from eval.recorder import TraceRecorder
+
+
+def _read_spans(root: Path, trace_id: str) -> list[dict]:
+    text = (root / trace_id / "spans.jsonl").read_text(encoding="utf-8")
+    return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+def _read_manifest(root: Path, trace_id: str) -> dict:
+    return json.loads((root / trace_id / "manifest.json").read_text(encoding="utf-8"))
+
+
+async def test_records_span_tree_with_commits(tmp_path: Path) -> None:
+    recorder = TraceRecorder(tmp_path)
+    trace_id = await recorder.start_trace("run-1", "ws1", "base")
+
+    initial = _read_manifest(tmp_path, trace_id)
+    assert initial["trace_id"] == trace_id
+    assert initial["run_id"] == "run-1"
+    assert initial["workspace_id"] == "ws1"
+    assert initial["initial_commit"] == "base"
+    assert initial["final_commit"] is None
+    assert initial["status"] == "RUNNING"
+    assert initial["end_time"] is None
+    assert (tmp_path / trace_id / "artifacts").is_dir()
+
+    async with recorder.span(
+        trace_id, "LLM_CALL", "plan", input={"step": 1}
+    ) as parent:
+        parent.token_usage = {"prompt_tokens": 10, "completion_tokens": 4}
+        parent.context_tokens_before = 100
+        parent.context_tokens_after = 80
+        parent.attributes["phase"] = "plan"
+        async with recorder.span(
+            trace_id,
+            "TOOL_EXEC",
+            "echo",
+            parent_span_id=parent.span_id,
+            input={"x": 1},
+        ) as child:
+            child.output = {"ok": True}
+            child.workspace_commit_before = "base"
+            child.workspace_commit_after = "after"
+
+    await recorder.close(trace_id, "COMPLETED", "after")
+
+    spans = _read_spans(tmp_path, trace_id)
+    assert len(spans) == 2
+    child_record = next(span for span in spans if span["name"] == "echo")
+    parent_record = next(span for span in spans if span["name"] == "plan")
+
+    assert child_record["type"] == "TOOL_EXEC"
+    assert child_record["status"] == "ok"
+    assert child_record["input"] == {"x": 1}
+    assert child_record["output"] == {"ok": True}
+    assert child_record["workspace_commit_before"] == "base"
+    assert child_record["workspace_commit_after"] == "after"
+    assert child_record["parent_span_id"] == parent_record["span_id"]
+
+    assert parent_record["type"] == "LLM_CALL"
+    assert parent_record["parent_span_id"] is None
+    assert parent_record["token_usage"] == {
+        "prompt_tokens": 10,
+        "completion_tokens": 4,
+    }
+    assert parent_record["context_tokens_before"] == 100
+    assert parent_record["context_tokens_after"] == 80
+    assert parent_record["attributes"] == {"phase": "plan"}
+    assert parent_record["duration_ms"] >= 0
+
+    manifest = _read_manifest(tmp_path, trace_id)
+    assert manifest["status"] == "COMPLETED"
+    assert manifest["final_commit"] == "after"
+    assert manifest["end_time"] is not None
+
+
+async def test_concurrent_traces_write_only_their_own_files(
+    tmp_path: Path,
+) -> None:
+    recorder = TraceRecorder(tmp_path)
+    trace_a = await recorder.start_trace("run-a", "ws", "base")
+    trace_b = await recorder.start_trace("run-b", "ws", "base")
+    barrier = asyncio.Barrier(2)
+
+    async def run_trace(trace_id: str, tag: str) -> None:
+        for index in range(3):
+            async with recorder.span(
+                trace_id, "TOOL_EXEC", f"{tag}-{index}", input={"tag": tag}
+            ) as span:
+                span.output = {"index": index}
+                # Hold both traces open at the same time so a shared queue or
+                # writer would cross the trace boundary.
+                await barrier.wait()
+
+    await asyncio.gather(
+        run_trace(trace_a, "a"),
+        run_trace(trace_b, "b"),
+    )
+    await asyncio.gather(
+        recorder.close(trace_a, "COMPLETED", "after-a"),
+        recorder.close(trace_b, "COMPLETED", "after-b"),
+    )
+
+    spans_a = _read_spans(tmp_path, trace_a)
+    spans_b = _read_spans(tmp_path, trace_b)
+    assert {span["trace_id"] for span in spans_a} == {trace_a}
+    assert {span["trace_id"] for span in spans_b} == {trace_b}
+    assert [span["name"] for span in spans_a] == ["a-0", "a-1", "a-2"]
+    assert [span["name"] for span in spans_b] == ["b-0", "b-1", "b-2"]
+    assert _read_manifest(tmp_path, trace_a)["final_commit"] == "after-a"
+    assert _read_manifest(tmp_path, trace_b)["final_commit"] == "after-b"
+
+
+async def test_record_event_appears_as_typed_span(tmp_path: Path) -> None:
+    recorder = TraceRecorder(tmp_path)
+    trace_id = await recorder.start_trace("run-1", "ws", "base")
+
+    await recorder.record_event(
+        trace_id, "CONTEXT_COMPACTED", {"before": 10, "after": 6}
+    )
+    await recorder.close(trace_id, "COMPLETED", "base")
+
+    spans = _read_spans(tmp_path, trace_id)
+    assert len(spans) == 1
+    event = spans[0]
+    assert event["type"] == "STATE_TRANSITION"
+    assert event["name"] == "CONTEXT_COMPACTED"
+    assert event["input"] == {
+        "event_type": "CONTEXT_COMPACTED",
+        "payload": {"before": 10, "after": 6},
+    }
+    assert event["attributes"]["event_type"] == "CONTEXT_COMPACTED"
+    assert event["status"] == "ok"
+    assert event["duration_ms"] >= 0
+
+
+async def test_close_flushes_all_spans_before_manifest(tmp_path: Path) -> None:
+    # A very long interval means only flush()/close() can persist the buffer.
+    recorder = TraceRecorder(tmp_path, batch_size=100, flush_interval_ms=60_000)
+    trace_id = await recorder.start_trace("run-1", "ws", "base")
+
+    for index in range(5):
+        async with recorder.span(trace_id, "STATE_TRANSITION", f"s{index}"):
+            pass
+
+    await recorder.flush()
+    before_close = _read_spans(tmp_path, trace_id)
+    assert [span["name"] for span in before_close] == [f"s{i}" for i in range(5)]
+
+    for index in range(5, 25):
+        async with recorder.span(trace_id, "STATE_TRANSITION", f"s{index}"):
+            pass
+
+    await recorder.close(trace_id, "COMPLETED", "base")
+
+    after_close = _read_spans(tmp_path, trace_id)
+    assert [span["name"] for span in after_close] == [f"s{i}" for i in range(25)]
+    assert _read_manifest(tmp_path, trace_id)["status"] == "COMPLETED"
+
+
+async def test_exception_in_span_marks_error_and_reraises(tmp_path: Path) -> None:
+    recorder = TraceRecorder(tmp_path)
+    trace_id = await recorder.start_trace("run-1", "ws", "base")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        async with recorder.span(trace_id, "TOOL_EXEC", "explode") as span:
+            span.output = {"partial": True}
+            raise RuntimeError("boom")
+
+    await recorder.close(trace_id, "FAILED", None)
+
+    spans = _read_spans(tmp_path, trace_id)
+    assert len(spans) == 1
+    assert spans[0]["status"] == "error"
+    assert spans[0]["output"] == {"partial": True}
+    assert _read_manifest(tmp_path, trace_id)["status"] == "FAILED"
+
+
+async def test_cancelled_span_marks_cancelled_and_reraises(tmp_path: Path) -> None:
+    recorder = TraceRecorder(tmp_path)
+    trace_id = await recorder.start_trace("run-1", "ws", "base")
+
+    with pytest.raises(asyncio.CancelledError):
+        async with recorder.span(trace_id, "INTERRUPT", "cancel"):
+            raise asyncio.CancelledError()
+
+    await recorder.close(trace_id, "FAILED", None)
+    spans = _read_spans(tmp_path, trace_id)
+    assert spans[0]["status"] == "cancelled"
+
+
+async def test_nested_spans_preserve_parent_ids(tmp_path: Path) -> None:
+    recorder = TraceRecorder(tmp_path)
+    trace_id = await recorder.start_trace("run-1", "ws", "base")
+
+    async with recorder.span(trace_id, "STATE_TRANSITION", "outer") as outer:
+        async with recorder.span(
+            trace_id,
+            "LLM_CALL",
+            "middle",
+            parent_span_id=outer.span_id,
+        ) as middle:
+            async with recorder.span(
+                trace_id,
+                "TOOL_EXEC",
+                "inner",
+                parent_span_id=middle.span_id,
+            ):
+                pass
+
+    await recorder.close(trace_id, "COMPLETED", "base")
+
+    by_name = {span["name"]: span for span in _read_spans(tmp_path, trace_id)}
+    assert by_name["outer"]["parent_span_id"] is None
+    assert by_name["middle"]["parent_span_id"] == by_name["outer"]["span_id"]
+    assert by_name["inner"]["parent_span_id"] == by_name["middle"]["span_id"]
+
+
+async def test_line_order_is_deterministic_per_trace(tmp_path: Path) -> None:
+    recorder = TraceRecorder(tmp_path)
+    trace_id = await recorder.start_trace("run-1", "ws", "base")
+
+    for name in ("first", "second", "third"):
+        async with recorder.span(trace_id, "SYNC_EVENT", name):
+            pass
+    async with recorder.span(trace_id, "STATE_TRANSITION", "outer") as outer:
+        async with recorder.span(
+            trace_id,
+            "TOOL_EXEC",
+            "inner",
+            parent_span_id=outer.span_id,
+        ):
+            pass
+
+    await recorder.close(trace_id, "COMPLETED", "base")
+
+    names = [span["name"] for span in _read_spans(tmp_path, trace_id)]
+    # Spans are emitted when they end: sequential spans keep their order and
+    # nested spans follow post-order.
+    assert names == ["first", "second", "third", "inner", "outer"]
+
+
+async def test_p3_lowercase_span_types_are_canonicalized(tmp_path: Path) -> None:
+    recorder = TraceRecorder(tmp_path)
+    trace_id = await recorder.start_trace("run-1", "ws", "base")
+
+    async with recorder.span(trace_id, "llm", "plan"):
+        pass
+    async with recorder.span(trace_id, "tool", "echo"):
+        pass
+    await recorder.close(trace_id, "COMPLETED", "base")
+
+    types = [span["type"] for span in _read_spans(tmp_path, trace_id)]
+    assert types == ["LLM_CALL", "TOOL_EXEC"]
