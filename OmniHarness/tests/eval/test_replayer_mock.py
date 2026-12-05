@@ -194,23 +194,6 @@ async def test_missing_recorded_llm_output_fails_loudly(tmp_path: Path) -> None:
     assert excinfo.value.code == "replay_llm_output_missing"
 
 
-async def test_sandbox_live_is_explicitly_not_implemented(tmp_path: Path) -> None:
-    trace_root, snapshotter, _ = _copy_fixture(
-        tmp_path, drop_tool_call_seq=None
-    )
-    store = SQLiteStateStore(tmp_path / "state.db")
-    try:
-        replayer = _build_replayer(
-            trace_root, snapshotter, store, FakeTools()
-        )
-        with pytest.raises(HarnessError) as excinfo:
-            await replayer.replay("trace-mini", ReplayMode.SANDBOX_LIVE)
-    finally:
-        store.close()
-
-    assert excinfo.value.code == "replay_mode_not_implemented"
-
-
 def test_replay_result_forbids_unknown_fields() -> None:
     with pytest.raises(ValidationError):
         ReplayResult(
