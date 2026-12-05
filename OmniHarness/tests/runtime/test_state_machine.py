@@ -272,15 +272,15 @@ async def test_event_order_state_transitions_and_snapshots(
         "STATE_CHANGED",
         "LLM_REQUEST",
         "LLM_RESPONSE",
-        "STATE_CHANGED",
         "TOOL_REQUEST",
+        "STATE_CHANGED",
         "TOOL_RESULT",
         "STATE_CHANGED",
         "STATE_CHANGED",
         "LLM_REQUEST",
         "LLM_RESPONSE",
-        "STATE_CHANGED",
         "TOOL_REQUEST",
+        "STATE_CHANGED",
         "TOOL_RESULT",
         "STATE_CHANGED",
         "STATE_CHANGED",
@@ -302,7 +302,7 @@ async def test_event_order_state_transitions_and_snapshots(
     ]
     assert events[0]["payload"]["task"] == {"goal": "order"}
     assert events[0]["payload"]["config"]["max_steps"] == 10
-    assert events[5]["payload"] == {
+    assert events[4]["payload"] == {
         "step_id": "c0",
         "name": "echo",
         "arguments": {"i": 0},
@@ -353,9 +353,6 @@ async def test_snapshots_only_on_transitions_and_all_replay(tmp_path) -> None:
             LLMResponse(content="done", usage={"total_tokens": 5}),
         ]
         runtime = make_runtime(store, ScriptedLLM(responses), FakeTools())
-        # If the old mid-event cadence path is ever restored, this forces it to
-        # snapshot after LLM_RESPONSE before the assistant message exists.
-        runtime.SNAPSHOT_EVERY = 1
 
         result = await runtime.start({"goal": "transition snapshots"})
 
@@ -458,13 +455,13 @@ async def test_multi_tool_single_response_uses_legal_transitions(
         "STATE_CHANGED",
         "LLM_REQUEST",
         "LLM_RESPONSE",
-        "STATE_CHANGED",
         "TOOL_REQUEST",
+        "STATE_CHANGED",
         "TOOL_RESULT",
         "STATE_CHANGED",
         "STATE_CHANGED",
-        "STATE_CHANGED",
         "TOOL_REQUEST",
+        "STATE_CHANGED",
         "TOOL_RESULT",
         "STATE_CHANGED",
         "STATE_CHANGED",

@@ -475,7 +475,9 @@ async def test_loop_detected_after_three_similar_calls(
     assert len(exceeded) == 1
     assert exceeded[0]["payload"]["code"] == "loop_detected"
     assert exceeded[0]["payload"]["reason"]
-    assert exceeded[0]["payload"]["previous_state"] == RunState.EXECUTING_TOOL.value
+    # Admission now happens while still PLANNING, before the EXECUTING_TOOL
+    # snapshot (which also prevents a dangling assistant call on crash).
+    assert exceeded[0]["payload"]["previous_state"] == RunState.PLANNING.value
 
     assert await runtime.status(result.run_id) == RunState.WAITING_APPROVAL
     snapshot = store.load_latest_snapshot(result.run_id)
@@ -1032,8 +1034,9 @@ async def test_resume_reconciles_paused_tool_count_from_events(
 
     assert paused.status == RunState.INTERRUPTED
     snapshot = store.load_latest_snapshot(run_id)
-    # The last snapshot is the pre-admission EXECUTING_TOOL transition.
-    assert snapshot["budget"]["tool_calls"] == 0
+    # Admission happens while PLANNING, so the EXECUTING_TOOL snapshot already
+    # includes the admitted call.
+    assert snapshot["budget"]["tool_calls"] == 1
     assert len(events_of(store, run_id, "TOOL_REQUEST")) == 1
     assert events_of(store, run_id, "TOOL_RESULT") == []
 

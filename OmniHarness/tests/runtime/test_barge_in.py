@@ -102,6 +102,15 @@ class FakeWorkspace:
         self.rollback_head = self.head
 
 
+class SingleRollbackWorkspace(FakeWorkspace):
+    """Workspace fake that fails if a step is rolled back twice."""
+
+    def rollback_to_step(self, step_id: str) -> None:
+        if self.rolled_back_to is not None:
+            raise AssertionError("duplicate rollback_to_step")
+        super().rollback_to_step(step_id)
+
+
 class FakeSandbox:
     """Sandbox boundary fake recording process-group kills."""
 
@@ -138,6 +147,53 @@ class GatedLLM(ScriptedLLM):
         return await super().complete(
             messages, tools, run_id=run_id, step_id=step_id
         )
+
+
+class MultiGateLLM(ScriptedLLM):
+    """ScriptedLLM that records messages and gates multiple call numbers."""
+
+    def __init__(
+        self, responses: list[LLMResponse], *, gate_calls: set[int]
+    ) -> None:
+        super().__init__(responses)
+        self.gate_calls = set(gate_calls)
+        self.calls = 0
+        self.seen_messages: list[list[dict]] = []
+        self.entered: dict[int, asyncio.Event] = {
+            number: asyncio.Event() for number in self.gate_calls
+        }
+        self.gates: dict[int, asyncio.Event] = {
+            number: asyncio.Event() for number in self.gate_calls
+        }
+
+    async def complete(
+        self, messages, tools, *, run_id: str, step_id: str
+    ) -> LLMResponse:
+        self.calls += 1
+        self.seen_messages.append(deepcopy(messages))
+        if self.calls in self.gate_calls:
+            self.entered[self.calls].set()
+            await self.gates[self.calls].wait()
+        return await super().complete(
+            messages, tools, run_id=run_id, step_id=step_id
+        )
+
+
+class BlockingCheckpointWorkspace(FakeWorkspace):
+    """Workspace fake that blocks inside create_checkpoint once."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.checkpoint_started = asyncio.Event()
+        self.checkpoint_gate = asyncio.Event()
+        self._blocked_once = False
+
+    async def create_checkpoint(self, step_id: str, metadata: dict | None = None):
+        if not self._blocked_once:
+            self._blocked_once = True
+            self.checkpoint_started.set()
+            await self.checkpoint_gate.wait()
+        return super().create_checkpoint(step_id, metadata)
 
 
 class BlockingTools(FakeTools):
@@ -394,7 +450,9 @@ async def test_rewind_rejects_missing_checkpoint(store: SQLiteStateStore) -> Non
     assert rejected[0]["payload"]["target_step_id"] == "step-404"
     assert workspace.branch_created is None
     assert workspace.rolled_back_to is None
-    assert llm.calls == 1
+    assert len(events_of(store, run_id, "LLM_REQUEST")) == 1
+    assert events_of(store, run_id, "LLM_RESPONSE") == []
+    assert not events_of(store, run_id, "INSTRUCTION_APPENDED")
     snapshot = store.load_latest_snapshot(run_id)
     assert snapshot is not None
     assert not any(
@@ -765,6 +823,10 @@ async def test_append_rollback_marker_does_not_skip_later_rewind(
             instruction="append first", mode=InterruptMode.APPEND_CONSTRAINT
         ),
     )
+    assert workspace.rolled_back_to == "step-1"
+    # Clear the boundary observation: only a second real rollback can set it
+    # again when the later REWIND targets the same step.
+    workspace.rolled_back_to = None
     await wait_for(llm.entered.is_set)
 
     await controller.interrupt(
@@ -778,9 +840,7 @@ async def test_append_rollback_marker_does_not_skip_later_rewind(
     result = await task
 
     assert result.status == RunState.COMPLETED
-    # First rollback belongs to the tool interrupt; the second proves the later
-    # REWIND did not reuse the stale marker and skip the real rollback.
-    assert workspace.rollback_calls == ["step-1", "step-1"]
+    assert workspace.rolled_back_to == "step-1"
 
 
 @pytest.mark.asyncio
@@ -1154,6 +1214,458 @@ async def test_cross_rewind_resolved_requests_are_segmented(
 
 
 @pytest.mark.asyncio
+async def test_pause_before_tool_request_resumes_balanced(
+    store: SQLiteStateStore,
+) -> None:
+    """Pause while the pre-call checkpoint runs leaves no dangling tool call."""
+    workspace = BlockingCheckpointWorkspace()
+    llm = ScriptedLLM([tool_response("step-1")])
+    runtime = make_runtime(store, llm, FakeTools(), workspace, FakeSandbox())
+    run_id = "run-pause-before-request"
+    task = asyncio.create_task(
+        runtime.start({"goal": "pause pre-request"}, run_id=run_id)
+    )
+    await wait_for(workspace.checkpoint_started.is_set)
+    await runtime.pause(run_id)
+    workspace.checkpoint_gate.set()
+    paused = await task
+
+    assert paused.status == RunState.INTERRUPTED
+    assert not events_of(store, run_id, "TOOL_REQUEST")
+
+    fresh_llm = GatedLLM([LLMResponse(content="done")], gate_on_call=99)
+    fresh = make_runtime(
+        store, fresh_llm, FakeTools(), workspace, FakeSandbox()
+    )
+    resumed = await fresh.resume(run_id)
+
+    assert resumed.status == RunState.COMPLETED
+    snapshot = store.load_latest_snapshot(run_id)
+    assert snapshot is not None
+    assert_balanced_tool_history(snapshot["messages"])
+    assert fresh_llm.seen_messages
+    assert_balanced_tool_history(fresh_llm.seen_messages[0])
+
+
+@pytest.mark.asyncio
+async def test_crash_before_tool_request_resumes_balanced(
+    store: SQLiteStateStore,
+) -> None:
+    """A kill during the pre-call checkpoint replays a balanced history."""
+    workspace = BlockingCheckpointWorkspace()
+    llm = ScriptedLLM([tool_response("step-1")])
+    runtime = make_runtime(store, llm, FakeTools(), workspace, FakeSandbox())
+    run_id = "run-crash-before-request"
+    task = asyncio.create_task(
+        runtime.start({"goal": "crash pre-request"}, run_id=run_id)
+    )
+    await wait_for(workspace.checkpoint_started.is_set)
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
+
+    assert not events_of(store, run_id, "TOOL_REQUEST")
+    fresh_llm = GatedLLM([LLMResponse(content="done")], gate_on_call=99)
+    fresh = make_runtime(
+        store, fresh_llm, FakeTools(), workspace, FakeSandbox()
+    )
+    resumed = await fresh.resume(run_id)
+
+    assert resumed.status == RunState.COMPLETED
+    snapshot = store.load_latest_snapshot(run_id)
+    assert snapshot is not None
+    assert_balanced_tool_history(snapshot["messages"])
+    assert fresh_llm.seen_messages
+    assert_balanced_tool_history(fresh_llm.seen_messages[0])
+
+
+@pytest.mark.asyncio
+async def test_no_child_interrupt_during_checkpoint_settles_history(
+    store: SQLiteStateStore,
+) -> None:
+    """A barge-in while create_checkpoint runs must not append tool events."""
+    workspace = BlockingCheckpointWorkspace()
+    llm = ScriptedLLM(
+        [tool_response("step-1"), LLMResponse(content="done")]
+    )
+    runtime = make_runtime(store, llm, FakeTools(), workspace, FakeSandbox())
+    controller = DuplexInterruptController(runtime)
+    run_id = "run-no-child"
+    task = asyncio.create_task(
+        runtime.start({"goal": "no child", "sandbox_id": "sb-nc"}, run_id=run_id)
+    )
+    await wait_for(workspace.checkpoint_started.is_set)
+
+    interrupt_task = asyncio.create_task(
+        controller.interrupt(
+            run_id,
+            InterruptRequest(
+                instruction="stop and replan", mode=InterruptMode.APPEND_CONSTRAINT
+            ),
+        )
+    )
+    await wait_for(lambda: bool(events_of(store, run_id, "INTERRUPT_APPLIED")))
+    applied_seq = events_of(store, run_id, "INTERRUPT_APPLIED")[0]["seq"]
+    workspace.checkpoint_gate.set()
+    await interrupt_task
+    result = await task
+
+    assert result.status == RunState.COMPLETED
+    later_tool_events = [
+        event
+        for event in store.load_events(run_id)
+        if event["seq"] > applied_seq
+        and event["type"] in {"CHECKPOINT_CREATED", "TOOL_REQUEST"}
+    ]
+    assert later_tool_events == []
+    snapshot = store.load_latest_snapshot(run_id)
+    assert snapshot is not None
+    assert_balanced_tool_history(snapshot["messages"])
+
+
+@pytest.mark.asyncio
+async def test_no_child_interrupt_serializes_two_controllers(
+    store: SQLiteStateStore,
+) -> None:
+    """The second controller waits for the loop to consume the first outcome."""
+    workspace = BlockingCheckpointWorkspace()
+    llm = ScriptedLLM(
+        [tool_response("step-1"), LLMResponse(content="done")]
+    )
+    runtime = make_runtime(store, llm, FakeTools(), workspace, FakeSandbox())
+    controller_a = DuplexInterruptController(runtime)
+    controller_b = DuplexInterruptController(runtime)
+    run_id = "run-no-child-two"
+    task = asyncio.create_task(
+        runtime.start({"goal": "two", "sandbox_id": "sb-nc2"}, run_id=run_id)
+    )
+    await wait_for(workspace.checkpoint_started.is_set)
+
+    first = asyncio.create_task(
+        controller_a.interrupt(
+            run_id,
+            InterruptRequest(
+                instruction="first", mode=InterruptMode.APPEND_CONSTRAINT
+            ),
+        )
+    )
+    await wait_for(lambda: bool(events_of(store, run_id, "INTERRUPT_APPLIED")))
+    second = asyncio.create_task(
+        controller_b.interrupt(
+            run_id,
+            InterruptRequest(
+                instruction="second", mode=InterruptMode.APPEND_CONSTRAINT
+            ),
+        )
+    )
+    await asyncio.sleep(0)
+    # The first controller still owns the run until the blocked loop consumes
+    # its outcome, so the second has not even persisted a request yet.
+    assert len(events_of(store, run_id, "INTERRUPT_REQUESTED")) == 1
+
+    workspace.checkpoint_gate.set()
+    outcomes = await asyncio.gather(first, second)
+    result = await task
+
+    assert all(isinstance(outcome, dict) for outcome in outcomes)
+    assert result.status in {RunState.COMPLETED, RunState.WAITING_APPROVAL}
+    events = store.load_events(run_id)
+    finished_at = next(
+        (index for index, event in enumerate(events) if event["type"] == "RUN_FINISHED"),
+        None,
+    )
+    if finished_at is not None:
+        assert all(
+            event["type"] == "RUN_FINISHED" for event in events[finished_at:]
+        )
+
+
+@pytest.mark.asyncio
+async def test_resume_after_append_replays_instruction(
+    store: SQLiteStateStore,
+) -> None:
+    """INSTRUCTION_APPENDED is replayed so a resumed LLM sees the instruction."""
+    workspace = FakeWorkspace()
+    tools = BlockingTools(block_at=1)
+    llm = MultiGateLLM(
+        [
+            tool_response("step-1"),
+            LLMResponse(content="done"),
+            LLMResponse(content="later"),
+        ],
+        gate_calls={2},
+    )
+    runtime = make_runtime(store, llm, tools, workspace, FakeSandbox())
+    controller = DuplexInterruptController(runtime)
+    run_id = "run-append-replay"
+    task = asyncio.create_task(
+        runtime.start({"goal": "append", "sandbox_id": "sb-ar"}, run_id=run_id)
+    )
+    await wait_for(tools.blocked.is_set)
+    await controller.interrupt(
+        run_id,
+        InterruptRequest(
+            instruction="new constraint", mode=InterruptMode.APPEND_CONSTRAINT
+        ),
+    )
+    await wait_for(llm.entered[2].is_set)
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
+
+    assert events_of(store, run_id, "INSTRUCTION_APPENDED")
+    fresh_llm = GatedLLM([LLMResponse(content="done")], gate_on_call=99)
+    fresh = make_runtime(
+        store, fresh_llm, FakeTools(), workspace, FakeSandbox()
+    )
+    resumed = await fresh.resume(run_id)
+
+    assert resumed.status == RunState.COMPLETED
+    assert fresh_llm.seen_messages
+    assert any(
+        message.get("role") == "user"
+        and "new constraint" in str(message.get("content"))
+        for message in fresh_llm.seen_messages[0]
+    )
+
+
+@pytest.mark.asyncio
+async def test_interrupt_on_suspended_run_replays_instruction(
+    store: SQLiteStateStore,
+) -> None:
+    """APPEND on a paused run (no live loop) survives a later resume."""
+    run_id = "run-suspended-append"
+    config = RuntimeConfig().model_dump(mode="json")
+    store.append_event(
+        run_id,
+        "RUN_CREATED",
+        {
+            "task": {"goal": "suspended"},
+            "config": config,
+            "status": "INIT",
+            "trace_id": "trace-suspended",
+            "started_at": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    store.append_event(
+        run_id, "STATE_CHANGED", {"from": "INIT", "to": "PLANNING"}
+    )
+    store.append_event(
+        run_id, "PAUSE", {"previous_state": "PLANNING", "reason": "paused"}
+    )
+
+    runtime = make_runtime(
+        store, ScriptedLLM([]), FakeTools(), FakeWorkspace(), FakeSandbox()
+    )
+    controller = DuplexInterruptController(runtime)
+    outcome = await controller.interrupt(
+        run_id,
+        InterruptRequest(
+            instruction="after suspension", mode=InterruptMode.APPEND_CONSTRAINT
+        ),
+    )
+    assert outcome["status"] == "applied"
+    assert events_of(store, run_id, "INSTRUCTION_APPENDED")
+
+    fresh_llm = GatedLLM([LLMResponse(content="done")], gate_on_call=99)
+    fresh = make_runtime(
+        store, fresh_llm, FakeTools(), FakeWorkspace(), FakeSandbox()
+    )
+    resumed = await fresh.resume(run_id)
+
+    assert resumed.status == RunState.COMPLETED
+    assert any(
+        message.get("role") == "user"
+        and "after suspension" in str(message.get("content"))
+        for message in fresh_llm.seen_messages[0]
+    )
+
+
+@pytest.mark.asyncio
+async def test_rewind_reapplies_instruction(store: SQLiteStateStore) -> None:
+    """A REWIND instruction is re-applied after the checkpoint restore."""
+    workspace = FakeWorkspace()
+    tools = BlockingTools(block_at=1)
+    llm = GatedLLM(
+        [tool_response("step-1"), LLMResponse(content="done")],
+        gate_on_call=99,
+    )
+    runtime = make_runtime(store, llm, tools, workspace, FakeSandbox())
+    controller = DuplexInterruptController(runtime)
+    run_id = "run-rewind-instruction"
+    task = asyncio.create_task(
+        runtime.start({"goal": "rewind", "sandbox_id": "sb-ri"}, run_id=run_id)
+    )
+    await wait_for(tools.blocked.is_set)
+    await controller.interrupt(
+        run_id,
+        InterruptRequest(
+            instruction="方案 B",
+            mode=InterruptMode.REWIND_AND_BRANCH,
+            target_step_id="step-1",
+        ),
+    )
+    result = await task
+
+    assert result.status == RunState.COMPLETED
+    rewind_seq = events_of(store, run_id, "REWIND")[0]["seq"]
+    appended = [
+        event
+        for event in events_of(store, run_id, "INSTRUCTION_APPENDED")
+        if event["seq"] > rewind_seq
+    ]
+    assert len(appended) == 1
+    assert appended[0]["payload"]["instruction"] == "方案 B"
+    assert any(
+        message.get("role") == "user"
+        and "方案 B" in str(message.get("content"))
+        for message in llm.seen_messages[1]
+    )
+
+
+@pytest.mark.asyncio
+async def test_replayed_tool_result_keeps_original_seq(
+    store: SQLiteStateStore,
+) -> None:
+    """A replayed TOOL_RESULT must not move the canonical seq used by REWIND."""
+    run_id = "run-replayed-seq"
+    config = RuntimeConfig().model_dump(mode="json")
+    store.append_event(
+        run_id,
+        "RUN_CREATED",
+        {
+            "task": {"goal": "seq"},
+            "config": config,
+            "status": "INIT",
+            "trace_id": "trace-seq",
+            "started_at": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    store.append_event(
+        run_id, "STATE_CHANGED", {"from": "INIT", "to": "PLANNING"}
+    )
+    store.append_event(run_id, "LLM_REQUEST", {"step_id": "plan-0"})
+    store.append_event(
+        run_id,
+        "LLM_RESPONSE",
+        {
+            "step_id": "plan-0",
+            "usage": {},
+            "content": None,
+            "tool_calls": [{"id": "step-1", "name": "write", "arguments": {}}],
+        },
+    )
+    store.append_event(
+        run_id, "STATE_CHANGED", {"from": "PLANNING", "to": "EXECUTING_TOOL"}
+    )
+    store.append_event(
+        run_id,
+        "TOOL_REQUEST",
+        {"step_id": "step-1", "name": "write", "arguments": {}},
+    )
+    store.append_event(
+        run_id,
+        "TOOL_RESULT",
+        {
+            "step_id": "step-1",
+            "name": "write",
+            "ok": True,
+            "result": {"v": 1},
+        },
+    )
+    store.append_event(
+        run_id, "STATE_CHANGED", {"from": "EXECUTING_TOOL", "to": "OBSERVING"}
+    )
+    store.append_event(
+        run_id, "STATE_CHANGED", {"from": "OBSERVING", "to": "PLANNING"}
+    )
+    checkpoint_seq = store.append_event(
+        run_id,
+        "CHECKPOINT_CREATED",
+        {
+            "step_id": "step-2",
+            "tool": "write",
+            "workspace_commit": "checkpoint-step-2",
+            "step": 1,
+            "tool_calls": 1,
+        },
+    )
+    store.append_event(
+        run_id,
+        "TOOL_RESULT",
+        {
+            "step_id": "step-1",
+            "name": "write",
+            "ok": True,
+            "result": {"v": 1},
+            "replayed": True,
+            "stale": False,
+        },
+    )
+    store.append_event(
+        run_id,
+        "REWIND",
+        {
+            "target_step_id": "step-2",
+            "branch": f"rewind/{run_id}/1",
+            "workspace_commit": "checkpoint-step-2",
+            "checkpoint_seq": checkpoint_seq,
+            "messages": [
+                {"role": "user", "content": "seq"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "step-1",
+                            "type": "function",
+                            "function": {
+                                "name": "write",
+                                "arguments": "{}",
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "step-1",
+                    "content": '{"v":1}',
+                },
+            ],
+            "checkpoint_order": ["step-1", "step-2"],
+            "step": 1,
+            "tool_calls": 1,
+            "used_step_ids": ["step-1"],
+            "n": 1,
+        },
+    )
+
+    fresh_tools = FakeTools()
+    fresh = make_runtime(
+        store,
+        ScriptedLLM(
+            [tool_response("step-1"), LLMResponse(content="done")]
+        ),
+        fresh_tools,
+        FakeWorkspace(),
+        FakeSandbox(),
+    )
+    resumed = await fresh.resume(run_id)
+
+    assert resumed.status == RunState.COMPLETED
+    # step-1's original result precedes the checkpoint, so the reissued id is
+    # replayed rather than executed again.
+    assert fresh_tools.executions == []
+    rewind_seq = events_of(store, run_id, "REWIND")[0]["seq"]
+    assert not any(
+        event["type"] == "TOOL_REQUEST"
+        and event["payload"].get("step_id") == "step-1"
+        for event in store.load_events(run_id)
+        if event["seq"] > rewind_seq
+    )
+
+
+@pytest.mark.asyncio
 async def test_rewind_is_event_sourced_and_resumes_after_restart(
     store: SQLiteStateStore,
 ) -> None:
@@ -1423,7 +1935,7 @@ async def test_rewind_to_interrupted_tool_rolls_back_once(
     store: SQLiteStateStore,
 ) -> None:
     """Rewinding to the interrupted tool's own checkpoint does not roll back twice."""
-    workspace = FakeWorkspace()
+    workspace = SingleRollbackWorkspace()
     tools = BlockingTools(block_at=2)
     llm = ScriptedLLM(
         [tool_response("step-1"), tool_response("step-2"), LLMResponse(content="done")]
@@ -1446,7 +1958,8 @@ async def test_rewind_to_interrupted_tool_rolls_back_once(
     result = await task
 
     assert result.status == RunState.COMPLETED
-    assert workspace.rollback_calls == ["step-2"]
+    # SingleRollbackWorkspace raises if the target is rolled back twice.
+    assert workspace.rolled_back_to == "step-2"
 
 
 @pytest.mark.asyncio

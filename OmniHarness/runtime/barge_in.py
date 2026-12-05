@@ -230,6 +230,12 @@ class DuplexInterruptController:
                     applied["action"] = "rewind_and_branch"
                     if rewind.get("restart_step") is not None:
                         restart = int(rewind["restart_step"])
+                    # The checkpoint restore intentionally drops post-checkpoint
+                    # messages; re-apply the user's instruction so the replanned
+                    # LLM sees it (e.g. "方案 B").
+                    await self.runtime.append_instruction(
+                        run_id, request.instruction
+                    )
                     await self.runtime.record_interrupt_applied(
                         run_id, applied
                     )

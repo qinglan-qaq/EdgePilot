@@ -273,6 +273,10 @@ class HarnessRuntime:
         # Runtime-level per-run interrupt serialization: every controller for a
         # run shares this lock, so two controller instances cannot interleave.
         self._interrupt_locks: dict[str, asyncio.Lock] = {}
+        # Runs whose five-step loop is currently executing.  A no-child-task
+        # interrupt on such a run must be consumed before a second interrupt can
+        # apply; a seeded/suspended run without a loop does not wait.
+        self._active_loops: set[str] = set()
 
     # -- public API --------------------------------------------------------
 
@@ -433,6 +437,9 @@ class HarnessRuntime:
             "consumed": asyncio.Event(),
             "outcome": None,
             "task_cancelled": False,
+            # A no-child interrupt still must be consumed by an active loop
+            # before a second interrupt may apply.
+            "awaiting_consumption": run_id in self._active_loops,
         }
         run["interrupt"] = interrupt
         try:
@@ -500,6 +507,13 @@ class HarnessRuntime:
             "step": int(run.get("step") or 0) if run else 0,
         }
         if info is None:
+            # A no-child-task interrupt can hit while the loop is in
+            # checkpoint/budget/LLM-response bookkeeping.  The assistant turn
+            # may already be in the conversation, so settle it now regardless
+            # of kind; otherwise the next LLM request is unbalanced.
+            settlement = {}
+            await self._settle_interrupted_tool(run_id, run, settlement)
+            result["stale_count"] = int(settlement.get("stale_count") or 0)
             await self._release_sandbox(run_id, run)
             return result
 
@@ -525,16 +539,13 @@ class HarnessRuntime:
             returned = False
         result["cancelled"] = True
 
-        if info.get("kind") == "tool" and info.get("step_id"):
-            await self._settle_interrupted_tool(
-                run_id,
-                run,
-                info,
-                late_result=value if returned else None,
-            )
-            result["stale_count"] = int(info.get("stale_count") or 0)
-        else:
-            result["stale_count"] = int(info.get("stale_count") or 0)
+        await self._settle_interrupted_tool(
+            run_id,
+            run,
+            info,
+            late_result=value if returned else None,
+        )
+        result["stale_count"] = int(info.get("stale_count") or 0)
 
         await self._release_sandbox(run_id, run)
 
@@ -679,9 +690,13 @@ class HarnessRuntime:
         }
 
     async def append_instruction(self, run_id: str, instruction: str) -> None:
-        """Inject a new instruction as the next user message."""
+        """Inject a new instruction as the next user message and event it."""
         run = await self._load_run(run_id)
-        run["messages"].append({"role": "user", "content": str(instruction)})
+        text = str(instruction)
+        await self._append(
+            run_id, "INSTRUCTION_APPENDED", {"instruction": text}
+        )
+        run["messages"].append({"role": "user", "content": text})
 
     async def record_interrupt_rejected(
         self, run_id: str, payload: dict[str, Any]
@@ -768,7 +783,9 @@ class HarnessRuntime:
             return
         interrupt["outcome"] = _json_safe(outcome)
         interrupt["event"].set()
-        if interrupt.get("task_cancelled"):
+        if interrupt.get("task_cancelled") or interrupt.get(
+            "awaiting_consumption"
+        ):
             try:
                 # The controller must not apply a second interrupt until the
                 # loop has consumed this outcome and reached PLANNING (or
@@ -836,6 +853,13 @@ class HarnessRuntime:
                     f"interrupt for run {run_id} was never applied",
                 ) from exc
         return True
+
+    async def _consume_pending_interrupt(
+        self, run_id: str, run: dict[str, Any], step_index: int
+    ) -> tuple[bool, int | None] | None:
+        if not await self._interrupt_pending(run_id):
+            return None
+        return await self._resume_after_interrupt(run_id, run, step_index)
 
     async def _resume_after_interrupt(
         self, run_id: str, run: dict[str, Any], step_index: int
@@ -971,8 +995,10 @@ class HarnessRuntime:
             function = call.get("function") or {}
             name = function.get("name") if isinstance(function, dict) else None
             targets.append((step_id, name))
-        if current_id and all(
-            step_id != current_id for step_id, _ in targets
+        if (
+            info.get("kind") == "tool"
+            and current_id
+            and all(step_id != current_id for step_id, _ in targets)
         ):
             targets.append((current_id, info.get("tool")))
 
@@ -1136,6 +1162,7 @@ class HarnessRuntime:
                 },
             )
             await self._transition(run_id, RunState.PLANNING)
+            self._active_loops.add(run_id)
             return await self._continue(run_id, trace_id, started)
         except _RunPaused:
             await self._release_pending_llm(run_id)
@@ -1155,6 +1182,7 @@ class HarnessRuntime:
             return await self._fail(run_id, trace_id, started, exc)
         finally:
             await self._release_pending_llm(run_id)
+            self._active_loops.discard(run_id)
             self._current_tasks.pop(run_id, None)
             if self._controls.get(run_id) is control:
                 del self._controls[run_id]
@@ -1219,6 +1247,7 @@ class HarnessRuntime:
                     },
                 )
             self._raise_if_stopped(run_id)
+            self._active_loops.add(run_id)
             return await self._continue(
                 run_id,
                 trace_id,
@@ -1245,6 +1274,7 @@ class HarnessRuntime:
             return await self._fail(run_id, trace_id, started, exc)
         finally:
             await self._release_pending_llm(run_id)
+            self._active_loops.discard(run_id)
             self._current_tasks.pop(run_id, None)
             if self._controls.get(run_id) is control:
                 del self._controls[run_id]
@@ -1289,18 +1319,33 @@ class HarnessRuntime:
             run["step"] = step_index
             messages = run["messages"]
             if await self._interrupt_pending(run_id):
-                suspend, restart = await self._resume_after_interrupt(
+                resolution = await self._consume_pending_interrupt(
                     run_id, run, step_index
                 )
+                if resolution is not None:
+                    suspend, restart = resolution
+                    if suspend:
+                        return self._result(
+                            run_id, trace_id, run["status"], started
+                        )
+                    step_index = (
+                        restart if restart is not None else step_index
+                    )
+                    continue
+            await self._compact_context(run_id, trace_id, messages)
+            await self._check_llm(run_id, messages)
+            self._raise_if_stopped(run_id)
+            resolution = await self._consume_pending_interrupt(
+                run_id, run, step_index
+            )
+            if resolution is not None:
+                suspend, restart = resolution
                 if suspend:
                     return self._result(
                         run_id, trace_id, run["status"], started
                     )
                 step_index = restart if restart is not None else step_index
                 continue
-            await self._compact_context(run_id, trace_id, messages)
-            await self._check_llm(run_id, messages)
-            self._raise_if_stopped(run_id)
 
             llm_step_id = f"{run_id}:plan-{step_index}"
             await self._append(
@@ -1344,6 +1389,17 @@ class HarnessRuntime:
             # record the response or plan any tool work.
             self._raise_if_stopped(run_id)
             await self._record_llm_response(run_id, run, llm_step_id, response)
+            resolution = await self._consume_pending_interrupt(
+                run_id, run, step_index
+            )
+            if resolution is not None:
+                suspend, restart = resolution
+                if suspend:
+                    return self._result(
+                        run_id, trace_id, run["status"], started
+                    )
+                step_index = restart if restart is not None else step_index
+                continue
 
             if not response.tool_calls:
                 self._raise_if_stopped(run_id)
@@ -1386,13 +1442,27 @@ class HarnessRuntime:
             interrupted = False
             for index, call in enumerate(calls):
                 self._raise_if_stopped(run_id)
+                resolution = await self._consume_pending_interrupt(
+                    run_id, run, step_index
+                )
+                if resolution is not None:
+                    suspend, restart = resolution
+                    if suspend:
+                        return self._result(
+                            run_id, trace_id, run["status"], started
+                        )
+                    step_index = (
+                        restart if restart is not None else step_index
+                    )
+                    interrupted = True
+                    break
                 if index > 0:
                     # OBSERVING -> PLANNING -> EXECUTING_TOOL is the legal
                     # path for a second call in the same LLM response.
                     await self._transition(run_id, RunState.PLANNING)
-                await self._transition(run_id, RunState.EXECUTING_TOOL)
 
                 if call.get("replayed"):
+                    await self._transition(run_id, RunState.EXECUTING_TOOL)
                     # The step id already has a settled TOOL_RESULT.  Do not
                     # re-run the side effect or emit a second TOOL_REQUEST;
                     # record the replay explicitly instead.
@@ -1427,9 +1497,38 @@ class HarnessRuntime:
                     continue
 
                 await self._check_tool(run_id, call)
+                self._raise_if_stopped(run_id)
+                resolution = await self._consume_pending_interrupt(
+                    run_id, run, step_index
+                )
+                if resolution is not None:
+                    suspend, restart = resolution
+                    if suspend:
+                        return self._result(
+                            run_id, trace_id, run["status"], started
+                        )
+                    step_index = (
+                        restart if restart is not None else step_index
+                    )
+                    interrupted = True
+                    break
                 await self._checkpoint_if_needed(run_id, run, call, tool_specs)
                 self._raise_if_stopped(run_id)
-                await self._append(
+                resolution = await self._consume_pending_interrupt(
+                    run_id, run, step_index
+                )
+                if resolution is not None:
+                    suspend, restart = resolution
+                    if suspend:
+                        return self._result(
+                            run_id, trace_id, run["status"], started
+                        )
+                    step_index = (
+                        restart if restart is not None else step_index
+                    )
+                    interrupted = True
+                    break
+                request_seq = await self._append_unless_interrupted(
                     run_id,
                     "TOOL_REQUEST",
                     {
@@ -1438,6 +1537,39 @@ class HarnessRuntime:
                         "arguments": call["arguments"],
                     },
                 )
+                if request_seq is None:
+                    resolution = await self._consume_pending_interrupt(
+                        run_id, run, step_index
+                    )
+                    if resolution is not None:
+                        suspend, restart = resolution
+                        if suspend:
+                            return self._result(
+                                run_id, trace_id, run["status"], started
+                            )
+                        step_index = (
+                            restart if restart is not None else step_index
+                        )
+                    interrupted = True
+                    break
+                self._raise_if_stopped(run_id)
+                resolution = await self._consume_pending_interrupt(
+                    run_id, run, step_index
+                )
+                if resolution is not None:
+                    suspend, restart = resolution
+                    if suspend:
+                        return self._result(
+                            run_id, trace_id, run["status"], started
+                        )
+                    step_index = (
+                        restart if restart is not None else step_index
+                    )
+                    interrupted = True
+                    break
+                # Persist TOOL_REQUEST before the EXECUTING_TOOL snapshot so a
+                # pause/crash in between never leaves a dangling assistant call.
+                await self._transition(run_id, RunState.EXECUTING_TOOL)
                 async with self._span(
                     trace_id,
                     "tool",
@@ -1601,6 +1733,22 @@ class HarnessRuntime:
         if run is not None:
             run["last_seq"] = int(seq)
         return int(seq)
+
+    async def _append_unless_interrupted(
+        self, run_id: str, event_type: str, payload: dict
+    ) -> int | None:
+        """Append a tool-side event only while no interrupt owns the run.
+
+        The check and append happen under the run lock, so an
+        ``INTERRUPT_APPLIED`` cannot be overtaken by a late CHECKPOINT_CREATED
+        or TOOL_REQUEST from the loop.  Returns the event seq, or ``None`` when
+        an interrupt suppressed the write.
+        """
+        async with self._lock_for(run_id):
+            run = self._runs.get(run_id)
+            if run is not None and run.get("interrupt") is not None:
+                return None
+            return await self._append_locked(run_id, event_type, payload)
 
     async def _transition(self, run_id: str, target: RunState) -> None:
         async with self._lock_for(run_id):
@@ -1831,6 +1979,49 @@ class HarnessRuntime:
             return list(calls) if isinstance(calls, list) else []
         return []
 
+    @classmethod
+    def _reconcile_unanswered_tool_calls(
+        cls, messages: list[dict]
+    ) -> tuple[list[dict], list[dict]]:
+        """Synthesize interrupted results for assistant calls with no tool reply."""
+        answered = {
+            message.get("tool_call_id")
+            for message in messages
+            if isinstance(message, dict) and message.get("role") == "tool"
+        }
+        synthesized: list[dict] = []
+        for message in list(messages):
+            if not isinstance(message, dict) or message.get("role") != "assistant":
+                continue
+            for call in message.get("tool_calls") or []:
+                if not isinstance(call, dict):
+                    continue
+                step_id = call.get("id")
+                if not isinstance(step_id, str) or not step_id:
+                    continue
+                if step_id in answered:
+                    continue
+                function = call.get("function") or {}
+                name = function.get("name") if isinstance(function, dict) else None
+                payload = {
+                    "step_id": step_id,
+                    "name": name,
+                    "ok": False,
+                    "result": None,
+                    "error": None,
+                    "error_code": "interrupted",
+                }
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": step_id,
+                        "content": cls._tool_content_from_payload(payload),
+                    }
+                )
+                answered.add(step_id)
+                synthesized.append(payload)
+        return messages, synthesized
+
     @staticmethod
     def _status_from_events(events: list[dict]) -> RunState | None:
         status: RunState | None = None
@@ -2049,8 +2240,14 @@ class HarnessRuntime:
                     and not payload.get("stale")
                     and not payload.get("suspended")
                 ):
-                    completed_results[step_id] = payload
-                    result_seqs[step_id] = int(event["seq"])
+                    # A replayed result is history reconstruction.  Keep the
+                    # original settled result's seq so REWIND filtering still
+                    # uses the canonical execution point.
+                    if payload.get("replayed") and step_id in completed_results:
+                        pass
+                    else:
+                        completed_results[step_id] = payload
+                        result_seqs[step_id] = int(event["seq"])
                     # A replayed result is history reconstruction, not new
                     # progress since the last suspension.
                     if not payload.get("replayed"):
@@ -2097,6 +2294,12 @@ class HarnessRuntime:
                 previous = _coerce_state(payload.get("previous_state"))
                 if previous is not None:
                     previous_state = previous
+            elif event_type == "INSTRUCTION_APPENDED":
+                instruction = payload.get("instruction")
+                if isinstance(instruction, str) and instruction:
+                    messages.append(
+                        {"role": "user", "content": instruction}
+                    )
             elif event_type == "BUDGET_EXCEEDED":
                 status = RunState.WAITING_APPROVAL
                 last_budget_error_code = payload.get("code")
@@ -2225,6 +2428,16 @@ class HarnessRuntime:
                             "content": self._tool_content_from_payload(payload),
                         }
                     )
+
+        # A pause/crash after the assistant planned calls but before
+        # TOOL_REQUEST leaves no request event to settle.  Reconcile the final
+        # conversation directly so every assistant tool_call has a tool reply.
+        messages, reconciled = self._reconcile_unanswered_tool_calls(messages)
+        for payload in reconciled:
+            step_id = payload.get("step_id")
+            if isinstance(step_id, str):
+                used_step_ids.discard(step_id)
+        interrupted_results.extend(reconciled)
 
         if finish_payload is None:
             for event in reversed(events):
@@ -2561,23 +2774,20 @@ class HarnessRuntime:
         creator = getattr(self.workspace, "create_checkpoint", None)
         if not callable(creator):
             return
+        if await self._interrupt_pending(run_id):
+            return
         value = await self._call(creator, call["id"])
+        # An interrupt that landed while the checkpoint backend was running must
+        # not append a post-INTERRUPT_APPLIED CHECKPOINT_CREATED event.
+        if await self._interrupt_pending(run_id):
+            return
+        # A pause/cancel also stops before the checkpoint event and tool request.
+        self._raise_if_stopped(run_id)
         commit = _get(value, "commit_hash") or _get(value, "commit")
         if isinstance(commit, str) and commit:
             run["workspace_commit"] = commit
             run["workspace_commit_restored"] = False
-        checkpoints = run.setdefault("checkpoints", {})
-        order = run.setdefault("checkpoint_order", [])
-        if call["id"] not in order:
-            order.append(call["id"])
-        # Keep the pre-call conversation so REWIND can restore the exact step.
-        checkpoints[call["id"]] = {
-            "commit": commit,
-            "messages": _json_safe(run["messages"]),
-            "tool_calls": int(run.get("tool_calls") or 0),
-            "step": int(run.get("step") or 0),
-        }
-        seq = await self._append(
+        seq = await self._append_unless_interrupted(
             run_id,
             "CHECKPOINT_CREATED",
             {
@@ -2588,7 +2798,22 @@ class HarnessRuntime:
                 "tool_calls": int(run.get("tool_calls") or 0),
             },
         )
-        checkpoints[call["id"]]["seq"] = int(seq)
+        if seq is None:
+            # The workspace checkpoint side effect may exist, but it is not
+            # recorded after an interrupt applied.  No tool request follows.
+            return
+        checkpoints = run.setdefault("checkpoints", {})
+        order = run.setdefault("checkpoint_order", [])
+        if call["id"] not in order:
+            order.append(call["id"])
+        # Keep the pre-call conversation so REWIND can restore the exact step.
+        checkpoints[call["id"]] = {
+            "commit": commit,
+            "messages": _json_safe(run["messages"]),
+            "tool_calls": int(run.get("tool_calls") or 0),
+            "step": int(run.get("step") or 0),
+            "seq": int(seq),
+        }
 
     async def _execute_tool(
         self,
@@ -2943,7 +3168,7 @@ class HarnessRuntime:
             tool_calls=int(run["tool_calls"]),
             total_tokens=int(run["total_tokens"]),
             started_at=started,
-            finished_at=_utc_now(),
+            finished_at=_utc_now() if status in _TERMINAL_STATES else None,
         )
 
     async def _fail(
