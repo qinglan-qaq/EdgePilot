@@ -11,13 +11,22 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
+from eval.models import SpanRecord
 from eval.recorder import TraceRecorder
-from eval.replayer import ReplayMode, ReplayResult, TrajectoryReplayer
+from eval.replayer import (
+    ReplayMode,
+    ReplayResult,
+    TrajectoryReplayer,
+    _final_replay_spans,
+    _recorded_llm_responses,
+    _tool_index,
+)
 from runtime.barge_in import InterruptMode, InterruptRequest
 from runtime.engine import HarnessRuntime
 from runtime.models import HarnessError, LLMResponse
@@ -922,3 +931,145 @@ async def test_interrupted_llm_span_is_cancelled_and_replay_skips_it(
     assert result.tool_calls == 1
     assert result.total_tokens == 8
     assert registry.executions == []
+
+
+# -- rewind trajectory filtering ------------------------------------------
+
+_T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+_SPAN_COUNTER = 0
+
+
+def _synthetic_span(
+    span_type: str,
+    name: str,
+    second: int,
+    *,
+    status: str = "ok",
+    step_id: str | None = None,
+    args_hash: str | None = None,
+    seq: int | None = None,
+    input: dict | None = None,
+) -> SpanRecord:
+    global _SPAN_COUNTER
+    _SPAN_COUNTER += 1
+    attributes: dict = {}
+    if step_id is not None:
+        attributes["step_id"] = step_id
+    if args_hash is not None:
+        attributes["args_hash"] = args_hash
+    if seq is not None:
+        attributes["tool_call_seq"] = seq
+    start = _T0 + timedelta(seconds=second)
+    return SpanRecord(
+        trace_id="trace-rewind",
+        span_id=f"s{_SPAN_COUNTER:04d}",
+        type=span_type,
+        name=name,
+        start_time=start,
+        end_time=start + timedelta(milliseconds=1),
+        duration_ms=1,
+        status=status,
+        input=input or {},
+        output=(
+            {"ok": True, "data": {}}
+            if span_type == "TOOL_EXEC" and status == "ok"
+            else {"content": name, "tool_calls": [], "usage": {}}
+            if span_type == "LLM_CALL"
+            else None
+        ),
+        attributes=attributes,
+    )
+
+
+def _rewind_fixture() -> list[SpanRecord]:
+    return [
+        _synthetic_span("LLM_CALL", "plan-0", 0),
+        _synthetic_span(
+            "TOOL_EXEC", "harness.exec", 1,
+            step_id="call-mock-step-1", args_hash="a", seq=1,
+        ),
+        _synthetic_span("LLM_CALL", "plan-1", 2),
+        _synthetic_span(
+            "TOOL_EXEC", "harness.write_file", 3,
+            step_id="call-mock-step-2", args_hash="b", seq=2,
+        ),
+        _synthetic_span("LLM_CALL", "plan-2", 4),
+        _synthetic_span(
+            "TOOL_EXEC", "harness.exec", 5,
+            status="cancelled", step_id="call-mock-step-3",
+        ),
+        _synthetic_span(
+            "INTERRUPT", "barge_in", 6,
+            input={
+                "action": "rewind_and_branch",
+                "rewound_to_step_id": "call-mock-step-2",
+            },
+        ),
+        _synthetic_span("LLM_CALL", "plan-1", 7),
+        _synthetic_span(
+            "TOOL_EXEC", "harness.write_file", 8,
+            step_id="call-mock-step-2", args_hash="b", seq=3,
+        ),
+        _synthetic_span("LLM_CALL", "plan-2", 9),
+        _synthetic_span(
+            "TOOL_EXEC", "harness.exec", 10,
+            step_id="call-mock-step-3", args_hash="c", seq=4,
+        ),
+        _synthetic_span("LLM_CALL", "plan-3", 11),
+        _synthetic_span(
+            "TOOL_EXEC", "harness.read_file", 12,
+            step_id="call-mock-step-4", args_hash="d", seq=5,
+        ),
+        _synthetic_span("LLM_CALL", "plan-4", 13),
+    ]
+
+
+def test_rewind_trace_is_reduced_to_the_final_trajectory() -> None:
+    spans = _rewind_fixture()
+
+    replay_spans = _final_replay_spans(spans)
+
+    # plan0, exec1, plan1 (pre), then the post-rewind re-execution only.
+    assert [span.type for span in replay_spans] == [
+        "LLM_CALL",
+        "TOOL_EXEC",
+        "LLM_CALL",
+        "TOOL_EXEC",
+        "LLM_CALL",
+        "TOOL_EXEC",
+        "LLM_CALL",
+        "TOOL_EXEC",
+        "LLM_CALL",
+    ]
+    assert len(_recorded_llm_responses(replay_spans)) == 5
+
+    index = _tool_index(replay_spans)
+    assert sorted(index) == [
+        (1, "harness.exec", "a"),
+        (2, "harness.write_file", "b"),
+        (3, "harness.exec", "c"),
+        (4, "harness.read_file", "d"),
+    ]
+
+
+def test_linear_trace_is_not_rewritten() -> None:
+    spans = _rewind_fixture()[:6]
+    assert _final_replay_spans(spans) == spans
+
+
+def test_rewind_without_post_target_execution_falls_back_loudly() -> None:
+    spans = _rewind_fixture()
+    # Remove the post-rewind write so the trajectory cannot be reconstructed.
+    broken = [
+        span
+        for span in spans
+        if not (
+            span.type == "TOOL_EXEC"
+            and span.attributes.get("step_id") == "call-mock-step-2"
+            and span.start_time >= spans[6].start_time
+        )
+    ]
+    # Falling back to the raw span list means replay will fail on the missing
+    # ordinal instead of inventing a trajectory.
+    assert _final_replay_spans(broken) == broken
+

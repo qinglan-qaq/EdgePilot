@@ -267,6 +267,7 @@ def _tool_index(
     spans: list[SpanRecord],
 ) -> dict[tuple[int, str, str], dict]:
     index: dict[tuple[int, str, str], dict] = {}
+    ordinal = 0
     for span in spans:
         if span.type != "TOOL_EXEC":
             continue
@@ -290,7 +291,11 @@ def _tool_index(
                 f"TOOL_EXEC span {span.span_id} has no args_hash",
                 detail={"span_id": span.span_id},
             )
-        key = (seq, span.name, digest)
+        # Replay consumes calls in its own 1..N order.  Renumbering keeps that
+        # contract when a rewind trajectory drops pre-interrupt attempts whose
+        # recorded ordinals were global to the whole trace.
+        ordinal += 1
+        key = (ordinal, span.name, digest)
         if key in index:
             raise HarnessError(
                 "replay_trace_invalid",
@@ -315,6 +320,69 @@ def _tool_index(
             ) from exc
         index[key] = span.output
     return index
+
+
+def _span_step_id(span: SpanRecord) -> str | None:
+    attributes = span.attributes or {}
+    value = attributes.get("step_id")
+    if isinstance(value, str) and value:
+        return value
+    payload = span.input or {}
+    value = payload.get("step_id")
+    return value if isinstance(value, str) and value else None
+
+
+def _final_replay_spans(spans: list[SpanRecord]) -> list[SpanRecord]:
+    """Collapse a rewind branch to its final successful trajectory.
+
+    A ``REWIND_AND_BRANCH`` interrupt leaves two attempts in one trace: the
+    interrupted prefix and the post-rewind re-execution.  Replaying all of it
+    would hand the runtime a duplicate plan (and skip the recorded tool
+    ordinal).  The final trajectory is the prefix up to the target's plan plus
+    the post-interrupt spans starting at the re-executed target tool.  Traces
+    without such an interrupt are returned unchanged.
+    """
+    rewinds = [
+        span
+        for span in spans
+        if span.type == "INTERRUPT"
+        and (span.input or {}).get("action") == "rewind_and_branch"
+    ]
+    if not rewinds:
+        return list(spans)
+    interrupt = max(rewinds, key=lambda span: span.start_time)
+    payload = interrupt.input or {}
+    target = payload.get("rewound_to_step_id") or payload.get("target_step_id")
+    if not isinstance(target, str) or not target:
+        return list(spans)
+
+    prefix = [span for span in spans if span.start_time < interrupt.start_time]
+    post = [span for span in spans if span.start_time >= interrupt.end_time]
+
+    cut = next(
+        (
+            index
+            for index, span in enumerate(prefix)
+            if span.type == "TOOL_EXEC" and _span_step_id(span) == target
+        ),
+        None,
+    )
+    start = next(
+        (
+            index
+            for index, span in enumerate(post)
+            if span.type == "TOOL_EXEC" and _span_step_id(span) == target
+        ),
+        None,
+    )
+    if cut is None or start is None:
+        # The trace does not expose the target execution on both sides; never
+        # guess a trajectory that could fabricate outputs.
+        return list(spans)
+    combined = prefix[:cut] + post[start:]
+    return [
+        span for span in combined if span.type in ("LLM_CALL", "TOOL_EXEC")
+    ]
 
 
 def _recorded_llm_responses(spans: list[SpanRecord]) -> list[LLMResponse]:
@@ -634,11 +702,12 @@ class TrajectoryReplayer:
                     started=started,
                 )
 
-        index = _tool_index(spans)
+        replay_spans = _final_replay_spans(spans)
+        index = _tool_index(replay_spans)
         expected_sequence = sorted(index.keys())
         expected_tool_errors = _recorded_tool_errors(index)
-        expected_tokens = _recorded_tokens(spans)
-        expected_output = _recorded_final_output(spans)
+        expected_tokens = _recorded_tokens(replay_spans)
+        expected_output = _recorded_final_output(replay_spans)
         live_llm = llm_mode == "live"
 
         tools = RecordedTools(self.tool_registry, index)
@@ -648,8 +717,8 @@ class TrajectoryReplayer:
             llm = meter
             total_cost: float | None = None
         else:
-            llm = RecordedLLM(_recorded_llm_responses(spans))
-            total_cost = _recorded_cost(spans)
+            llm = RecordedLLM(_recorded_llm_responses(replay_spans))
+            total_cost = _recorded_cost(replay_spans)
 
         # recovery_ms is the replay preparation time: the snapshot restore
         # from initial_commit, excluding task execution.
@@ -991,11 +1060,12 @@ class TrajectoryReplayer:
     ) -> ReplayResult:
         # Validate the recorded tool index in both modes: a corrupt trace must
         # fail typed before any worktree is created.
-        index = _tool_index(spans)
+        replay_spans = _final_replay_spans(spans)
+        index = _tool_index(replay_spans)
         expected_sequence = sorted(index.keys())
         expected_tool_errors = _recorded_tool_errors(index)
-        expected_tokens = _recorded_tokens(spans)
-        expected_output = _recorded_final_output(spans)
+        expected_tokens = _recorded_tokens(replay_spans)
+        expected_output = _recorded_final_output(replay_spans)
         live_llm = llm_mode == "live"
 
         meter: _MeteredLLM | None = None
@@ -1004,8 +1074,8 @@ class TrajectoryReplayer:
             llm = meter
             total_cost: float | None = None
         else:
-            llm = RecordedLLM(_recorded_llm_responses(spans))
-            total_cost = _recorded_cost(spans)
+            llm = RecordedLLM(_recorded_llm_responses(replay_spans))
+            total_cost = _recorded_cost(replay_spans)
 
         snapshotter: Any = None
         target: Path | None = None
