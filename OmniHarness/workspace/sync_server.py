@@ -16,6 +16,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import uuid
 from contextlib import suppress
 from datetime import datetime, timezone
@@ -65,18 +66,41 @@ class _Connection:
     def __init__(self, websocket: WebSocket, queue_size: int) -> None:
         self.websocket = websocket
         self.queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=queue_size)
+        self.closed = asyncio.Event()
         self.sender_task = asyncio.create_task(self._send_loop())
 
     async def _send_loop(self) -> None:
-        while True:
-            payload = await self.queue.get()
-            try:
-                await self.websocket.send_json(payload)
-            except Exception:
-                # The receive loop owns cleanup; a dead socket ends the sender.
-                return
-            finally:
-                self.queue.task_done()
+        try:
+            while True:
+                payload = await self.queue.get()
+                try:
+                    await self.websocket.send_json(payload)
+                except Exception:
+                    # The receive loop owns cleanup; a dead socket ends the
+                    # sender and wakes any producers blocked on the queue.
+                    return
+                finally:
+                    self.queue.task_done()
+        finally:
+            self.closed.set()
+
+    async def enqueue(self, payload: dict[str, Any]) -> bool:
+        """Offer a frame, returning False if the connection closed first."""
+        if self.closed.is_set():
+            return False
+        put_task = asyncio.create_task(self.queue.put(payload))
+        closed_task = asyncio.create_task(self.closed.wait())
+        try:
+            await asyncio.wait(
+                {put_task, closed_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for task in (put_task, closed_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(put_task, closed_task, return_exceptions=True)
+        return put_task.done() and not put_task.cancelled()
 
 
 class ConnectionManager:
@@ -91,26 +115,33 @@ class ConnectionManager:
         self._connections.setdefault(workspace_id, set()).add(connection)
         return connection
 
-    async def disconnect(self, workspace_id: str, connection: _Connection) -> None:
+    def _remove(self, workspace_id: str, connection: _Connection) -> None:
         connections = self._connections.get(workspace_id)
         if connections is not None:
             connections.discard(connection)
             if not connections:
                 self._connections.pop(workspace_id, None)
+
+    async def disconnect(self, workspace_id: str, connection: _Connection) -> None:
+        self._remove(workspace_id, connection)
         connection.sender_task.cancel()
         with suppress(asyncio.CancelledError):
             await connection.sender_task
 
-    async def send(self, connection: _Connection, payload: dict[str, Any]) -> None:
+    async def send(self, connection: _Connection, payload: dict[str, Any]) -> bool:
         # Bounded queue: a slow client blocks the producer instead of dropping
-        # frames, matching the transport's backpressure contract.
-        await connection.queue.put(payload)
+        # frames, but a closed connection never blocks.
+        return await connection.enqueue(payload)
 
     async def broadcast(self, workspace_id: str, payload: dict[str, Any]) -> int:
         connections = list(self._connections.get(workspace_id, ()))
+        delivered = 0
         for connection in connections:
-            await connection.queue.put(payload)
-        return len(connections)
+            if connection.closed.is_set() or not await connection.enqueue(payload):
+                self._remove(workspace_id, connection)
+                continue
+            delivered += 1
+        return delivered
 
     def count(self, workspace_id: str) -> int:
         return len(self._connections.get(workspace_id, ()))
@@ -177,15 +208,48 @@ def _status_for(code: str) -> int:
         return 401
     if code.endswith("_not_found"):
         return 404
-    if code == "workspace_busy":
+    if code in {"workspace_busy", "sync_conflict"}:
         return 409
     if code == "quota_exceeded":
         return 413
-    if code in {"engine_unavailable", "engine_sync_failed", "checkpoint_failed"}:
+    if code in {
+        "engine_unavailable",
+        "engine_sync_failed",
+        "checkpoint_failed",
+        "sync_apply_failed",
+    }:
         return 503
     if code == "internal_error":
         return 500
     return 400
+
+
+def _validate_cloud_path(rel_path: str) -> str:
+    """Lexically validate a cloud-notify path before any engine access."""
+    if not isinstance(rel_path, str) or not rel_path:
+        raise HarnessError("path_escape", "path must not be empty")
+    if "\x00" in rel_path:
+        raise HarnessError("path_escape", "path must not contain NUL")
+    if "\\" in rel_path:
+        raise HarnessError(
+            "path_escape", f"backslashes are not allowed: {rel_path!r}"
+        )
+    if rel_path.startswith("/") or re.match(r"^[a-zA-Z]:", rel_path):
+        raise HarnessError(
+            "path_escape", f"absolute paths are not allowed: {rel_path!r}"
+        )
+    parts: list[str] = []
+    for part in rel_path.split("/"):
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            raise HarnessError(
+                "path_escape", f"path must not contain '..': {rel_path!r}"
+            )
+        parts.append(part)
+    if not parts:
+        raise HarnessError("path_escape", f"path must point to a file: {rel_path!r}")
+    return "/".join(parts)
 
 
 def _error_body(exc: HarnessError, request: Request) -> dict[str, Any]:
@@ -327,6 +391,30 @@ class SyncGateway:
                 detail={"cause": str(exc)},
             ) from exc
 
+        if result.conflicts:
+            if self.store is not None:
+                self._persist_conflicts(
+                    workspace_id, event_id, msg, result.conflicts
+                )
+            raise HarnessError(
+                "sync_conflict",
+                "workspace engine reported sync conflicts",
+                detail={
+                    "conflicts": result.conflicts,
+                    "revision": result.revision,
+                },
+            )
+
+        if result.failed:
+            raise HarnessError(
+                "sync_apply_failed",
+                "workspace engine failed to apply sync batch",
+                detail={
+                    "failed": result.failed,
+                    "revision": result.revision,
+                },
+            )
+
         if self.checkpoint_on_sync:
             try:
                 await self.engine.create_checkpoint(
@@ -355,6 +443,29 @@ class SyncGateway:
             self.store.update_revision(workspace_id, result.revision)
 
         return self._ack(msg, workspace_id, result.revision)
+
+    def _persist_conflicts(
+        self,
+        workspace_id: str,
+        event_id: str,
+        msg: dict,
+        conflicts: list[dict],
+    ) -> None:
+        if self.store is None:
+            return
+        for item in conflicts:
+            path = str(item.get("path") or msg["path"])
+            self.store.add_conflict(
+                workspace_id,
+                str(item.get("event_id") or event_id),
+                path=path,
+                local_sha256=item.get("local_sha256") or msg["sha256"],
+                remote_sha256=item.get("remote_sha256")
+                or item.get("actual_sha256"),
+                base_sha256=item.get("base_sha256") or msg.get("base_sha256"),
+                local_conflict_path=item.get("local_conflict_path")
+                or f"{path}.local.conflict",
+            )
 
     def _ack(self, msg: dict, workspace_id: str, revision: int) -> dict[str, Any]:
         return {
@@ -386,11 +497,19 @@ class SyncGateway:
 
         revision = self.store.get_revision(workspace_id) if self.store else 0
         notified = 0
-        for rel_path in changed_paths:
+        for raw_path in changed_paths:
+            # Validate before touching the engine. The gateway must never hand
+            # an escaping/absolute/backslash/NUL path to read_file.
+            rel_path = _validate_cloud_path(raw_path)
             try:
                 data = await self.engine.read_file(workspace_id, rel_path)
-            except HarnessError:
-                raise
+            except FileNotFoundError:
+                data = None
+            except HarnessError as exc:
+                if exc.code in {"file_not_found", "not_found"}:
+                    data = None
+                else:
+                    raise
             except Exception as exc:
                 raise HarnessError(
                     "engine_sync_failed",
@@ -399,24 +518,38 @@ class SyncGateway:
                     detail={"path": rel_path, "cause": str(exc)},
                 ) from exc
 
-            digest = hashlib.sha256(data).hexdigest()
-            message = {
-                "msg_id": str(uuid.uuid4()),
-                "event_id": str(uuid.uuid4()),
-                "workspace_id": workspace_id,
-                "device_id": "cloud-gateway",
-                "revision": revision,
-                "operation": "UPSERT",
-                "path": rel_path,
-                "sha256": digest,
-                "base_sha256": None,
-                "patch_or_content": {
-                    "kind": "full",
+            if data is None:
+                message = {
+                    "msg_id": str(uuid.uuid4()),
+                    "event_id": str(uuid.uuid4()),
+                    "workspace_id": workspace_id,
+                    "device_id": "cloud-gateway",
+                    "revision": revision,
+                    "operation": "DELETE",
+                    "path": rel_path,
+                    "base_sha256": None,
+                    "timestamp": _utc_timestamp(),
+                }
+            else:
+                digest = hashlib.sha256(data).hexdigest()
+                message = {
+                    "msg_id": str(uuid.uuid4()),
+                    "event_id": str(uuid.uuid4()),
+                    "workspace_id": workspace_id,
+                    "device_id": "cloud-gateway",
+                    "revision": revision,
+                    "operation": "UPSERT",
+                    "path": rel_path,
                     "sha256": digest,
-                    "data_b64": base64.b64encode(data).decode("ascii"),
-                },
-                "timestamp": _utc_timestamp(),
-            }
+                    "base_sha256": None,
+                    "patch_or_content": {
+                        "kind": "full",
+                        "sha256": digest,
+                        "data_b64": base64.b64encode(data).decode("ascii"),
+                    },
+                    "timestamp": _utc_timestamp(),
+                }
+
             try:
                 validate_message(message)
             except jsonschema.ValidationError as exc:
@@ -427,11 +560,11 @@ class SyncGateway:
                 ) from exc
 
             await self.connections.broadcast(workspace_id, message)
-            if self.store is not None:
+            if data is not None and self.store is not None:
                 self.store.upsert_file(
                     workspace_id,
                     rel_path,
-                    sha256=digest,
+                    sha256=message["sha256"],
                     size=len(data),
                     mode=0o644,
                 )
