@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -38,6 +39,8 @@ from .models import (
 from .state_store import StateStore
 
 _TERMINAL_STATES = frozenset({RunState.COMPLETED, RunState.FAILED})
+
+logger = logging.getLogger(__name__)
 
 
 class _RunPaused(Exception):
@@ -317,8 +320,10 @@ class HarnessRuntime:
         ``reason`` is metadata only: the stable error code is always
         ``"cancelled"``.  An unknown run raises ``run_not_found``; a terminal
         run is an idempotent no-op (no duplicate ``RUN_FINISHED`` and no second
-        sandbox release).  Only the sandbox process group is killed; the
-        runtime never stops or deletes the sandbox/workspace volume.
+        sandbox release).  Raising for an unknown run is deliberate: cancel
+        must never fabricate a FAILED run that was never created.  Only the
+        sandbox process group is killed; the runtime never stops or deletes the
+        sandbox/workspace volume.
         """
         run = await self._load_run(run_id)
         if run["status"] in _TERMINAL_STATES:
@@ -340,7 +345,7 @@ class HarnessRuntime:
                 error_code="cancelled",
                 reason=reason,
             )
-        await self._release_sandbox(run)
+        await self._release_sandbox(run_id, run)
 
     async def start(
         self,
@@ -424,6 +429,13 @@ class HarnessRuntime:
         the runtime refuses to guess which side effects already happened.
         Settled tool results are never executed again.  Terminal runs return
         their persisted result without calling the LLM or any tool.
+
+        Resuming a paused run restores ``PAUSE.previous_state`` and appends
+        ``RESUME``.  In that event, ``previous_state`` has the same value as
+        ``state``: it names the state the run was resumed into.  The earlier
+        ``PAUSE`` event remains the authoritative record of where the pause
+        happened, so re-reading the stream never mistakes ``RESUME`` for a new
+        pause origin.
         """
         replay = await self._replay_state(run_id)
         run = replay["run"]
@@ -775,6 +787,16 @@ class HarnessRuntime:
             raise HarnessError(
                 "run_terminal", f"run {run_id} is already finished"
             )
+        # A pause/cancel flips the control flags before taking this lock, so a
+        # transition already queued behind PAUSE must not move the run out of
+        # INTERRUPTED.  FAILED stays allowed because that is the cancel path;
+        # resume uses a fresh control whose pause flag is clear.
+        control = self._controls.get(run_id)
+        if control is not None and target is not RunState.FAILED:
+            if control.cancel:
+                raise _RunCancelled()
+            if control.pause:
+                raise _RunPaused()
         allowed = _LEGAL_TRANSITIONS.get(previous, frozenset())
         if target not in allowed:
             raise HarnessError(
@@ -846,6 +868,12 @@ class HarnessRuntime:
             {"status": status.value, **payload},
         )
         run["finished"] = True
+        # Remember the terminal outcome so a late runtime error cannot rewrite
+        # a concurrent cancel into run_terminal in the returned RunResult.
+        if status == RunState.FAILED:
+            run["terminal_error_code"] = payload.get("error_code") or "runtime_error"
+        else:
+            run["terminal_error_code"] = None
 
     @staticmethod
     def _status_from_events(events: list[dict]) -> RunState | None:
@@ -1325,12 +1353,14 @@ class HarnessRuntime:
         self._statuses[run_id] = run["status"]
         return run
 
-    async def _release_sandbox(self, run: dict[str, Any]) -> None:
+    async def _release_sandbox(
+        self, run_id: str, run: dict[str, Any]
+    ) -> None:
         """Kill the run's sandbox process group; never touch the workspace.
 
         Cancellation is terminal before this runs, so a failed release only
         means an orphaned process group; it must not make ``cancel`` raise or
-        delete the workspace/volume.
+        delete the workspace/volume, but it is logged for operators.
         """
         killer = getattr(self.sandbox, "kill_process_group", None)
         if not callable(killer):
@@ -1340,8 +1370,13 @@ class HarnessRuntime:
             return
         try:
             await self._call(killer, sandbox_id, None)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(
+                "sandbox release failed for run %s on sandbox %s: %s",
+                run_id,
+                sandbox_id,
+                exc,
+            )
 
     @staticmethod
     def _sandbox_id(run: dict[str, Any]) -> str | None:
@@ -1542,13 +1577,28 @@ class HarnessRuntime:
             code = "runtime_error"
         run = self._runs.get(run_id)
         if run is not None and run["status"] in _TERMINAL_STATES:
-            # Never append a second RUN_FINISHED after a terminal state.
+            # Never append a second RUN_FINISHED after a terminal state, and
+            # never let a late run_terminal guard overwrite the persisted
+            # outcome.  A concurrent cancel has already written
+            # RUN_FINISHED(error_code="cancelled").
+            if run["status"] == RunState.COMPLETED:
+                error_code = None
+            else:
+                terminal_code = run.get("terminal_error_code")
+                control = self._controls.get(run_id)
+                if not isinstance(terminal_code, str) or not terminal_code:
+                    terminal_code = (
+                        "cancelled"
+                        if control is not None and control.cancel
+                        else code
+                    )
+                error_code = terminal_code
             return self._result(
                 run_id,
                 trace_id,
                 run["status"],
                 started,
-                error_code=None if run["status"] == RunState.COMPLETED else code,
+                error_code=error_code,
             )
         if run is not None:
             try:

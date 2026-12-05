@@ -8,6 +8,7 @@ events and bounded polling; there are no fixed-duration sleeps.
 from __future__ import annotations
 
 import asyncio
+import threading
 from datetime import datetime, timezone
 
 import pytest
@@ -100,6 +101,53 @@ class GatedTools(FakeTools):
         return ToolResult(ok=True, data={"name": name})
 
 
+class _OneShotThreadGate:
+    """Block one store call in its worker thread, deterministically."""
+
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self._used = False
+        self._guard = threading.Lock()
+
+    def block(self) -> bool:
+        with self._guard:
+            if self._used:
+                return False
+            self._used = True
+        self.entered.set()
+        if not self.release.wait(timeout=5):
+            raise AssertionError("slow store gate was never released")
+        return True
+
+
+class SlowObservingSnapshotStore(SQLiteStateStore):
+    """Store boundary double whose first OBSERVING snapshot blocks."""
+
+    def __init__(self, path) -> None:
+        super().__init__(path)
+        self.gate = _OneShotThreadGate()
+
+    def save_snapshot(self, run_id, seq, state, workspace_commit) -> None:
+        if state.get("state") == RunState.OBSERVING.value:
+            self.gate.block()
+        super().save_snapshot(run_id, seq, state, workspace_commit)
+
+
+class SlowToolResultStore(SQLiteStateStore):
+    """Store boundary double whose first TOOL_RESULT append blocks."""
+
+    def __init__(self, path) -> None:
+        super().__init__(path)
+        self.gate = _OneShotThreadGate()
+
+    def append_event(self, run_id, event_type, payload) -> int:
+        if event_type == "TOOL_RESULT":
+            self.gate.block()
+        return super().append_event(run_id, event_type, payload)
+
+
+
 def seed_observing_run(
     store: SQLiteStateStore, run_id: str, sandbox_id: str = "sb-observing"
 ) -> None:
@@ -163,7 +211,7 @@ def seed_observing_run(
 
 
 @pytest.mark.asyncio
-async def test_pause_in_observing_then_resume_restores_state(
+async def test_resume_restores_previous_state(
     store: SQLiteStateStore,
 ) -> None:
     run_id = "run-observing"
@@ -217,6 +265,100 @@ async def test_pause_in_observing_then_resume_restores_state(
 
 
 @pytest.mark.asyncio
+async def test_pause_is_not_undone_by_queued_transition(tmp_path) -> None:
+    """A transition already queued behind PAUSE must not leave INTERRUPTED."""
+    store = SlowObservingSnapshotStore(tmp_path / "slow-snapshot.db")
+    run_id = "run-pause-queued"
+    try:
+        runtime = make_runtime(
+            store,
+            ScriptedLLM([LLMResponse(tool_calls=[tool_call("c1")])]),
+            FakeTools(),
+        )
+        task = asyncio.create_task(
+            runtime.start({"goal": "queued pause"}, run_id=run_id)
+        )
+
+        # The loop holds the run lock while the OBSERVING snapshot blocks.
+        await wait_for(store.gate.entered.is_set)
+        pause_task = asyncio.create_task(runtime.pause(run_id))
+        # Let pause set its control flag and queue itself on the run lock before
+        # the loop continues to OBSERVING -> PLANNING.
+        await asyncio.sleep(0)
+        store.gate.release.set()
+
+        await pause_task
+        result = await task
+
+        assert await runtime.status(run_id) == RunState.INTERRUPTED
+        assert result.status == RunState.INTERRUPTED
+        events = store.load_events(run_id)
+        assert events[-1]["type"] == "PAUSE"
+        assert not any(
+            event["type"] == "STATE_CHANGED"
+            and event["payload"].get("from") == RunState.INTERRUPTED.value
+            for event in events
+        ), "a queued transition moved the paused run out of INTERRUPTED"
+
+        # The pause is durable: a fresh runtime resumes from OBSERVING.
+        fresh = make_runtime(
+            store,
+            ScriptedLLM([LLMResponse(content="resumed")]),
+            FakeTools(),
+        )
+        resumed = await fresh.resume(run_id)
+        assert resumed.status == RunState.COMPLETED
+        assert (
+            events_of(store, run_id, "RESUME")[0]["payload"]["state"]
+            == RunState.OBSERVING.value
+        )
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_cancel_race_prefers_persisted_cancelled_outcome(tmp_path) -> None:
+    """A late run_terminal guard must not rewrite cancelled into the result."""
+    store = SlowToolResultStore(tmp_path / "slow-tool-result.db")
+    run_id = "run-cancel-race"
+    sandbox = FakeSandbox()
+    try:
+        runtime = make_runtime(
+            store,
+            ScriptedLLM([LLMResponse(tool_calls=[tool_call("c1")])]),
+            FakeTools(),
+            sandbox=sandbox,
+        )
+        task = asyncio.create_task(
+            runtime.start(
+                {"goal": "cancel race", "sandbox_id": "sb-race"},
+                run_id=run_id,
+            )
+        )
+
+        # The loop holds the run lock while TOOL_RESULT is being appended.
+        await wait_for(store.gate.entered.is_set)
+        cancel_task = asyncio.create_task(runtime.cancel(run_id))
+        await asyncio.sleep(0)  # let cancel queue on the run lock
+        store.gate.release.set()
+
+        await cancel_task
+        result = await task
+
+        assert result.status == RunState.FAILED
+        assert result.error_code == "cancelled"
+        assert sandbox.killed == [("sb-race", None)]
+
+        finished = events_of(store, run_id, "RUN_FINISHED")
+        assert len(finished) == 1
+        assert finished[0]["payload"]["status"] == RunState.FAILED.value
+        assert finished[0]["payload"]["error_code"] == "cancelled"
+        assert store.load_events(run_id)[-1]["type"] == "RUN_FINISHED"
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
 async def test_pause_during_running_tool_stops_after_current_await(
     store: SQLiteStateStore,
 ) -> None:
@@ -265,7 +407,7 @@ async def test_pause_during_running_tool_stops_after_current_await(
 
 
 @pytest.mark.asyncio
-async def test_cancel_running_marks_failed_and_releases_sandbox(
+async def test_cancel_marks_failed_and_releases_sandbox(
     store: SQLiteStateStore,
 ) -> None:
     run_id = "run-cancel-tool"
