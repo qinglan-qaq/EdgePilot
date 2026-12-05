@@ -133,6 +133,34 @@ func TestParseConfigRejectsDBInsideLocalDir(t *testing.T) {
 	}
 }
 
+func TestParseConfigContainerDefaultDB(t *testing.T) {
+	root := t.TempDir()
+	localDir := filepath.Join(root, "workspace")
+	if err := os.MkdirAll(localDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dbDir := filepath.Join(root, "edge-data")
+	env := map[string]string{"HARNESS_DEFAULT_DB_DIR": dbDir}
+
+	cfg, err := parseConfig(requiredFlags(localDir), envFunc(env))
+	if err != nil {
+		t.Fatalf("parseConfig: %v", err)
+	}
+	if want := filepath.Join(dbDir, ".harness_sync.db"); cfg.DBPath != want {
+		t.Errorf("DBPath = %q, want %q", cfg.DBPath, want)
+	}
+
+	// An explicit --db still wins over the container default.
+	explicit := filepath.Join(root, "explicit.db")
+	cfg, err = parseConfig(append(requiredFlags(localDir), "--db", explicit), envFunc(env))
+	if err != nil {
+		t.Fatalf("parseConfig(explicit): %v", err)
+	}
+	if cfg.DBPath != explicit {
+		t.Errorf("DBPath = %q, want %q", cfg.DBPath, explicit)
+	}
+}
+
 func TestParseConfigClampsDebounce(t *testing.T) {
 	root := t.TempDir()
 	localDir := filepath.Join(root, "workspace")

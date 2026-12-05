@@ -19,6 +19,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 import uuid
 from contextlib import suppress
 from datetime import datetime, timezone
@@ -54,6 +55,8 @@ CHUNK_SIZE = 262144
 # Conservative number of 256 KiB chunks per outbound frame: ~5 MiB raw,
 # ~6.7 MiB after base64, safely under the 8 MiB frame limit.
 CHUNKS_PER_FRAME = 20
+CHUNK_BUFFER_TTL_SEC = 300.0
+MAX_CHUNK_BUFFERS = 8
 DEFAULT_WORKSPACES_ROOT = "/data/workspaces"
 DEFAULT_SEND_QUEUE_SIZE = 64
 WORKSPACE_ID_PATTERN = r"^[a-zA-Z0-9_-]{1,64}$"
@@ -818,8 +821,8 @@ class SyncGateway:
                 collected = self._collect_chunks(workspace_id, msg, content, path)
                 if collected is None:
                     return None
-                data, pending_acks = collected
-                base_for_op = content.get("base_sha256") or base_for_op
+                data, pending_acks, chunk_base = collected
+                base_for_op = content.get("base_sha256") or base_for_op or chunk_base
             else:
                 data = _assemble_chunks(content, expected_sha)
         elif kind == "unified_diff":
@@ -870,9 +873,15 @@ class SyncGateway:
             )
         return acks
 
+    def _prune_chunk_buffers(self) -> None:
+        now = time.monotonic()
+        for key, buffer in list(self._chunk_buffers.items()):
+            if now - buffer["updated"] > CHUNK_BUFFER_TTL_SEC:
+                self._chunk_buffers.pop(key, None)
+
     def _collect_chunks(
         self, workspace_id: str, msg: dict, content: dict, path: str
-    ) -> tuple[bytes, list[str]] | None:
+    ) -> tuple[bytes, list[str], str | None] | None:
         """Accumulate one multi-frame chunk push.
 
         Frames share ``event_id``; sequence metadata lives in
@@ -907,15 +916,26 @@ class SyncGateway:
                 detail={"chunk_size": chunk_size},
             )
 
+        self._prune_chunk_buffers()
         buffer = self._chunk_buffers.get(event_id)
+        frame_base = msg.get("base_sha256")
+        if frame_base == "":
+            frame_base = None
         if buffer is None:
+            if len(self._chunk_buffers) >= MAX_CHUNK_BUFFERS:
+                oldest = min(
+                    self._chunk_buffers,
+                    key=lambda key: self._chunk_buffers[key]["updated"],
+                )
+                self._chunk_buffers.pop(oldest, None)
             buffer = {
                 "path": path,
                 "full_sha256": full_sha.lower(),
                 "total_size": total_size,
                 "chunks": {},
                 "msg_ids": [],
-                "base_sha256": msg.get("base_sha256"),
+                "base_sha256": frame_base,
+                "updated": time.monotonic(),
             }
             self._chunk_buffers[event_id] = buffer
         elif (
@@ -929,6 +949,21 @@ class SyncGateway:
                 "chunk frames disagree on path, sha256 or total_size",
                 detail={"event_id": event_id},
             )
+        else:
+            if (
+                buffer["base_sha256"] is not None
+                and frame_base is not None
+                and buffer["base_sha256"] != frame_base
+            ):
+                self._chunk_buffers.pop(event_id, None)
+                raise HarnessError(
+                    "sync_protocol_invalid",
+                    "chunk frames disagree on base_sha256",
+                    detail={"event_id": event_id},
+                )
+            if buffer["base_sha256"] is None:
+                buffer["base_sha256"] = frame_base
+            buffer["updated"] = time.monotonic()
 
         chunks = content.get("chunks")
         if not isinstance(chunks, list) or not chunks:
@@ -996,8 +1031,9 @@ class SyncGateway:
                 "assembled full_sha256 mismatch",
                 detail={"expected": full_sha, "actual": digest},
             )
+        base_sha = buffer["base_sha256"]
         self._chunk_buffers.pop(event_id, None)
-        return bytes(assembled), list(buffer["msg_ids"])
+        return bytes(assembled), list(buffer["msg_ids"]), base_sha
 
     async def _apply_diff_content(
         self,
@@ -1536,7 +1572,7 @@ class SyncGateway:
                 "operation": "UPSERT",
                 "path": rel_path,
                 "sha256": digest,
-                "base_sha256": base_sha if not messages else None,
+                "base_sha256": base_sha,
                 "patch_or_content": {
                     "kind": "chunks",
                     "chunk_size": CHUNK_SIZE,

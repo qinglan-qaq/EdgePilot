@@ -206,18 +206,24 @@ func parseConfig(args []string, getenv func(string) string) (Config, error) {
 	cfg.DebounceMS = clampDuration(cfg.DebounceMS, debounceMinMS, debounceMaxMS)
 
 	if cfg.DBPath == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return Config{}, fmt.Errorf("resolve default db path: %w", err)
+		if dir := strings.TrimSpace(getenv("HARNESS_DEFAULT_DB_DIR")); dir != "" {
+			// Container convention from spec §7.2.2: a fixed WAL outside the
+			// synced tree, independent of the process home directory.
+			cfg.DBPath = filepath.Join(dir, ".harness_sync.db")
+		} else {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return Config{}, fmt.Errorf("resolve default db path: %w", err)
+			}
+			base := filepath.Join(home, ".omniharness")
+			candidate := filepath.Join(base, cfg.WorkspaceID+".db")
+			// Keep a workspace id with traversal segments from escaping the
+			// default database directory.
+			if !pathWithin(resolvePath(base), resolvePath(candidate)) {
+				return Config{}, fmt.Errorf("workspace id %q is not a safe default database name; pass --db", cfg.WorkspaceID)
+			}
+			cfg.DBPath = candidate
 		}
-		base := filepath.Join(home, ".omniharness")
-		candidate := filepath.Join(base, cfg.WorkspaceID+".db")
-		// Keep a workspace id with traversal segments from escaping the
-		// default database directory.
-		if !pathWithin(resolvePath(base), resolvePath(candidate)) {
-			return Config{}, fmt.Errorf("workspace id %q is not a safe default database name; pass --db", cfg.WorkspaceID)
-		}
-		cfg.DBPath = candidate
 	}
 
 	if err := ensureDBOutsideLocalDir(cfg.LocalDir, cfg.DBPath); err != nil {

@@ -25,7 +25,7 @@ import (
 
 const (
 	workspaceID = "ws1"
-	testTimeout = 10 * time.Second
+	testTimeout = 5 * time.Second
 )
 
 type fakeTransport struct {
@@ -202,7 +202,7 @@ func TestManifestIncludesStoreTombstones(t *testing.T) {
 }
 
 func TestInboundUpsertSuppressesWatcherEcho(t *testing.T) {
-	loop, st, local, ft := newTestLoop(t, 120*time.Millisecond)
+	loop, st, local, ft := newTestLoop(t, 2*time.Second)
 	data := []byte("cloud\n")
 	eventID := "00000000-0000-4000-8000-0000000000b1"
 
@@ -228,12 +228,22 @@ func TestInboundUpsertSuppressesWatcherEcho(t *testing.T) {
 		t.Fatalf("echo uploaded %d UPSERT frames", len(upserts))
 	}
 
-	// Once the window expires a real local change is uploaded again.
-	eventually(t, "suppress window expiry", func() bool {
-		loop.HandleEvent(watcher.Event{Path: "a.py", Op: "WRITE", SHA256: digest([]byte("local\n"))})
-		pending, _ := st.Pending()
-		return len(pending) == 1
-	})
+	// A different hash is a real local edit inside the same 2s window and
+	// must not be swallowed by a path-wide suppress key.
+	different := []byte("local\n")
+	writeFile(t, local, "a.py", different)
+	loop.HandleEvent(watcher.Event{Path: "a.py", Op: "WRITE", SHA256: digest(different)})
+	pending, err = st.Pending()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 {
+		t.Fatalf("different-hash edit produced %d pending events", len(pending))
+	}
+	upserts := ft.find("UPSERT", "a.py")
+	if len(upserts) != 1 || upserts[0]["sha256"] != digest(different) {
+		t.Fatalf("different-hash edit was not uploaded: %#v", upserts)
+	}
 }
 
 func TestInboundUpsertIsAtomicAndValidated(t *testing.T) {
@@ -414,7 +424,7 @@ func TestInboundMultiFrameChunksOverEightMiB(t *testing.T) {
 	// 9 MiB forces multiple chunk frames and cannot fit one 8 MiB frame.
 	data := bytes.Repeat([]byte("0123456789abcdef"), (9*1024*1024)/16)
 	eventID := "00000000-0000-4000-8000-000000000101"
-	frames := chunkFrames(eventID, "big.bin", data, 18)
+	frames := chunkFrames(eventID, "big.bin", data, 18, "")
 
 	for index, frame := range frames {
 		loop.HandleMessage(frame)
@@ -436,7 +446,7 @@ func TestInboundMultiFrameChunksOverEightMiB(t *testing.T) {
 	}
 }
 
-func chunkFrames(eventID, path string, data []byte, perFrame int) []map[string]any {
+func chunkFrames(eventID, path string, data []byte, perFrame int, base string) []map[string]any {
 	chunkSize := 262144
 	var all []map[string]any
 	pieces := make([]any, 0, (len(data)+chunkSize-1)/chunkSize)
@@ -458,7 +468,7 @@ func chunkFrames(eventID, path string, data []byte, perFrame int) []map[string]a
 		if end > len(pieces) {
 			end = len(pieces)
 		}
-		all = append(all, map[string]any{
+		frame := map[string]any{
 			"msg_id":       fmt.Sprintf("00000000-0000-4000-8000-%012d", len(all)+1),
 			"event_id":     eventID,
 			"workspace_id": workspaceID,
@@ -476,9 +486,100 @@ func chunkFrames(eventID, path string, data []byte, perFrame int) []map[string]a
 			},
 			"chunk_index": len(all),
 			"chunk_count": totalFrames,
-		})
+		}
+		if base != "" {
+			frame["base_sha256"] = base
+		}
+		all = append(all, frame)
 	}
 	return all
+}
+
+func TestChunkedUploadCarriesBaseOnEveryFrame(t *testing.T) {
+	loop, st, local, ft := newTestLoop(t, 100*time.Millisecond)
+	base := []byte("base\n")
+	if err := st.Append(store.Event{EventID: "00000000-0000-4000-8000-000000000301", Path: "big.bin", Op: "WRITE", SHA256: digest(base)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkAck("00000000-0000-4000-8000-000000000301", 1, digest(base)); err != nil {
+		t.Fatal(err)
+	}
+	data := bytes.Repeat([]byte("abcdefgh"), (6*1024*1024)/8)
+	writeFile(t, local, "big.bin", data)
+
+	loop.HandleEvent(watcher.Event{Path: "big.bin", Op: "CREATE", SHA256: digest(data)})
+
+	frames := ft.find("UPSERT", "big.bin")
+	if len(frames) < 2 {
+		t.Fatalf("chunked upload frames = %d, want >=2", len(frames))
+	}
+	for index, frame := range frames {
+		if frame["base_sha256"] != digest(base) {
+			t.Fatalf("frame %d base = %#v, want %s", index, frame["base_sha256"], digest(base))
+		}
+		if frame["event_id"] != frames[0]["event_id"] {
+			t.Fatalf("frame %d event_id changed", index)
+		}
+	}
+}
+
+func TestInboundChunkedConflictWithStaleBasePreservesLocalVersion(t *testing.T) {
+	loop, _, local, ft := newTestLoop(t, 100*time.Millisecond)
+	localData := []byte("LOCAL\n")
+	writeFile(t, local, "big.bin", localData)
+	// >5 MiB forces chunk frames; the cloud was based on a different version.
+	cloudData := bytes.Repeat([]byte("0123456789abcdef"), (6*1024*1024)/16)
+	staleBase := digest([]byte("stale\n"))
+	eventID := "00000000-0000-4000-8000-000000000401"
+	frames := chunkFrames(eventID, "big.bin", cloudData, 18, staleBase)
+
+	for index, frame := range frames {
+		loop.HandleMessage(frame)
+		if index < len(frames)-1 {
+			if _, err := os.Stat(filepath.Join(local, "big.bin.local.conflict")); err == nil {
+				t.Fatal("conflict file created before the final frame")
+			}
+		}
+	}
+
+	if got := readFile(t, local, "big.bin"); !bytes.Equal(got, cloudData) {
+		t.Fatalf("cloud version not applied (%d bytes)", len(got))
+	}
+	if got := readFile(t, local, "big.bin.local.conflict"); !bytes.Equal(got, localData) {
+		t.Fatalf("local version was not preserved: %q", got)
+	}
+	if len(ft.find("CONFLICT", "big.bin")) == 0 {
+		t.Fatal("chunked conflict did not emit CONFLICT")
+	}
+}
+
+func TestPendingPredecessorHashProvidesBaseAfterLostAck(t *testing.T) {
+	loop, st, local, ft := newTestLoop(t, 100*time.Millisecond)
+	base := []byte("base\n")
+	if err := st.Append(store.Event{EventID: "00000000-0000-4000-8000-000000000501", Path: "a.py", Op: "WRITE", SHA256: digest(base)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkAck("00000000-0000-4000-8000-000000000501", 1, digest(base)); err != nil {
+		t.Fatal(err)
+	}
+	// E1 was sent but its ACK was lost, so it remains pending. E2 is a second
+	// offline edit; its base must be E1's hash, not the older last_synced hash.
+	firstEdit := []byte("first\n")
+	if err := st.Append(store.Event{EventID: "00000000-0000-4000-8000-000000000502", Path: "a.py", Op: "WRITE", SHA256: digest(firstEdit)}); err != nil {
+		t.Fatal(err)
+	}
+	secondEdit := []byte("second\n")
+	writeFile(t, local, "a.py", secondEdit)
+
+	loop.HandleEvent(watcher.Event{Path: "a.py", Op: "WRITE", SHA256: digest(secondEdit)})
+
+	frames := ft.find("UPSERT", "a.py")
+	if len(frames) != 1 {
+		t.Fatalf("UPSERT frames = %d, want 1", len(frames))
+	}
+	if frames[0]["base_sha256"] != digest(firstEdit) {
+		t.Fatalf("base = %#v, want the pending predecessor %s", frames[0]["base_sha256"], digest(firstEdit))
+	}
 }
 
 func TestAckTimeoutResendsSameMessageID(t *testing.T) {

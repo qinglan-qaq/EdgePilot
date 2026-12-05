@@ -540,6 +540,8 @@ var builtinIgnoreRules = []string{
 	".git/",
 	".harness_git/",
 	".harness_sync.db*",
+	".harness-sync-*",
+	"*.local.conflict",
 	"node_modules/",
 	"__pycache__/",
 	".venv/",

@@ -88,16 +88,16 @@ type chunkBuffer struct {
 	msgIDs    []string
 	revision  uint64
 	base      *string
+	updated   time.Time
 }
 
 // Loop is the single-writer sync coordinator for one local directory.
 type Loop struct {
 	cfg Config
 
-	mu       sync.Mutex
-	suppress map[string]time.Time // path -> expiry (all hashes)
-	exact    map[string]time.Time // path + NUL + sha -> expiry
-	sent     map[string]*tracked
+	mu    sync.Mutex
+	exact map[string]time.Time // path + NUL + sha -> expiry
+	sent  map[string]*tracked
 
 	chunkMu sync.Mutex
 	chunks  map[string]*chunkBuffer
@@ -135,11 +135,10 @@ func New(cfg Config) (*Loop, error) {
 	}
 	cfg.LocalDir = abs
 	return &Loop{
-		cfg:      cfg,
-		suppress: make(map[string]time.Time),
-		exact:    make(map[string]time.Time),
-		sent:     make(map[string]*tracked),
-		chunks:   make(map[string]*chunkBuffer),
+		cfg:    cfg,
+		exact:  make(map[string]time.Time),
+		sent:   make(map[string]*tracked),
+		chunks: make(map[string]*chunkBuffer),
 	}, nil
 }
 
@@ -399,24 +398,23 @@ func (l *Loop) sendPath(path, eventID, sha string, forceFull bool) {
 		return
 	}
 	var base *string
-	if found && file.LastSyncedSHA256 != "" {
-		value := file.LastSyncedSHA256
-		base = &value
-	} else if sha != "" {
-		// The previous upload may have reached the cloud even if its ACK was
-		// lost with the connection. Using an older pending event's hash as the
-		// base keeps the next write conflict-safe instead of clobbering a cloud
-		// change with a base-less UPSERT.
-		if pending, err := l.cfg.Store.Pending(); err == nil {
-			for i := len(pending) - 1; i >= 0; i-- {
-				event := pending[i]
-				if event.Path == path && event.EventID != eventID && event.SHA256 != "" {
-					value := event.SHA256
-					base = &value
-					break
-				}
+	// Prefer the most recent predecessor still in the pending queue: it may
+	// have reached the cloud even when its ACK was lost with the connection.
+	// Falling back to last_synced here would then produce a spurious conflict
+	// (or, worse, a base-less overwrite if last_synced is empty).
+	if pending, err := l.cfg.Store.Pending(); err == nil {
+		for i := len(pending) - 1; i >= 0; i-- {
+			event := pending[i]
+			if event.Path == path && event.EventID != eventID && event.SHA256 != "" {
+				value := event.SHA256
+				base = &value
+				break
 			}
 		}
+	}
+	if base == nil && found && file.LastSyncedSHA256 != "" {
+		value := file.LastSyncedSHA256
+		base = &value
 	}
 	meta, _ := l.cfg.Store.GetMeta()
 
@@ -470,7 +468,7 @@ func (l *Loop) sendPath(path, eventID, sha string, forceFull bool) {
 		batch := chunks[index:end]
 		msg := l.envelope("UPSERT", path, eventID, meta.LocalRevision)
 		msg["sha256"] = digest
-		if base != nil && index == 0 {
+		if base != nil {
 			msg["base_sha256"] = *base
 		}
 		msg["patch_or_content"] = map[string]any{
@@ -589,6 +587,7 @@ func (l *Loop) applyConflict(c reconciler.Conflict) {
 		switch {
 		case err == nil:
 			conflictPath = renamed
+			l.markSuppressed(c.Path, "")
 			l.markSuppressed(renamed, localSHA)
 		case errors.Is(err, reconciler.ErrLocalFileMissing):
 			// Local delete vs remote change: nothing to rename.
@@ -694,13 +693,14 @@ func (l *Loop) handleInboundUpsert(msg map[string]any) {
 
 	var data []byte
 	var pendingACKs []string
+	var chunkBase *string
 	kind := stringField(content, "kind")
 	switch kind {
 	case "full":
 		data, err = decodeFull(content, sha)
 	case "chunks":
 		var done bool
-		data, pendingACKs, done, err = l.accumulateChunks(msg, content, path)
+		data, pendingACKs, chunkBase, done, err = l.accumulateChunks(msg, content, path)
 		if err == nil && !done {
 			return
 		}
@@ -719,6 +719,11 @@ func (l *Loop) handleInboundUpsert(msg map[string]any) {
 
 	current, _ := l.currentHash(path)
 	base, hasBase := msg["base_sha256"].(string)
+	hasBase = hasBase && base != ""
+	if !hasBase && chunkBase != nil {
+		base = *chunkBase
+		hasBase = base != ""
+	}
 	conflictInfo, hasConflict := parseConflict(msg["conflict"])
 	if hasConflict && conflictInfo.Path != path {
 		l.cfg.Logger.Printf("syncloop: conflict path %q does not match envelope %q", conflictInfo.Path, path)
@@ -766,6 +771,7 @@ func (l *Loop) handleInboundDelete(msg map[string]any) {
 	}
 	current, exists := l.currentHash(path)
 	base, hasBase := msg["base_sha256"].(string)
+	hasBase = hasBase && base != ""
 	conflictInfo, hasConflict := parseConflict(msg["conflict"])
 	if hasConflict && conflictInfo.Path != path {
 		l.cfg.Logger.Printf("syncloop: conflict path %q does not match envelope %q", conflictInfo.Path, path)
@@ -818,6 +824,7 @@ func (l *Loop) materialiseInboundConflict(
 		}
 		return "", err
 	}
+	l.markSuppressed(path, "")
 	l.markSuppressed(renamed, conflict.LocalSHA)
 	if eventID == "" {
 		eventID, _ = newUUID()
@@ -908,80 +915,100 @@ func (l *Loop) sendAck(ackMsgID string, inbound map[string]any) {
 	}
 }
 
+const (
+	chunkBufferTTL  = 5 * time.Minute
+	maxChunkBuffers = 8
+)
+
 func (l *Loop) accumulateChunks(
 	msg map[string]any, content map[string]any, path string,
-) ([]byte, []string, bool, error) {
+) ([]byte, []string, *string, bool, error) {
 	fullSHA := strings.ToLower(stringField(content, "full_sha256"))
 	if !isHex64(fullSHA) {
-		return nil, nil, false, errors.New("chunks require full_sha256")
+		return nil, nil, nil, false, errors.New("chunks require full_sha256")
 	}
 	if envelopeSHA := strings.ToLower(stringField(msg, "sha256")); envelopeSHA != fullSHA {
-		return nil, nil, false, errors.New("chunk full_sha256 does not match envelope sha256")
+		return nil, nil, nil, false, errors.New("chunk full_sha256 does not match envelope sha256")
 	}
 	totalSize, ok := asInt64(content["total_size"])
 	if !ok || totalSize < 0 {
-		return nil, nil, false, errors.New("chunk frames require total_size")
+		return nil, nil, nil, false, errors.New("chunk frames require total_size")
 	}
 	if totalSize > maxFileBytes {
-		return nil, nil, false, errors.New("file exceeds 100 MiB")
+		return nil, nil, nil, false, errors.New("file exceeds 100 MiB")
 	}
 	if chunkSizeValue, ok := asInt64(content["chunk_size"]); !ok || chunkSizeValue != chunkSize {
-		return nil, nil, false, errors.New("chunks require chunk_size 262144")
+		return nil, nil, nil, false, errors.New("chunks require chunk_size 262144")
 	}
 
 	eventID := stringField(msg, "event_id")
+	now := time.Now()
 	l.chunkMu.Lock()
 	defer l.chunkMu.Unlock()
+	l.pruneChunkBuffersLocked(now)
 	buffer := l.chunks[eventID]
 	if buffer == nil {
+		if len(l.chunks) >= maxChunkBuffers {
+			l.evictOldestChunkBufferLocked()
+		}
 		buffer = &chunkBuffer{
 			path:      path,
 			fullSHA:   fullSHA,
 			totalSize: totalSize,
 			chunks:    make(map[int64][]byte),
 			revision:  asUint(msg["revision"]),
-		}
-		if base, ok := msg["base_sha256"].(string); ok {
-			buffer.base = &base
+			updated:   now,
 		}
 		l.chunks[eventID] = buffer
 	} else if buffer.path != path || buffer.fullSHA != fullSHA || buffer.totalSize != totalSize {
 		delete(l.chunks, eventID)
-		return nil, nil, false, errors.New("chunk frames disagree on path, sha256 or total_size")
+		return nil, nil, nil, false, errors.New("chunk frames disagree on path, sha256 or total_size")
+	} else {
+		buffer.updated = now
+	}
+	if base, ok := msg["base_sha256"].(string); ok && base != "" {
+		if buffer.base != nil && *buffer.base != base {
+			delete(l.chunks, eventID)
+			return nil, nil, nil, false, errors.New("chunk frames disagree on base_sha256")
+		}
+		if buffer.base == nil {
+			value := base
+			buffer.base = &value
+		}
 	}
 
 	rawChunks, ok := content["chunks"].([]any)
 	if !ok || len(rawChunks) == 0 {
-		return nil, nil, false, errors.New("chunk frames require chunks")
+		return nil, nil, nil, false, errors.New("chunk frames require chunks")
 	}
 	for _, raw := range rawChunks {
 		chunk, ok := raw.(map[string]any)
 		if !ok {
-			return nil, nil, false, errors.New("chunk must be an object")
+			return nil, nil, nil, false, errors.New("chunk must be an object")
 		}
 		offset, ok := asInt64(chunk["offset"])
 		if !ok || offset < 0 {
-			return nil, nil, false, errors.New("chunk offset must be non-negative")
+			return nil, nil, nil, false, errors.New("chunk offset must be non-negative")
 		}
 		encoded, _ := chunk["data_b64"].(string)
 		piece, err := base64.StdEncoding.DecodeString(encoded)
 		if err != nil {
-			return nil, nil, false, fmt.Errorf("chunk data_b64: %w", err)
+			return nil, nil, nil, false, fmt.Errorf("chunk data_b64: %w", err)
 		}
 		if len(piece) > chunkSize {
-			return nil, nil, false, errors.New("chunk exceeds 262144 bytes")
+			return nil, nil, nil, false, errors.New("chunk exceeds 262144 bytes")
 		}
 		declared := strings.ToLower(stringField(chunk, "sha256"))
 		if declared != sha256Hex(piece) {
-			return nil, nil, false, errors.New("chunk sha256 mismatch")
+			return nil, nil, nil, false, errors.New("chunk sha256 mismatch")
 		}
 		if offset+int64(len(piece)) > totalSize {
 			delete(l.chunks, eventID)
-			return nil, nil, false, errors.New("chunk extends past total_size")
+			return nil, nil, nil, false, errors.New("chunk extends past total_size")
 		}
 		if existing, ok := buffer.chunks[offset]; ok && !bytes.Equal(existing, piece) {
 			delete(l.chunks, eventID)
-			return nil, nil, false, errors.New("chunk offset reused with different bytes")
+			return nil, nil, nil, false, errors.New("chunk offset reused with different bytes")
 		}
 		buffer.chunks[offset] = piece
 	}
@@ -991,20 +1018,42 @@ func (l *Loop) accumulateChunks(
 	for offset := int64(0); offset < totalSize; {
 		piece, ok := buffer.chunks[offset]
 		if !ok {
-			return nil, nil, false, nil
+			return nil, nil, nil, false, nil
 		}
 		assembled = append(assembled, piece...)
 		offset += int64(len(piece))
 	}
 	if int64(len(assembled)) != totalSize {
-		return nil, nil, false, nil
+		return nil, nil, nil, false, nil
 	}
 	if sha256Hex(assembled) != fullSHA {
 		delete(l.chunks, eventID)
-		return nil, nil, false, errors.New("assembled full_sha256 mismatch")
+		return nil, nil, nil, false, errors.New("assembled full_sha256 mismatch")
 	}
 	delete(l.chunks, eventID)
-	return assembled, append([]string(nil), buffer.msgIDs...), true, nil
+	return assembled, append([]string(nil), buffer.msgIDs...), buffer.base, true, nil
+}
+
+func (l *Loop) pruneChunkBuffersLocked(now time.Time) {
+	for eventID, buffer := range l.chunks {
+		if now.Sub(buffer.updated) > chunkBufferTTL {
+			delete(l.chunks, eventID)
+		}
+	}
+}
+
+func (l *Loop) evictOldestChunkBufferLocked() {
+	var oldestID string
+	var oldest time.Time
+	for eventID, buffer := range l.chunks {
+		if oldestID == "" || buffer.updated.Before(oldest) {
+			oldestID = eventID
+			oldest = buffer.updated
+		}
+	}
+	if oldestID != "" {
+		delete(l.chunks, oldestID)
+	}
 }
 
 // --- filesystem -------------------------------------------------------------
@@ -1122,24 +1171,15 @@ func validateRelPath(rel string) (string, error) {
 func (l *Loop) markSuppressed(path, sha string) {
 	expires := time.Now().Add(l.cfg.SuppressWindow)
 	l.mu.Lock()
-	l.suppress[path] = expires
-	if sha != "" {
-		l.exact[path+"\x00"+sha] = expires
-	}
+	l.exact[path+"\x00"+sha] = expires
 	l.mu.Unlock()
 }
 
 func (l *Loop) isSuppressed(path, sha string) bool {
 	now := time.Now()
+	key := path + "\x00" + sha
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if expires, ok := l.suppress[path]; ok {
-		if now.Before(expires) {
-			return true
-		}
-		delete(l.suppress, path)
-	}
-	key := path + "\x00" + sha
 	if expires, ok := l.exact[key]; ok {
 		if now.Before(expires) {
 			return true

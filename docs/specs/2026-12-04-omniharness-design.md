@@ -2588,7 +2588,7 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4 → Phase 5
 
 ## 12. 需求追溯矩阵
 
-> **规格状态**：`P` = 已规划（spec 已定义），`T` = 有测试落点（测试文件/函数名已指定），`A` = 有验收命令。**实施状态**：`TODO` = 未开工，`DONE` = 已实现且测试全绿。实施完成后规格状态应为 `T/A`、实施状态应为 `DONE`。
+> **规格状态**：`P` = 已规划（spec 已定义），`T` = 有测试落点（测试文件/函数名已指定），`A` = 有验收命令。**实施状态**：`TODO` = 未开工，`PARTIAL` = 已完成主要路径但仍有明确缺口（缺口写在表后说明），`DONE` = 已实现且测试全绿。实施完成后规格状态应为 `T/A`、实施状态应为 `DONE`（或 `PARTIAL` 并注明原因）。
 
 | 需求编号 | 提示词要求 | Spec 落点 | 测试/验收 | 规格状态 | 实施状态 |
 |---|---|---|---|---|---|
@@ -2611,7 +2611,7 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4 → Phase 5
 | P1-R17 | `workspace-engine` 9 条内部 HTTP 契约 + Bearer 鉴权 | §6.8 | `test_engine_api.py`（9 条路由 + 幂等/错误封套） | T/A | DONE |
 | P2-R1 | 协议信封字段完整 | §7.1.1 | `test_protocol.py` | T/A | DONE |
 | P2-R2 | fsnotify 监听 + 200ms 防抖 + 忽略规则 | §7.2.3 | `watcher_test.go` | T/A | DONE |
-| P2-R3 | SHA-256、增量 Diff/二进制块、WebSocket | §7.1.2、§7.2.5 | `transport_test.go`、`test_gateway.py` | T/A | DONE |
+| P2-R3 | SHA-256、增量 Diff/二进制块、WebSocket | §7.1.2、§7.2.5 | `transport_test.go`、`test_gateway.py` | T/A | PARTIAL |
 | P2-R4 | 断网 WAL、bbolt/SQLite | §7.2.4 | `store_test.go`、`test_sync_store.py` | T/A | DONE |
 | P2-R5 | 重连交换 Merkle/清单/revision | §7.1.3、§7.2.6 | `reconciler_test.go`、`syncloop/loop_test.go` | T/A | DONE |
 | P2-R6 | 单端补发、双端冲突 `.local.conflict` | §7.1.4、§7.2.6 | `reconciler_test.go`、`syncloop/loop_test.go`、`tests/sync_e2e.py` | T/A | DONE |
@@ -2647,6 +2647,8 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4 → Phase 5
 | P5-R6 | 每阶段 Mermaid 进 architecture.md | §11.4 | 文档评审 | P/A | TODO |
 | P5-R7 | `toxiproxy-init` 自动创建 `sync` 代理，消除 8666 冷启动竞态 | §10.4 | `docker compose config -q`、场景二 | P/A | TODO |
 | P5-R8 | AI 助手按 §11.6 四条铁律分阶段执行 | §11.6 | 文档评审 + Phase 门禁 | P/A | TODO |
+
+> **P2-R3 说明**：网关已实现并测试 `unified_diff` 应用、失败回退 `full`、256 KiB 二进制 chunks 与 WebSocket 传输；Go daemon 因 bbolt 只保存哈希、不保存 base 内容，上传时只发送 `full`（<5 MiB）或 `chunks`（≥5 MiB），不生成 `unified_diff`。因此该行记为 `PARTIAL`，缺口仅为“端侧生成 diff”，不影响内容正确性。
 
 ---
 

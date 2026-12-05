@@ -32,17 +32,40 @@ def _b64(data: bytes) -> str:
 class FakeEngine:
     """Boundary fake for the workspace-engine HTTP API."""
 
-    def __init__(self, files: dict[str, bytes] | None = None) -> None:
+    def __init__(
+        self, files: dict[str, bytes] | None = None, *, enforce_base: bool = False
+    ) -> None:
         self.files = dict(files or {})
         self.batches: dict[str, list[dict]] = {}
         self.revision = 0
         self.read_calls: list[str] = []
+        self.enforce_base = enforce_base
 
     async def apply_file_batch(
         self, workspace_id: str, batch_id: str, ops: list[dict]
     ) -> FileBatchResult:
         if batch_id in self.batches:
             return FileBatchResult(applied=len(self.batches[batch_id]), revision=self.revision)
+        if self.enforce_base:
+            conflicts = []
+            for op in ops:
+                base = op.get("base_sha256")
+                if base is None or op["op"] == "DELETE":
+                    continue
+                current = self.files.get(op["path"])
+                actual = _sha(current) if current is not None else None
+                if actual != str(base).lower():
+                    conflicts.append(
+                        {
+                            "path": op["path"],
+                            "base_sha256": base,
+                            "actual_sha256": actual,
+                        }
+                    )
+            if conflicts:
+                return FileBatchResult(
+                    applied=0, revision=self.revision, conflicts=conflicts
+                )
         self.batches[batch_id] = ops
         self.revision += 1
         for op in ops:
@@ -107,6 +130,7 @@ def chunk_frames(
     event_id: str,
     chunk_size: int = 262144,
     split: int = 3,
+    base_sha256: str | None = None,
 ) -> list[dict]:
     pieces = [
         data[offset : offset + chunk_size]
@@ -133,7 +157,7 @@ def chunk_frames(
                 "operation": "UPSERT",
                 "path": path,
                 "sha256": _sha(data),
-                "base_sha256": None,
+                "base_sha256": base_sha256,
                 "patch_or_content": {
                     "kind": "chunks",
                     "chunk_size": chunk_size,
@@ -366,6 +390,34 @@ async def test_chunk_frames_must_agree_on_total_size(store: SyncStore) -> None:
     assert engine.batches == {}
 
 
+@pytest.mark.asyncio
+async def test_chunked_upload_stale_base_is_a_conflict(store: SyncStore) -> None:
+    from workspace.sync_server import SyncGateway
+
+    current = b"current\n"
+    data = bytes(range(256)) * (6 * 1024 * 4 + 1234)  # ~6 MiB, multiple frames
+    engine = FakeEngine(files={"big.bin": current}, enforce_base=True)
+    gateway = SyncGateway(store, engine)
+    stale_base = "f" * 64
+    event_id = str(uuid.uuid4())
+    frames = chunk_frames(
+        "big.bin", data, event_id=event_id, split=5, base_sha256=stale_base
+    )
+
+    results = []
+    with pytest.raises(HarnessError) as excinfo:
+        for frame in frames:
+            results.append(await gateway.handle_message(WORKSPACE, frame))
+
+    assert excinfo.value.code == "sync_conflict"
+    assert results == [None] * (len(frames) - 1)
+    assert engine.files["big.bin"] == current
+    assert engine.batches == {}
+    conflicts = store.list_conflicts(WORKSPACE)
+    assert len(conflicts) == 1
+    assert conflicts[0]["path"] == "big.bin"
+
+
 def test_create_app_token_override_does_not_need_env(
     store: SyncStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -387,7 +439,12 @@ def test_notify_cloud_change_chunks_share_event_id_and_total_size(
     store: SyncStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("HARNESS_SYNC_TOKEN", raising=False)
+    old = b"old cloud contents\n"
+    old_sha = _sha(old)
     payload = bytes(range(256)) * (6 * 1024 * 4 + 1234)  # ~6 MiB, multiple frames
+    store.upsert_file(
+        WORKSPACE, "big.bin", sha256=old_sha, size=len(old), mode=0o644
+    )
     engine = FakeEngine(files={"big.bin": payload})
     app = create_app(store=store, engine=engine)
     client = TestClient(app)
@@ -408,6 +465,7 @@ def test_notify_cloud_change_chunks_share_event_id_and_total_size(
             assert content["kind"] == "chunks"
             assert content["total_size"] == len(payload)
             assert content["full_sha256"] == _sha(payload)
+            assert frame["base_sha256"] == old_sha
             for chunk in content["chunks"]:
                 assembled.extend(base64.b64decode(chunk["data_b64"]))
             assert len(frames) <= 64

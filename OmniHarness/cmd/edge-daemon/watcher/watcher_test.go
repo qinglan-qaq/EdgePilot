@@ -262,7 +262,10 @@ func TestIgnoresInternalAndBuildFiles(t *testing.T) {
 			t.Fatalf("rewrite %s: %v", name, err)
 		}
 	}
-	for _, name := range []string{".harness_sync.db", ".harness_sync.db-wal", "ignored.tmp", "x.cache"} {
+	for _, name := range []string{
+		".harness_sync.db", ".harness_sync.db-wal", ".harness-sync-123.tmp",
+		"a.py.local.conflict", "ignored.tmp", "x.cache",
+	} {
 		if err := os.WriteFile(filepath.Join(root, name), []byte("new"), 0o644); err != nil {
 			t.Fatalf("write %s: %v", name, err)
 		}
@@ -283,7 +286,8 @@ func TestIgnoresInternalAndBuildFiles(t *testing.T) {
 
 	isIgnoredPath := func(p string) bool {
 		switch p {
-		case ".harness_sync.db", ".harness_sync.db-wal", "ignored.tmp", "x.cache":
+		case ".harness_sync.db", ".harness_sync.db-wal", ".harness-sync-123.tmp",
+			"a.py.local.conflict", "ignored.tmp", "x.cache":
 			return true
 		}
 		for _, dir := range ignoredDirs {
