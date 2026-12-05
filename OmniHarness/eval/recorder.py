@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import inspect
 import json
 import logging
@@ -150,6 +151,23 @@ def redact(value: Any) -> Any:
     if isinstance(value, str):
         return _redact_text(value)
     return value
+
+
+def _canonical_tool_args(args: Any) -> str:
+    return json.dumps(
+        args if args is not None else {},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+
+
+def _tool_args_hash(args: Any) -> str:
+    """Replay key for already-sanitized tool arguments (spec §9.3)."""
+    return hashlib.sha256(
+        _canonical_tool_args(args).encode("utf-8")
+    ).hexdigest()
 
 
 # The P3 TracePort calls spans with short lowercase names ("llm", "tool",
@@ -703,6 +721,19 @@ class TraceRecorder:
         record.input = await self._prepare_field(
             state, record, "input", record.input
         )
+        # The persisted args_hash must describe the sanitized arguments the
+        # replayer will see, not the raw pre-redaction payload.  Keep the
+        # attributes in sync before they are sanitized themselves.
+        if record.type == "TOOL_EXEC" and isinstance(record.input, dict):
+            arguments = record.input.get("arguments")
+            if isinstance(arguments, dict):
+                attributes = (
+                    dict(record.attributes)
+                    if isinstance(record.attributes, dict)
+                    else {}
+                )
+                attributes["args_hash"] = _tool_args_hash(arguments)
+                record.attributes = attributes
         record.output = await self._prepare_field(
             state, record, "output", record.output
         )

@@ -285,8 +285,6 @@ class HarnessRuntime:
         # interrupt on such a run must be consumed before a second interrupt can
         # apply; a seeded/suspended run without a loop does not wait.
         self._active_loops: set[str] = set()
-        # Trace-global executed-tool ordinal per trace (spec §9.3 replay key).
-        self._tool_call_seqs: dict[str, int] = {}
 
     # -- public API --------------------------------------------------------
 
@@ -1402,7 +1400,7 @@ class HarnessRuntime:
                         step_id=llm_step_id,
                     ),
                 )
-                if response is not _CALL_INTERRUPTED:
+                if response is not _CALL_INTERRUPTED and llm_span is not None:
                     self._annotate_llm_span(llm_span, response)
             if response is _CALL_INTERRUPTED:
                 suspend, restart = await self._resume_after_interrupt(
@@ -1610,18 +1608,56 @@ class HarnessRuntime:
                         "arguments": call["arguments"],
                     },
                 ) as tool_span:
-                    tool_call_seq = self._next_tool_call_seq(trace_id)
-                    commit_before = await self._workspace_head()
-                    result = await self._call_tracked(
-                        run_id,
-                        "tool",
-                        call["id"],
-                        lambda: self._execute_tool(
-                            run_id, trace_id, call, tool_specs
-                        ),
-                        tool=call["name"],
+                    commit_before = (
+                        await self._workspace_head()
+                        if tool_span is not None
+                        else None
                     )
-                    if result is not _CALL_INTERRUPTED:
+                    try:
+                        result = await self._call_tracked(
+                            run_id,
+                            "tool",
+                            call["id"],
+                            lambda: self._execute_tool(
+                                run_id, trace_id, call, tool_specs
+                            ),
+                            tool=call["name"],
+                        )
+                    except Exception as exc:
+                        if tool_span is not None:
+                            commit_after = await self._workspace_head()
+                            self._annotate_tool_outcome(
+                                tool_span,
+                                call,
+                                status="error",
+                                output={
+                                    "ok": False,
+                                    "error_code": "tool_execution_failed",
+                                    "error": str(exc),
+                                },
+                                commit_before=commit_before,
+                                commit_after=commit_after,
+                            )
+                        raise
+                    if result is _CALL_INTERRUPTED:
+                        if tool_span is not None:
+                            commit_after = await self._workspace_head()
+                            self._annotate_tool_outcome(
+                                tool_span,
+                                call,
+                                status="cancelled",
+                                output={
+                                    "interrupted": True,
+                                    "error_code": "interrupted",
+                                },
+                                commit_before=commit_before,
+                                commit_after=commit_after,
+                            )
+                    elif tool_span is not None:
+                        # Only a normal return consumes the next trace-global
+                        # ordinal.  Interrupted/raised attempts stay outside the
+                        # replay sequence (spec §9.3).
+                        tool_call_seq = int(run.get("tool_calls", 0)) + 1
                         commit_after = await self._workspace_head()
                         self._annotate_tool_span(
                             tool_span,
@@ -3207,12 +3243,6 @@ class HarnessRuntime:
 
     # -- trace annotation (spec §9.1/§9.3) --------------------------------
 
-    def _next_tool_call_seq(self, trace_id: str) -> int:
-        """Return the 1-based trace-global executed-tool ordinal."""
-        seq = self._tool_call_seqs.get(trace_id, 0) + 1
-        self._tool_call_seqs[trace_id] = seq
-        return seq
-
     async def _workspace_head(self) -> str | None:
         """Best-effort HEAD lookup; annotation must never fail the run."""
         head = getattr(self.workspace, "current_head", None)
@@ -3241,10 +3271,42 @@ class HarnessRuntime:
                     "raw": response.raw,
                 }
             )
-            handle.token_usage = _json_safe(dict(response.usage or {}))
+            usage = response.usage or None
+            handle.token_usage = _json_safe(usage) if usage else None
         except Exception as exc:
             logger.warning(
                 "trace annotation: llm span output failed: %s", exc
+            )
+
+    def _annotate_tool_outcome(
+        self,
+        handle,
+        call: dict,
+        *,
+        status: str,
+        output: dict,
+        commit_before: str | None,
+        commit_after: str | None,
+    ) -> None:
+        """Annotate a non-replayable attempt (interrupted or raised)."""
+        if handle is None:
+            return
+        try:
+            attributes = dict(getattr(handle, "attributes", None) or {})
+            attributes.update(
+                {
+                    "step_id": call.get("id"),
+                    "args_hash": _args_hash(call.get("arguments")),
+                }
+            )
+            handle.attributes = attributes
+            handle.status = status
+            handle.output = _json_safe(output)
+            handle.workspace_commit_before = commit_before
+            handle.workspace_commit_after = commit_after
+        except Exception as exc:
+            logger.warning(
+                "trace annotation: tool outcome failed: %s", exc
             )
 
     def _annotate_tool_span(

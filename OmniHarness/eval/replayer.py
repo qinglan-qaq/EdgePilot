@@ -42,6 +42,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from runtime.models import HarnessError, LLMResponse, ToolResult
 
 from .models import SpanRecord
+from .recorder import redact
 
 logger = logging.getLogger(__name__)
 
@@ -196,6 +197,11 @@ def _tool_index(
     for span in spans:
         if span.type != "TOOL_EXEC":
             continue
+        # Interrupted/failed attempts are not replayable outputs.  A successful
+        # span without an ordinal, or with an ordinal but no output, is a
+        # corrupt trace and must fail loudly.
+        if span.status != "ok":
+            continue
         attributes = span.attributes or {}
         seq = attributes.get("tool_call_seq")
         digest = attributes.get("args_hash")
@@ -203,11 +209,13 @@ def _tool_index(
             raise HarnessError(
                 "replay_span_invalid",
                 f"TOOL_EXEC span {span.span_id} has no integer tool_call_seq",
+                detail={"span_id": span.span_id},
             )
         if not isinstance(digest, str) or not digest:
             raise HarnessError(
                 "replay_span_invalid",
                 f"TOOL_EXEC span {span.span_id} has no args_hash",
+                detail={"span_id": span.span_id},
             )
         key = (seq, span.name, digest)
         if key in index:
@@ -217,9 +225,21 @@ def _tool_index(
             )
         if span.output is None:
             raise HarnessError(
-                "replay_trace_invalid",
+                "replay_span_invalid",
                 f"TOOL_EXEC span {span.span_id} has no output",
+                detail={"span_id": span.span_id},
             )
+        try:
+            ToolResult.model_validate(span.output)
+        except ValidationError as exc:
+            raise HarnessError(
+                "replay_span_invalid",
+                f"TOOL_EXEC span {span.span_id} output is not a ToolResult",
+                detail={
+                    "span_id": span.span_id,
+                    "errors": exc.errors(),
+                },
+            ) from exc
         index[key] = span.output
     return index
 
@@ -229,7 +249,15 @@ def _recorded_llm_responses(spans: list[SpanRecord]) -> list[LLMResponse]:
     for span in spans:
         if span.type != "LLM_CALL":
             continue
-        output = span.output or {}
+        output = span.output
+        if not isinstance(output, dict) or (
+            "content" not in output and "tool_calls" not in output
+        ):
+            raise HarnessError(
+                "replay_llm_output_missing",
+                f"LLM_CALL span {span.span_id} has no recorded output",
+                detail={"span_id": span.span_id},
+            )
         usage = output.get("usage")
         responses.append(
             LLMResponse(
@@ -256,7 +284,14 @@ def _recorded_tokens(spans: list[SpanRecord]) -> int:
 
 
 def _recorded_cost(spans: list[SpanRecord]) -> float | None:
-    costs: list[float] = []
+    """Sum recorded costs only when every token-bearing usage carries one.
+
+    A partially known cost is never reported as a total: if any recorded LLM
+    usage that consumed tokens has no cost field, the result is ``None``
+    (spec §9.4: missing cost is null, never estimated).
+    """
+    total = 0.0
+    saw_token_usage = False
     for span in spans:
         if span.type != "LLM_CALL":
             continue
@@ -264,9 +299,14 @@ def _recorded_cost(spans: list[SpanRecord]) -> float | None:
         if not isinstance(usage, dict):
             usage = (span.output or {}).get("usage")
         cost = _usage_cost(usage)
-        if cost is not None:
-            costs.append(cost)
-    return sum(costs) if costs else None
+        if _usage_total(usage) > 0:
+            saw_token_usage = True
+            if cost is None:
+                return None
+            total += cost
+        elif cost is not None:
+            total += cost
+    return total if saw_token_usage else None
 
 
 def _recorded_final_output(spans: list[SpanRecord]) -> Any:
@@ -285,7 +325,7 @@ def _recorded_tool_sequence(
 ) -> list[tuple[int, str, str]]:
     sequence: list[tuple[int, str, str]] = []
     for span in spans:
-        if span.type != "TOOL_EXEC":
+        if span.type != "TOOL_EXEC" or span.status != "ok":
             continue
         attributes = span.attributes or {}
         sequence.append(
@@ -322,7 +362,10 @@ class RecordedTools:
 
     async def execute(self, name: str, args: dict, ctx):
         self.seq += 1
-        key = (self.seq, name, _args_hash(args))
+        # Recording persists args_hash after redaction, so the lookup must use
+        # the same sanitized representation as the trace.
+        digest = _args_hash(redact(args))
+        key = (self.seq, name, digest)
         recorded = self.index.get(key)
         if recorded is None:
             raise HarnessError(
