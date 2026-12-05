@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 from copy import deepcopy
 from pathlib import Path
 
@@ -631,7 +632,9 @@ async def test_redacts_secrets_in_span_input(tmp_path: Path) -> None:
         f"myapikey=ARTIFACT_BRAVO tokenValue=ARTIFACT_CHARLIE "
         f"secretValue=ARTIFACT_DELTA refreshToken=ARTIFACT_ECHO "
         f"idToken=ARTIFACT_FOXTROT authorizationHeader=ARTIFACT_GOLF "
-        f"max_tokens=100 " + "z" * 200
+        f"cookies=ARTIFACT_COOKIE secrets=ARTIFACT_SECRET "
+        f"passwords=ARTIFACT_PASSWORD passwd=ARTIFACT_PASSWD "
+        f"pwd=ARTIFACT_PWD max_tokens=100 " + "z" * 200
     )
 
     async with recorder.span(
@@ -641,6 +644,11 @@ async def test_redacts_secrets_in_span_input(tmp_path: Path) -> None:
         input={
             "api_key": secret,
             "nested": {"Authorization": bearer},
+            "cookies": "cookie-plaintext",
+            "secrets": "secret-plaintext",
+            "passwords": "password-plaintext",
+            "passwd": "passwd-plaintext",
+            "pwd": "pwd-plaintext",
             "large": large,
             "prompt_tokens": 12,
             "max_tokens": 34,
@@ -653,6 +661,8 @@ async def test_redacts_secrets_in_span_input(tmp_path: Path) -> None:
     payload = spans[0]["input"]
     assert payload["api_key"] == "[REDACTED]"
     assert payload["nested"]["Authorization"] == "[REDACTED]"
+    for key in ("cookies", "secrets", "passwords", "passwd", "pwd"):
+        assert payload[key] == "[REDACTED]"
     assert payload["prompt_tokens"] == 12
     assert payload["max_tokens"] == 34
     marker = payload["large"]
@@ -667,6 +677,14 @@ async def test_redacts_secrets_in_span_input(tmp_path: Path) -> None:
     )
     assert secret not in raw_jsonl
     assert bearer not in raw_jsonl
+    for value in (
+        "cookie-plaintext",
+        "secret-plaintext",
+        "password-plaintext",
+        "passwd-plaintext",
+        "pwd-plaintext",
+    ):
+        assert value not in raw_jsonl
     assert "sk-" not in artifact_text.lower()
     assert "bearer" not in artifact_text.lower()
     assert "hunter2" not in artifact_text
@@ -679,6 +697,11 @@ async def test_redacts_secrets_in_span_input(tmp_path: Path) -> None:
         "ARTIFACT_ECHO",
         "ARTIFACT_FOXTROT",
         "ARTIFACT_GOLF",
+        "ARTIFACT_COOKIE",
+        "ARTIFACT_SECRET",
+        "ARTIFACT_PASSWORD",
+        "ARTIFACT_PASSWD",
+        "ARTIFACT_PWD",
     ):
         assert value not in artifact_text
     assert "max_tokens=100" in artifact_text
@@ -847,6 +870,12 @@ def test_redact_camel_case_and_plural_sensitive_keys() -> None:
         "tokenValue": "h",
         "tokens": "i",
         "accessTokens": "j",
+        "cookies": "k",
+        "secrets": "l",
+        "passwords": "m",
+        "passwd": "n",
+        "pwd": "o",
+        "authorization_headers": "p",
         "max_tokens": 1,
         "prompt_tokens": 2,
         "completion_tokens": 3,
@@ -867,6 +896,12 @@ def test_redact_camel_case_and_plural_sensitive_keys() -> None:
         "tokenValue",
         "tokens",
         "accessTokens",
+        "cookies",
+        "secrets",
+        "passwords",
+        "passwd",
+        "pwd",
+        "authorization_headers",
     ):
         assert result[key] == "[REDACTED]"
     for key in (
@@ -884,6 +919,8 @@ def test_redacts_embedded_identifier_key_values() -> None:
         "x_api_key=ALPHA myapikey=BRAVO tokenValue=CHARLIE "
         "secretValue=DELTA refreshToken=ECHO idToken=FOXTROT "
         "authorizationHeader=GOLF accessToken=HOTEL clientSecret=INDIA "
+        "cookies=COOKIE secrets=SECRET passwords=PASSWORD "
+        "passwd=PASSWD pwd=PWD "
         'api_key="quoted secret" max_tokens=100'
     )
 
@@ -899,6 +936,11 @@ def test_redacts_embedded_identifier_key_values() -> None:
         "GOLF",
         "HOTEL",
         "INDIA",
+        "COOKIE",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "PWD",
         "quoted secret",
     ):
         assert value not in result
@@ -1136,4 +1178,108 @@ async def test_runtime_survives_closed_trace_id(
         assert "trace_recorder_error" in caplog.text
     finally:
         store.close()
+
+
+async def _wait_until(predicate, *, timeout: float = 10.0) -> None:
+    """Yield until ``predicate`` is true; bounded and sleep-free."""
+    async def poll() -> None:
+        while not predicate():
+            await asyncio.sleep(0)
+
+    await asyncio.wait_for(poll(), timeout=timeout)
+
+
+def _blocking_artifact_writer(started, release):
+    def write(path: Path, text: str) -> None:
+        started.set()
+        if not release.wait(timeout=10):
+            raise TimeoutError("artifact writer was not released")
+        path.write_text(text, encoding="utf-8")
+
+    return write
+
+
+async def test_close_waits_for_inflight_large_enqueue(
+    tmp_path: Path,
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    recorder = TraceRecorder(
+        tmp_path,
+        artifact_threshold_bytes=1024,
+        flush_interval_ms=60_000,
+        artifact_writer=_blocking_artifact_writer(started, release),
+    )
+    trace_id = await recorder.start_trace("run-1", "ws", "base")
+    large = "y" * (5 * 1024 * 1024)
+
+    async def run_span() -> None:
+        async with recorder.span(
+            trace_id, "TOOL_EXEC", "big", input={"large": large}
+        ):
+            pass
+
+    span_task = asyncio.create_task(run_span())
+    try:
+        assert await asyncio.to_thread(started.wait, 10)
+
+        close_task = asyncio.create_task(
+            recorder.close(trace_id, "COMPLETED", "base")
+        )
+        await _wait_until(lambda: not recorder.has_trace(trace_id))
+        assert not close_task.done()
+
+        with pytest.raises(RuntimeError):
+            async with recorder.span(trace_id, "STATE_TRANSITION", "late"):
+                pass
+
+        release.set()
+        await asyncio.wait_for(close_task, timeout=30)
+        await span_task
+    finally:
+        release.set()
+
+    names = [span["name"] for span in _read_spans(tmp_path, trace_id)]
+    assert names == ["big"]
+    assert _read_manifest(tmp_path, trace_id)["dropped_spans"] == 0
+    assert (tmp_path / trace_id / "artifacts").is_dir()
+
+
+async def test_flush_waits_for_inflight_large_enqueue(
+    tmp_path: Path,
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    recorder = TraceRecorder(
+        tmp_path,
+        artifact_threshold_bytes=1024,
+        flush_interval_ms=60_000,
+        artifact_writer=_blocking_artifact_writer(started, release),
+    )
+    trace_id = await recorder.start_trace("run-1", "ws", "base")
+    large = "z" * (1024 * 1024)
+
+    async def run_span() -> None:
+        async with recorder.span(
+            trace_id, "TOOL_EXEC", "big", input={"large": large}
+        ):
+            pass
+
+    span_task = asyncio.create_task(run_span())
+    try:
+        assert await asyncio.to_thread(started.wait, 10)
+
+        flush_task = asyncio.create_task(recorder.flush())
+        await asyncio.sleep(0)
+        assert not flush_task.done()
+
+        release.set()
+        await asyncio.wait_for(flush_task, timeout=30)
+        await span_task
+    finally:
+        release.set()
+
+    names = [span["name"] for span in _read_spans(tmp_path, trace_id)]
+    assert names == ["big"]
+    await recorder.close(trace_id, "COMPLETED", "base")
 

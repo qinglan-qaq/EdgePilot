@@ -44,7 +44,17 @@ _REDACTED = "[REDACTED]"
 # ``accessToken`` and ``access_token`` behave the same.
 _WORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
 _SENSITIVE_WORDS: frozenset[str] = frozenset(
-    {"authorization", "secret", "password", "cookie"}
+    {
+        "authorization",
+        "secret",
+        "secrets",
+        "password",
+        "passwords",
+        "passwd",
+        "pwd",
+        "cookie",
+        "cookies",
+    }
 )
 _TOKEN_WORDS: frozenset[str] = frozenset({"token", "tokens"})
 _TOKEN_METRIC_QUALIFIERS: frozenset[str] = frozenset(
@@ -161,6 +171,7 @@ _SPAN_TYPE_ALIASES: dict[str, SpanType] = {
 }
 
 FileFactory = Callable[[Path], TextIO]
+ArtifactWriter = Callable[[Path, str], None]
 
 
 class TraceRecorderError(RuntimeError):
@@ -169,6 +180,10 @@ class TraceRecorderError(RuntimeError):
 
 def _default_file_factory(path: Path) -> TextIO:
     return path.open("a", encoding="utf-8")
+
+
+def _default_artifact_writer(path: Path, text: str) -> None:
+    path.write_text(text, encoding="utf-8")
 
 
 def _normalize_span_type(value: str) -> str:
@@ -204,12 +219,16 @@ class _TraceState:
     queue: asyncio.Queue[Any] = field(default_factory=asyncio.Queue)
     task: asyncio.Task[None] | None = None
     closed: bool = False
+    closing: bool = False
     error: BaseException | None = None
     dropped_spans: int = 0
     close_event: asyncio.Event | None = None
     close_error: BaseException | None = None
     pending_bytes: int = 0
     item_sizes: dict[int, int] = field(default_factory=dict)
+    inflight_enqueues: int = 0
+    drained: asyncio.Event = field(default_factory=asyncio.Event)
+    enqueue_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 class SpanHandle:
@@ -320,6 +339,7 @@ class TraceRecorder:
         batch_size: int = 100,
         flush_interval_ms: int = 1000,
         file_factory: FileFactory | None = None,
+        artifact_writer: ArtifactWriter | None = None,
         artifact_threshold_bytes: int = _DEFAULT_ARTIFACT_THRESHOLD_BYTES,
         max_pending_bytes: int = _DEFAULT_MAX_PENDING_BYTES,
         max_queue_size: int | None = None,
@@ -341,6 +361,7 @@ class TraceRecorder:
         self.max_pending_bytes = max_pending_bytes
         self.max_queue_size = max_queue_size
         self._file_factory = file_factory or _default_file_factory
+        self._artifact_writer = artifact_writer or _default_artifact_writer
         self._traces: dict[str, _TraceState] = {}
 
     async def start_trace(
@@ -373,6 +394,7 @@ class TraceRecorder:
             ) from exc
 
         state = _TraceState(trace_id=trace_id, directory=directory)
+        state.drained.set()
         state.task = asyncio.create_task(
             self._writer_loop(state),
             name=f"trace-writer-{trace_id}",
@@ -383,7 +405,11 @@ class TraceRecorder:
     def has_trace(self, trace_id: str) -> bool:
         """Return True only while ``trace_id`` is open for recording."""
         state = self._traces.get(trace_id)
-        return state is not None and not state.closed
+        return (
+            state is not None
+            and not state.closed
+            and not state.closing
+        )
 
     @asynccontextmanager
     async def span(
@@ -477,9 +503,15 @@ class TraceRecorder:
             return
 
         state.close_event = asyncio.Event()
-        state.closed = True
+        state.closing = True
         try:
-            await self._finalize_trace(state, status, final_commit)
+            # Wait until every enqueue that started while the trace was open
+            # has sanitized and admitted its record.  Only then close the
+            # admission gate so no record can slip behind the sentinel.
+            await state.drained.wait()
+            async with state.enqueue_lock:
+                state.closed = True
+                await self._finalize_trace(state, status, final_commit)
         except BaseException as exc:
             state.close_error = exc
             raise
@@ -550,7 +582,7 @@ class TraceRecorder:
         state = self._traces.get(trace_id)
         if state is None:
             raise KeyError(f"unknown trace: {trace_id}")
-        if state.closed:
+        if state.closed or state.closing:
             raise RuntimeError(f"trace is already closed: {trace_id}")
         return state
 
@@ -562,48 +594,67 @@ class TraceRecorder:
         ``trace_recorder_error`` and the record is dropped instead of failing
         the runtime step that produced it.  Cancellation is propagated.
         """
-        if state.closed:
-            self._drop_record(state, "trace already closed")
+        if state.closed or state.closing:
+            self._drop_record(state, "trace closing")
             return
 
+        state.inflight_enqueues += 1
+        if state.inflight_enqueues == 1:
+            state.drained.clear()
         try:
-            await self._sanitize_record(state, record)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning(
-                "trace_recorder_error: redaction failed for %s: %s",
-                state.trace_id,
-                exc,
-            )
-            # Never let a sanitization failure leak the original payload.
-            record.input = None
-            record.output = None
-            record.token_usage = None
-            record.attributes = {}
+            async with state.enqueue_lock:
+                if state.closed:
+                    self._drop_record(state, "trace already closed")
+                    return
 
-        size = self._record_size(state, record)
-        if size is None:
-            self._drop_record(state, "serialization failed")
-            return
+                try:
+                    await self._sanitize_record(state, record)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "trace_recorder_error: redaction failed for %s: %s",
+                        state.trace_id,
+                        exc,
+                    )
+                    # Never let a sanitization failure leak the original payload.
+                    record.input = None
+                    record.output = None
+                    record.token_usage = None
+                    record.attributes = {}
 
-        if self._over_capacity(state, size):
-            self._apply_backpressure(record)
-            size = self._record_size(state, record)
-            if size is None:
-                self._drop_record(state, "serialization failed after backpressure")
-                return
-            if self._over_capacity(state, size):
-                self._drop_record(state, "pending budget still exceeded")
-                return
+                size = self._record_size(state, record)
+                if size is None:
+                    self._drop_record(state, "serialization failed")
+                    return
 
-        try:
-            state.queue.put_nowait(record)
-        except Exception as exc:
-            self._drop_record(state, f"queue admission failed: {exc}")
-            return
-        state.pending_bytes += size
-        state.item_sizes[id(record)] = size
+                if self._over_capacity(state, size):
+                    self._apply_backpressure(record)
+                    size = self._record_size(state, record)
+                    if size is None:
+                        self._drop_record(
+                            state, "serialization failed after backpressure"
+                        )
+                        return
+                    if self._over_capacity(state, size):
+                        self._drop_record(
+                            state, "pending budget still exceeded"
+                        )
+                        return
+
+                try:
+                    state.queue.put_nowait(record)
+                except Exception as exc:
+                    self._drop_record(
+                        state, f"queue admission failed: {exc}"
+                    )
+                    return
+                state.pending_bytes += size
+                state.item_sizes[id(record)] = size
+        finally:
+            state.inflight_enqueues -= 1
+            if state.inflight_enqueues == 0:
+                state.drained.set()
 
     async def _sanitize_record(
         self, state: _TraceState, record: SpanRecord
@@ -681,9 +732,7 @@ class TraceRecorder:
         name = f"{record.span_id}-{field_name}-{index}.log"
         path = state.directory / "artifacts" / name
         try:
-            await asyncio.to_thread(
-                path.write_text, redacted, encoding="utf-8"
-            )
+            await asyncio.to_thread(self._artifact_writer, path, redacted)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -788,15 +837,21 @@ class TraceRecorder:
         task = state.task
         if task is None:
             return
-        if task.done():
-            self._raise_writer_error(state)
+        # A barrier queued before an in-flight enqueue would let flush return
+        # while the span is still being sanitized.  Wait for the admission
+        # window to drain, then queue the barrier under the same lock.
+        await state.drained.wait()
+        future: asyncio.Future[None] | None = None
+        async with state.enqueue_lock:
+            if state.closed or state.closing:
+                return
+            if task.done():
+                self._raise_writer_error(state)
+            future = asyncio.get_running_loop().create_future()
+            future.add_done_callback(self._consume_future_exception)
+            state.queue.put_nowait(_Barrier(future))
+        if future is None:
             return
-
-        future: asyncio.Future[None] = (
-            asyncio.get_running_loop().create_future()
-        )
-        future.add_done_callback(self._consume_future_exception)
-        state.queue.put_nowait(_Barrier(future))
         done, _ = await asyncio.wait(
             {future, task}, return_when=asyncio.FIRST_COMPLETED
         )
