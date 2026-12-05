@@ -637,13 +637,17 @@ class TrajectoryReplayer:
         expected_tool_errors = _recorded_tool_errors(index)
         expected_tokens = _recorded_tokens(spans)
         expected_output = _recorded_final_output(spans)
-        total_cost = _recorded_cost(spans)
+        live_llm = llm_mode == "live"
 
         tools = RecordedTools(self.tool_registry, index)
-        if llm_mode == "recorded":
-            llm = RecordedLLM(_recorded_llm_responses(spans))
+        meter: _MeteredLLM | None = None
+        if live_llm:
+            meter = _MeteredLLM(self.llm_factory())
+            llm = meter
+            total_cost: float | None = None
         else:
-            llm = self.llm_factory()
+            llm = RecordedLLM(_recorded_llm_responses(spans))
+            total_cost = _recorded_cost(spans)
 
         # recovery_ms is a proxy for "checkout initial_commit -> first
         # PLANNING": it measures only the snapshot restore performed here.
@@ -686,6 +690,9 @@ class TrajectoryReplayer:
                 detail={"trace_id": trace_id},
             )
 
+        if meter is not None:
+            total_cost = _usages_cost(meter.usages)
+
         mismatches: list[dict] = []
         actual_state = run_result.status.value
         if actual_state != manifest.status:
@@ -696,14 +703,15 @@ class TrajectoryReplayer:
                     "actual": actual_state,
                 }
             )
-        if run_result.final_output != expected_output:
-            mismatches.append(
-                {
-                    "field": "final_output",
-                    "expected": expected_output,
-                    "actual": run_result.final_output,
-                }
-            )
+        if not live_llm:
+            if run_result.final_output != expected_output:
+                mismatches.append(
+                    {
+                        "field": "final_output",
+                        "expected": expected_output,
+                        "actual": run_result.final_output,
+                    }
+                )
         observed_sequence = list(tools.calls)
         if observed_sequence != expected_sequence:
             mismatches.append(
@@ -715,7 +723,7 @@ class TrajectoryReplayer:
                     "actual": [list(key) for key in observed_sequence],
                 }
             )
-        if run_result.total_tokens != expected_tokens:
+        if not live_llm and run_result.total_tokens != expected_tokens:
             mismatches.append(
                 {
                     "field": "total_tokens",
@@ -1067,6 +1075,9 @@ class TrajectoryReplayer:
                 )
 
             try:
+                # The target was verified absent above, so a partially created
+                # directory from a failed add may be removed by cleanup.
+                added = True
                 await _invoke(
                     git,
                     "worktree",
@@ -1075,7 +1086,6 @@ class TrajectoryReplayer:
                     str(target),
                     manifest.initial_commit,
                 )
-                added = True
             except Exception as exc:
                 raise HarnessError(
                     "replay_worktree_failed",

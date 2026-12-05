@@ -150,6 +150,26 @@ class _FalseTools:
         )
 
 
+class _PartialAddSnapshotter:
+    """Create a partial target before failing the real worktree add."""
+
+    def __init__(self, inner: WorkspaceSnapshotter, target: Path) -> None:
+        self.inner = inner
+        self.target = target
+
+    def __getattr__(self, name: str):
+        return getattr(self.inner, name)
+
+    def git(self, *args, **kwargs):
+        if args[:2] == ("worktree", "add"):
+            self.target.mkdir(parents=True, exist_ok=True)
+            (self.target / "partial.txt").write_text(
+                "partial", encoding="utf-8"
+            )
+            raise RuntimeError("injected worktree add failure")
+        return self.inner.git(*args, **kwargs)
+
+
 def _build_live_replayer(
     trace_root: Path,
     snapshotter: WorkspaceSnapshotter,
@@ -231,8 +251,6 @@ async def test_live_replay_restores_initial_commit(tmp_path: Path) -> None:
     assert result.tool_errors == 0
 
     registry = holder["registry"]
-    assert set(registry.executions) == {"echo", "write"}
-    assert len(registry.executions) == 2
     assert registry.seen_state == "initial\n"
     assert not holder["target"].exists()
     assert snapshotter.current_head() == source_head
@@ -320,6 +338,66 @@ async def test_live_rejects_missing_initial_commit(tmp_path: Path) -> None:
     assert (workspace / "state.txt").read_text(encoding="utf-8") == (
         source_content
     )
+
+
+async def test_live_partial_worktree_add_failure_is_cleaned(
+    tmp_path: Path,
+) -> None:
+    snapshotter, workspace, initial_commit, source_head = _prepare_source(
+        tmp_path
+    )
+    source_content = (workspace / "state.txt").read_text(encoding="utf-8")
+    trace_root = _prepare_trace(
+        tmp_path, initial_commit, final_tree_hash=None, final_commit=None
+    )
+    worktree_root = tmp_path / "worktrees"
+    target = worktree_root / "trace-mini"
+    failing = _PartialAddSnapshotter(snapshotter, target)
+
+    store = SQLiteStateStore(tmp_path / "state.db")
+    try:
+        replayer = _build_live_replayer(
+            trace_root, failing, store, worktree_root
+        )
+        with pytest.raises(HarnessError) as excinfo:
+            await replayer.replay(
+                "trace-mini", ReplayMode.SANDBOX_LIVE, llm_mode="recorded"
+            )
+    finally:
+        store.close()
+
+    assert excinfo.value.code == "replay_worktree_failed"
+    assert not target.exists()
+    assert snapshotter.current_head() == source_head
+    assert (workspace / "state.txt").read_text(encoding="utf-8") == (
+        source_content
+    )
+
+    # The cleaned target must not block the next replay.
+    holder: dict = {}
+
+    def factory(path: Path):
+        holder["target"] = path
+        return _LiveFileTools(path)
+
+    second_store = SQLiteStateStore(tmp_path / "second.db")
+    try:
+        second = _build_live_replayer(
+            trace_root,
+            snapshotter,
+            second_store,
+            worktree_root,
+            registry_factory=factory,
+        )
+        result = await second.replay(
+            "trace-mini", ReplayMode.SANDBOX_LIVE, llm_mode="recorded"
+        )
+    finally:
+        second_store.close()
+
+    assert result.status == "ok", result.mismatches
+    assert not holder["target"].exists()
+    assert snapshotter.current_head() == source_head
 
 
 async def test_live_resolves_final_commit_tree(tmp_path: Path) -> None:

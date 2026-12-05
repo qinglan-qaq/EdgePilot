@@ -71,6 +71,8 @@ def _build_replayer(
     snapshotter: WorkspaceSnapshotter,
     store: SQLiteStateStore,
     registry: FakeTools,
+    *,
+    llm_factory=None,
 ) -> TrajectoryReplayer:
     def runtime_factory(*, tools, llm, workspace=None):
         return HarnessRuntime(
@@ -84,8 +86,8 @@ def _build_replayer(
     def snapshotter_factory(workspace_id: str) -> WorkspaceSnapshotter:
         return snapshotter
 
-    def llm_factory():
-        return ScriptedLLM([])
+    if llm_factory is None:
+        llm_factory = lambda: ScriptedLLM([])
 
     return TrajectoryReplayer(
         trace_root=trace_root,
@@ -140,6 +142,73 @@ async def test_mock_replay_reuses_recorded_tool_outputs(tmp_path: Path) -> None:
     assert (workspace_dir / "state.txt").read_text(encoding="utf-8") == (
         "initial\n"
     )
+
+
+async def test_mock_live_llm_uses_live_cost_and_skips_output_comparison(
+    tmp_path: Path,
+) -> None:
+    trace_root, snapshotter, _workspace_dir = _copy_fixture(
+        tmp_path, drop_tool_call_seq=None
+    )
+    registry = FakeTools()
+
+    def llm_factory():
+        return ScriptedLLM(
+            [
+                LLMResponse(
+                    tool_calls=[
+                        {
+                            "id": "l1",
+                            "name": "echo",
+                            "arguments": {"text": "hello"},
+                        }
+                    ],
+                    usage={"total_tokens": 7, "cost": 0.5},
+                ),
+                LLMResponse(
+                    tool_calls=[
+                        {
+                            "id": "l2",
+                            "name": "write",
+                            "arguments": {
+                                "path": "notes.txt",
+                                "content": "recorded",
+                            },
+                        }
+                    ],
+                    usage={"total_tokens": 9, "cost": 0.25},
+                ),
+                LLMResponse(
+                    content="live-done",
+                    usage={"total_tokens": 11, "cost": 0.125},
+                ),
+            ]
+        )
+
+    store = SQLiteStateStore(tmp_path / "state.db")
+    try:
+        replayer = _build_replayer(
+            trace_root,
+            snapshotter,
+            store,
+            registry,
+            llm_factory=llm_factory,
+        )
+        result = await replayer.replay(
+            "trace-mini",
+            ReplayMode.DETERMINISTIC_MOCK,
+            llm_mode="live",
+        )
+    finally:
+        store.close()
+
+    assert result.status == "ok", result.mismatches
+    assert result.mismatches == []
+    assert result.final_state == "COMPLETED"
+    assert result.tool_calls == 2
+    assert result.tool_errors == 0
+    assert result.total_tokens == 27
+    assert result.total_cost == pytest.approx(0.875)
 
 
 async def test_missing_recorded_output_fails_loudly(tmp_path: Path) -> None:
