@@ -23,9 +23,11 @@ from runtime.models import (
 from runtime.state_store import SQLiteStateStore
 from tests.runtime.support import (
     FakeTools,
+    FakeTracer,
     FakeWorkspace,
     RecordingBudget,
     RecordingCompactor,
+    RecordingStateStore,
     ScriptedLLM,
 )
 
@@ -333,6 +335,97 @@ async def test_event_order_state_transitions_and_snapshots(
         "assistant",
         "tool",
     ]
+
+
+@pytest.mark.asyncio
+async def test_snapshots_only_on_transitions_and_all_replay(tmp_path) -> None:
+    store = RecordingStateStore(tmp_path / "state.db")
+    try:
+        responses = [
+            LLMResponse(
+                tool_calls=[tool_call("c0", i=0)],
+                usage={"total_tokens": 5},
+            ),
+            LLMResponse(
+                tool_calls=[tool_call("c1", i=1)],
+                usage={"total_tokens": 5},
+            ),
+            LLMResponse(content="done", usage={"total_tokens": 5}),
+        ]
+        runtime = make_runtime(store, ScriptedLLM(responses), FakeTools())
+        # If the old mid-event cadence path is ever restored, this forces it to
+        # snapshot after LLM_RESPONSE before the assistant message exists.
+        runtime.SNAPSHOT_EVERY = 1
+
+        result = await runtime.start({"goal": "transition snapshots"})
+
+        events = store.load_events(result.run_id)
+        transition_seqs = [
+            event["seq"] for event in events if event["type"] == "STATE_CHANGED"
+        ]
+        assert [snapshot["seq"] for snapshot in store.snapshots] == transition_seqs
+        assert transition_seqs
+
+        expected_identities = logical_message_identities_from_events(events)
+        expected_tool_calls = sum(
+            1 for event in events if event["type"] == "TOOL_RESULT"
+        )
+        for snapshot in store.snapshots:
+            state = snapshot["state"]
+            identities = logical_message_identities(state["messages"])
+            tool_calls = int(state["tool_calls"])
+            for event in events:
+                if event["seq"] <= snapshot["seq"]:
+                    continue
+                if event["type"] == "LLM_RESPONSE" and event["payload"].get(
+                    "tool_calls"
+                ):
+                    identities.append(
+                        (
+                            "assistant",
+                            tuple(
+                                call.get("id")
+                                for call in event["payload"]["tool_calls"]
+                            ),
+                        )
+                    )
+                elif event["type"] == "TOOL_RESULT":
+                    identities.append(("tool", event["payload"]["step_id"]))
+                    tool_calls += 1
+            assert identities == expected_identities
+            assert tool_calls == expected_tool_calls
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_tracer_uses_concrete_span_contract(store: SQLiteStateStore) -> None:
+    tracer = FakeTracer()
+    runtime = make_runtime(
+        store,
+        ScriptedLLM(
+            [
+                LLMResponse(tool_calls=[tool_call("c0")]),
+                LLMResponse(content="done"),
+            ]
+        ),
+        FakeTools(),
+        tracer=tracer,
+    )
+
+    result = await runtime.start({"goal": "trace spans"})
+
+    assert result.status == RunState.COMPLETED
+    assert {span["type"] for span in tracer.spans} == {"llm", "tool"}
+    llm_spans = [span for span in tracer.spans if span["type"] == "llm"]
+    tool_spans = [span for span in tracer.spans if span["type"] == "tool"]
+    assert [span["input"]["step_id"] for span in llm_spans] == [
+        f"{result.run_id}:plan-0",
+        f"{result.run_id}:plan-1",
+    ]
+    assert all(span["input"]["run_id"] == result.run_id for span in tracer.spans)
+    assert tool_spans[0]["input"]["step_id"] == "c0"
+    assert tool_spans[0]["input"]["tool"] == "echo"
 
 
 @pytest.mark.asyncio

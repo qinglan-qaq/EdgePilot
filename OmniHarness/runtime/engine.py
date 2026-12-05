@@ -6,10 +6,10 @@
                                                        -> COMPLETED
 
 Every transition and every LLM/tool boundary call is appended to the
-``StateStore`` event stream.  A snapshot is written on each transition and
-when ``SNAPSHOT_EVERY`` events have accumulated since the previous snapshot.
-Snapshots are only taken at settled boundaries: after the messages, tool-call
-count, token count and workspace HEAD for the triggering event are final.
+``StateStore`` event stream.  A snapshot is written after each legal state
+transition, when the messages, tool-call count, token count and workspace HEAD
+for that transition are final.  There is deliberately no mid-event cadence
+snapshot: a snapshot must never capture a partially applied event.
 
 Optional seams (budget, compactor, tracer and workspace checkpoints) are
 duck-typed.  Phase 3 Tasks 5-8 can pass their implementations without this
@@ -123,13 +123,12 @@ class HarnessRuntime:
 
     ``budget`` is expected to expose ``check_llm``, ``record_llm_usage`` and
     ``check_tool``.  ``compactor`` exposes ``compact(run_id, messages)``.
-    ``tracer`` exposes ``span(trace_id, type, name, **kwargs)`` returning an
-    async context manager.  ``tools`` may be a plain ``ToolRegistryProtocol``
+    ``tracer`` exposes ``span(trace_id, type, name, *, parent_span_id=None,
+    input=None)`` returning an async context manager.  Runtime fields such as
+    ``run_id`` and ``step_id`` travel inside ``input``.  ``tools`` may be a plain ``ToolRegistryProtocol``
     or an ``IdempotentToolWrapper``; the wrapper is detected from its
     ``execute`` signature.
     """
-
-    SNAPSHOT_EVERY = 20
 
     def __init__(
         self,
@@ -215,7 +214,6 @@ class HarnessRuntime:
             "workspace_commit": None,
             "used_step_ids": set(),
             "last_seq": 0,
-            "events_since_snapshot": 0,
             "finished": False,
         }
         self._runs[run_id] = run
@@ -231,7 +229,6 @@ class HarnessRuntime:
                     "status": RunState.INIT.value,
                 },
             )
-            await self._save_snapshot(run_id)
             await self._transition(run_id, RunState.PLANNING)
 
             tool_specs = await self._load_tool_specs()
@@ -247,9 +244,15 @@ class HarnessRuntime:
                     "LLM_REQUEST",
                     {"step_id": llm_step_id, "message_count": len(messages)},
                 )
-                await self._maybe_snapshot(run_id)
                 async with self._span(
-                    trace_id, "llm", llm_step_id, run_id=run_id
+                    trace_id,
+                    "llm",
+                    llm_step_id,
+                    input={
+                        "run_id": run_id,
+                        "step_id": llm_step_id,
+                        "message_count": len(messages),
+                    },
                 ):
                     response = await self._call(
                         self.llm.complete,
@@ -314,13 +317,16 @@ class HarnessRuntime:
                             "arguments": call["arguments"],
                         },
                     )
-                    await self._maybe_snapshot(run_id)
                     async with self._span(
                         trace_id,
                         "tool",
                         call["name"],
-                        run_id=run_id,
-                        step_id=call["id"],
+                        input={
+                            "run_id": run_id,
+                            "step_id": call["id"],
+                            "tool": call["name"],
+                            "arguments": call["arguments"],
+                        },
                     ):
                         result = await self._execute_tool(
                             run_id, trace_id, call, tool_specs
@@ -344,7 +350,6 @@ class HarnessRuntime:
                             "error_code": _get(result, "error_code"),
                         },
                     )
-                    await self._maybe_snapshot(run_id)
                     await self._transition(run_id, RunState.OBSERVING)
 
                 if calls:
@@ -378,18 +383,7 @@ class HarnessRuntime:
         run = self._runs.get(run_id)
         if run is not None:
             run["last_seq"] = int(seq)
-            run["events_since_snapshot"] += 1
         return int(seq)
-
-    async def _maybe_snapshot(self, run_id: str) -> None:
-        run = self._runs.get(run_id)
-        if run is None:
-            return
-        if (
-            self.SNAPSHOT_EVERY > 0
-            and run["events_since_snapshot"] >= self.SNAPSHOT_EVERY
-        ):
-            await self._save_snapshot(run_id)
 
     async def _transition(self, run_id: str, target: RunState) -> None:
         run = self._runs[run_id]
@@ -450,7 +444,6 @@ class HarnessRuntime:
             _json_safe(state),
             commit,
         )
-        run["events_since_snapshot"] = 0
 
     async def _finish(self, run_id: str, status: RunState, **payload: Any) -> None:
         run = self._runs[run_id]
@@ -462,7 +455,6 @@ class HarnessRuntime:
             {"status": status.value, **payload},
         )
         run["finished"] = True
-        await self._maybe_snapshot(run_id)
 
     @staticmethod
     def _status_from_events(events: list[dict]) -> RunState | None:
@@ -520,7 +512,6 @@ class HarnessRuntime:
                 "message_count": len(messages),
             },
         )
-        await self._maybe_snapshot(run_id)
 
     async def _check_llm(self, run_id: str, messages: list[dict]) -> None:
         if self.budget is None:
@@ -569,7 +560,6 @@ class HarnessRuntime:
                 "workspace_commit": commit,
             },
         )
-        await self._maybe_snapshot(run_id)
 
     async def _execute_tool(
         self,
@@ -648,7 +638,6 @@ class HarnessRuntime:
                 "model": response.model,
             },
         )
-        await self._maybe_snapshot(run_id)
         if self.budget is not None:
             await self._call(self.budget.record_llm_usage, run_id, usage)
 
@@ -743,11 +732,25 @@ class HarnessRuntime:
         return value
 
     @asynccontextmanager
-    async def _span(self, trace_id: str, span_type: str, name: str, **attributes):
+    async def _span(
+        self,
+        trace_id: str,
+        span_type: str,
+        name: str,
+        *,
+        input: dict | None = None,
+        parent_span_id: str | None = None,
+    ):
         if self.tracer is None:
             yield None
             return
-        manager = self.tracer.span(trace_id, span_type, name, **attributes)
+        manager = self.tracer.span(
+            trace_id,
+            span_type,
+            name,
+            parent_span_id=parent_span_id,
+            input=input,
+        )
         if inspect.isawaitable(manager):
             manager = await manager
         async with manager as handle:

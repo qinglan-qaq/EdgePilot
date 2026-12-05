@@ -7,10 +7,14 @@ and public results instead of fake call order.
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 from runtime.models import LLMResponse, ToolContext, ToolResult, ToolSpec
+from runtime.state_store import SQLiteStateStore
 
 
 class ScriptedLLM:
@@ -114,3 +118,56 @@ class RecordingCompactor:
             summary_span_ids=["span-summary"],
             messages=list(messages),
         )
+
+
+class RecordingStateStore(SQLiteStateStore):
+    """Real SQLite store that records the snapshots the runtime requests."""
+
+    def __init__(self, path: str | Path) -> None:
+        super().__init__(path)
+        self.snapshots: list[dict[str, Any]] = []
+
+    def save_snapshot(
+        self,
+        run_id: str,
+        seq: int,
+        state: dict,
+        workspace_commit: str | None,
+    ) -> None:
+        self.snapshots.append(
+            {
+                "run_id": run_id,
+                "seq": int(seq),
+                "state": deepcopy(state),
+                "workspace_commit": workspace_commit,
+            }
+        )
+        super().save_snapshot(run_id, seq, state, workspace_commit)
+
+
+class FakeTracer:
+    """Tracer boundary fake matching the concrete ``TraceRecorder.span``."""
+
+    def __init__(self) -> None:
+        self.spans: list[dict[str, Any]] = []
+
+    @asynccontextmanager
+    async def span(
+        self,
+        trace_id: str,
+        type: str,
+        name: str,
+        *,
+        parent_span_id: str | None = None,
+        input: dict | None = None,
+    ):
+        self.spans.append(
+            {
+                "trace_id": trace_id,
+                "type": type,
+                "name": name,
+                "parent_span_id": parent_span_id,
+                "input": deepcopy(input),
+            }
+        )
+        yield SimpleNamespace(trace_id=trace_id, name=name)
