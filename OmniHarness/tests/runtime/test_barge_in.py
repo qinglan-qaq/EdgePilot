@@ -1386,24 +1386,19 @@ async def test_no_child_interrupt_serializes_two_controllers(
 async def test_resume_after_append_replays_instruction(
     store: SQLiteStateStore,
 ) -> None:
-    """INSTRUCTION_APPENDED is replayed so a resumed LLM sees the instruction."""
+    """INSTRUCTION_APPENDED is replayed when no later snapshot covers it."""
     workspace = FakeWorkspace()
-    tools = BlockingTools(block_at=1)
     llm = MultiGateLLM(
-        [
-            tool_response("step-1"),
-            LLMResponse(content="done"),
-            LLMResponse(content="later"),
-        ],
-        gate_calls={2},
+        [LLMResponse(content="done"), LLMResponse(content="later")],
+        gate_calls={1, 2},
     )
-    runtime = make_runtime(store, llm, tools, workspace, FakeSandbox())
+    runtime = make_runtime(store, llm, FakeTools(), workspace, FakeSandbox())
     controller = DuplexInterruptController(runtime)
     run_id = "run-append-replay"
     task = asyncio.create_task(
         runtime.start({"goal": "append", "sandbox_id": "sb-ar"}, run_id=run_id)
     )
-    await wait_for(tools.blocked.is_set)
+    await wait_for(llm.entered[1].is_set)
     await controller.interrupt(
         run_id,
         InterruptRequest(
@@ -1411,11 +1406,13 @@ async def test_resume_after_append_replays_instruction(
         ),
     )
     await wait_for(llm.entered[2].is_set)
+    instruction_event = events_of(store, run_id, "INSTRUCTION_APPENDED")[0]
+    snapshot = store.load_latest_snapshot(run_id)
+    assert snapshot["snapshot_seq"] < instruction_event["seq"]
     task.cancel()
     with suppress(asyncio.CancelledError):
         await task
 
-    assert events_of(store, run_id, "INSTRUCTION_APPENDED")
     fresh_llm = GatedLLM([LLMResponse(content="done")], gate_on_call=99)
     fresh = make_runtime(
         store, fresh_llm, FakeTools(), workspace, FakeSandbox()
@@ -1428,6 +1425,83 @@ async def test_resume_after_append_replays_instruction(
         message.get("role") == "user"
         and "new constraint" in str(message.get("content"))
         for message in fresh_llm.seen_messages[0]
+    )
+
+
+@pytest.mark.asyncio
+async def test_reconciled_interrupted_call_executes_on_next_resume(
+    store: SQLiteStateStore,
+) -> None:
+    """A reconciled stale call is not treated as completed by a later replay."""
+    run_id = "run-reconciled"
+    config = RuntimeConfig().model_dump(mode="json")
+    store.append_event(
+        run_id,
+        "RUN_CREATED",
+        {
+            "task": {"goal": "reconcile"},
+            "config": config,
+            "status": "INIT",
+            "trace_id": "trace-reconcile",
+            "started_at": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    store.append_event(
+        run_id, "STATE_CHANGED", {"from": "INIT", "to": "PLANNING"}
+    )
+    store.append_event(run_id, "LLM_REQUEST", {"step_id": "plan-0"})
+    store.append_event(
+        run_id,
+        "LLM_RESPONSE",
+        {
+            "step_id": "plan-0",
+            "usage": {},
+            "content": None,
+            "tool_calls": [{"id": "step-1", "name": "write", "arguments": {}}],
+        },
+    )
+
+    first_llm = MultiGateLLM(
+        [LLMResponse(content="never")], gate_calls={1}
+    )
+    first = make_runtime(
+        store, first_llm, FakeTools(), FakeWorkspace(), FakeSandbox()
+    )
+    first_task = asyncio.create_task(first.resume(run_id))
+    await wait_for(first_llm.entered[1].is_set)
+    first_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await first_task
+
+    reconciled = [
+        event["payload"]
+        for event in events_of(store, run_id, "TOOL_RESULT")
+        if event["payload"].get("step_id") == "step-1"
+    ]
+    assert len(reconciled) == 1
+    assert reconciled[0]["stale"] is True
+    assert reconciled[0]["discarded"] is True
+    assert reconciled[0]["error_code"] == "interrupted"
+
+    fresh_tools = FakeTools()
+    fresh = make_runtime(
+        store,
+        ScriptedLLM(
+            [tool_response("step-1"), LLMResponse(content="done")]
+        ),
+        fresh_tools,
+        FakeWorkspace(),
+        FakeSandbox(),
+    )
+    resumed = await fresh.resume(run_id)
+
+    assert resumed.status == RunState.COMPLETED
+    assert resumed.tool_calls == 1
+    assert fresh_tools.executions == ["write"]
+    assert any(
+        event["type"] == "TOOL_REQUEST"
+        and event["payload"].get("step_id") == "step-1"
+        for event in events_of(store, run_id, "TOOL_REQUEST")
     )
 
 

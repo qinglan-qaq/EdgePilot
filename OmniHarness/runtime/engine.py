@@ -786,15 +786,25 @@ class HarnessRuntime:
         if interrupt.get("task_cancelled") or interrupt.get(
             "awaiting_consumption"
         ):
-            try:
-                # The controller must not apply a second interrupt until the
-                # loop has consumed this outcome and reached PLANNING (or
-                # WAITING_APPROVAL).
-                await asyncio.wait_for(
-                    interrupt["consumed"].wait(), timeout=10
-                )
-            except asyncio.TimeoutError:
-                pass
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 10
+            while not interrupt["consumed"].is_set():
+                current = self._runs.get(run_id)
+                if (
+                    current is None
+                    or current.get("finished")
+                    or run_id not in self._active_loops
+                    or loop.time() >= deadline
+                ):
+                    # The loop ended or was torn down without consuming; never
+                    # block the controller for the full bound.
+                    break
+                try:
+                    await asyncio.wait_for(
+                        interrupt["consumed"].wait(), timeout=0.05
+                    )
+                except asyncio.TimeoutError:
+                    continue
 
     async def _park_waiting_approval(self, run_id: str) -> None:
         async with self._lock_for(run_id):
@@ -2043,6 +2053,8 @@ class HarnessRuntime:
                     "result": None,
                     "error": None,
                     "error_code": "interrupted",
+                    "stale": True,
+                    "discarded": True,
                 }
                 messages.append(
                     {
@@ -2205,6 +2217,12 @@ class HarnessRuntime:
                 step_id = payload.get("step_id")
                 if isinstance(step_id, str) and step_id:
                     used_step_ids.add(step_id)
+            if event_type == "TOOL_RESULT" and payload.get("stale"):
+                # A stale/interrupted result never executed; the id must stay
+                # available for a reissued call (and never count as completed).
+                step_id = payload.get("step_id")
+                if isinstance(step_id, str) and step_id:
+                    used_step_ids.discard(step_id)
             if event_type == "CHECKPOINT_CREATED":
                 step_id = payload.get("step_id")
                 if isinstance(step_id, str) and step_id:
