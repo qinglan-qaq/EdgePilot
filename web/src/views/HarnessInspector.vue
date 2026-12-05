@@ -399,11 +399,19 @@ async function handleRollback(checkpoint: WorkspaceCheckpoint): Promise<void> {
     await rollbackHarnessCheckpoint(workspaceId, stepId)
     await load()
     // 回滚后旧 diff 已不再对应当前 HEAD，清空避免误导。
-    diffText.value = ''
-    diffTruncated.value = false
-    diffError.value = null
+    if (id === runId.value) {
+      diffText.value = ''
+      diffTruncated.value = false
+      diffError.value = null
+    }
   } catch (cause) {
-    actionError.value = errorToMessage(cause)
+    // 旧运行的回滚失败不能显示在已经切换过去的新运行上。
+    if (
+      id === runId.value &&
+      stringValue(run.value?.workspace_id) === workspaceId
+    ) {
+      actionError.value = errorToMessage(cause)
+    }
   } finally {
     if (runId.value === id) {
       rollingBackStep.value = null

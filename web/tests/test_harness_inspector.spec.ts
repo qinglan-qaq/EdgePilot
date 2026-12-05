@@ -382,6 +382,45 @@ describe('Harness Inspector', () => {
     expect(wrapper.text()).not.toContain('stale diff from hr-1')
   })
 
+  it('路由切换后旧运行的 replay 响应不会显示在新页面', async () => {
+    const staleReplay = deferred<ReplayResult>()
+    vi.mocked(replayHarnessRun).mockReturnValueOnce(staleReplay.promise)
+    vi.mocked(getHarnessRun).mockImplementation((id: string) =>
+      Promise.resolve(makeRun({ run_id: id, workspace_id: id === 'hr-1' ? 'ws-1' : 'ws-2' })),
+    )
+    vi.mocked(getHarnessTrace).mockImplementation((id: string) =>
+      Promise.resolve(makeTrace({ trace_id: id === 'hr-1' ? 'tr-1' : 'tr-2' })),
+    )
+
+    const wrapper = mountPage()
+    await flushPromises()
+
+    await wrapper.find('[data-test="replay-run"]').trigger('click')
+    await flushPromises()
+    expect(replayHarnessRun).toHaveBeenCalledTimes(1)
+
+    routeState.params.id = 'hr-2'
+    await flushPromises()
+    expect(wrapper.find('[data-test="harness-run-id"]').text()).toContain('hr-2')
+
+    staleReplay.resolve({
+      trace_id: 'tr-1',
+      mode: 'DETERMINISTIC_MOCK',
+      status: 'ok',
+      final_state: 'STALE_STATE',
+      mismatches: [],
+    })
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="harness-run-id"]').text()).toContain('hr-2')
+    expect(wrapper.find('[data-test="replay-result"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('STALE_STATE')
+
+    const replayButton = wrapper.find('[data-test="replay-run"]')
+    expect(replayButton.attributes('disabled')).toBeUndefined()
+    expect(replayButton.classes()).not.toContain('is-loading')
+  })
+
   it('缺少运行 ID 时展示明确空态而不是空白页', async () => {
     routeState.params = reactive({ id: '' })
 
