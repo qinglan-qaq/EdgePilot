@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -156,9 +157,13 @@ class HarnessService:
             row.status = status
         if data.get("trace_id"):
             row.trace_id = str(data["trace_id"])
-        if data.get("current_step_id") is not None:
-            row.current_step_id = str(data["current_step_id"])
-        if data.get("budget") is not None:
+        if "current_step_id" in data:
+            row.current_step_id = (
+                None
+                if data["current_step_id"] is None
+                else str(data["current_step_id"])
+            )
+        if "budget" in data:
             row.budget_json = data["budget"]
         await self.session.commit()
         await self.session.refresh(row)
@@ -194,6 +199,11 @@ class HarnessService:
         user_agent: str | None = None,
     ) -> tuple[HarnessRun, dict[str, Any]]:
         self._enabled()
+        workspace_id = str(getattr(payload, "workspace_id", ""))
+        # 工作区 ID 在控制面是全局键。已被其他租户占用时，本租户既不能
+        # 复用也不能探查其存在，统一按不存在处理。
+        if await self.repo.workspace_owned_by_other_tenant(workspace_id):
+            raise NotFound("workspace_not_found")
         data = await self._call(self.client.create_run(payload))
         if not isinstance(data, dict):
             data = {}
@@ -203,21 +213,38 @@ class HarnessService:
                 "harness-control 未返回 run_id",
                 detail={"code": "invalid_response"},
             )
+        trace_id = str(data.get("trace_id") or "")
+        status = str(data.get("status") or "INIT")
+        step_id = data.get("current_step_id")
+        if (
+            len(run_id) > 64
+            or len(trace_id) > 32
+            or status not in RUN_STATES
+            or (step_id is not None and len(str(step_id)) > 128)
+        ):
+            raise BadGateway(
+                "harness-control 返回了非法的运行投影",
+                detail={"code": "invalid_response"},
+            )
         row = HarnessRun(
             tenant_id=get_tenant_id(),
             workflow_run_id=_workflow_run_id(
                 getattr(payload, "workflow_run_id", None)
             ),
             harness_run_id=run_id,
-            workspace_id=str(getattr(payload, "workspace_id", "")),
-            trace_id=str(data.get("trace_id") or ""),
-            status=str(data.get("status") or "INIT"),
-            current_step_id=data.get("current_step_id"),
+            workspace_id=workspace_id,
+            trace_id=trace_id,
+            status=status,
+            current_step_id=None if step_id is None else str(step_id),
             budget_json=data.get("budget"),
             created_by=getattr(user, "id", None),
         )
         self.session.add(row)
-        await self.session.commit()
+        try:
+            await self.session.commit()
+        except IntegrityError as exc:
+            await self.session.rollback()
+            raise Conflict("harness run 已存在", detail={"code": "run_exists"}) from exc
         await self.session.refresh(row)
         await self._audit(
             "harness.run.create",
@@ -232,6 +259,9 @@ class HarnessService:
             ip=ip,
             user_agent=user_agent,
         )
+        # AuditService 失败时会 rollback，从而 expire 当前行；刷新后再返回，
+        # 避免路由序列化状态时触发 async MissingGreenlet。
+        await self.session.refresh(row)
         return row, data
 
     # ------------------------------------------------------------------- read
@@ -289,6 +319,7 @@ class HarnessService:
             ip=ip,
             user_agent=user_agent,
         )
+        await self.session.refresh(row)
         return row, data
 
     async def pause(
@@ -425,6 +456,11 @@ class HarnessService:
     # ------------------------------------------------- workspace operations
     async def checkpoints(self, workspace_id: str) -> Any:
         self._enabled()
+        # 工作区必须已有本租户的 Harness 运行；控制面没有租户概念，隔离由
+        # EdgePilot 的租户内投影负责。跨租户与不存在都返回 404。
+        row = await self.repo.get_by_workspace_id(workspace_id)
+        if row is None:
+            raise NotFound("workspace_not_found")
         return await self._call(self.client.get_checkpoints(workspace_id))
 
     async def rollback(
@@ -437,11 +473,18 @@ class HarnessService:
         user_agent: str | None = None,
     ) -> Any:
         self._enabled()
+        row = await self.repo.get_by_workspace_id(workspace_id)
+        if row is None:
+            raise NotFound("workspace_not_found")
         data = await self._call(self.client.rollback(workspace_id, step_id))
         await self._audit(
             "harness.rollback",
-            None,
-            detail={"workspace_id": workspace_id, "step_id": step_id},
+            row,
+            detail={
+                "workspace_id": workspace_id,
+                "step_id": step_id,
+                "harness_run_id": row.harness_run_id,
+            },
             user=user,
             ip=ip,
             user_agent=user_agent,

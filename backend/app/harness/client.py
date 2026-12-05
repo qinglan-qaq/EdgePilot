@@ -71,7 +71,7 @@ class HarnessControlClient:
                 detail={"error": type(exc).__name__},
             ) from exc
 
-        if response.status_code >= 400:
+        if not 200 <= response.status_code < 300:
             body: dict[str, Any] = {}
             try:
                 parsed = response.json()

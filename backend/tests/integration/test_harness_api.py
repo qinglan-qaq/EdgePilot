@@ -400,3 +400,93 @@ async def test_trace_diff_checkpoints_rollback_replay_forward(
         ).all()
     )
     assert actions == {"harness.rollback", "harness.replay"}
+
+
+# ------------------------------------------------- workspace tenant isolation
+
+
+async def test_workspace_ops_require_current_tenant_run(
+    client, admin_token, other_tenant_token, fake_client
+):
+    await _create_run(client, admin_token, workspace_id="tenant-a-ws")
+    other_headers = auth_headers(other_tenant_token)
+
+    checkpoints = await client.get(
+        "/api/v1/harness/workspaces/tenant-a-ws/checkpoints",
+        headers=other_headers,
+    )
+    assert checkpoints.status_code == 404
+    assert checkpoints.json()["message"] == "workspace_not_found"
+
+    rollback = await client.post(
+        "/api/v1/harness/workspaces/tenant-a-ws/rollback",
+        json={"step_id": "cp-1"},
+        headers=other_headers,
+    )
+    assert rollback.status_code == 404
+    assert not any(
+        call[0] in {"get_checkpoints", "rollback"} for call in fake_client.calls
+    )
+
+    # 同一全局 workspace_id 不能被第二个租户复用，且不会触达控制面。
+    before = len(fake_client.calls)
+    reuse = await client.post(
+        "/api/v1/harness/runs",
+        json={"task": {}, "workspace_id": "tenant-a-ws"},
+        headers=other_headers,
+    )
+    assert reuse.status_code == 404
+    assert len(fake_client.calls) == before
+
+
+async def test_workspace_ops_reject_unknown_workspace(
+    client, admin_token, fake_client
+):
+    headers = auth_headers(admin_token)
+    response = await client.get(
+        "/api/v1/harness/workspaces/never-created/checkpoints",
+        headers=headers,
+    )
+    assert response.status_code == 404
+    assert not any(call[0] == "get_checkpoints" for call in fake_client.calls)
+
+
+# ------------------------------------------------- invalid control projection
+
+
+async def test_invalid_control_projection_is_bad_gateway_and_not_persisted(
+    client, admin_token, fake_client, session
+):
+    async def bad_create(_payload):
+        return {"run_id": "hr-bad", "trace_id": "tr", "status": "BROKEN"}
+
+    fake_client.create_run = bad_create
+    response = await client.post(
+        "/api/v1/harness/runs",
+        json={"task": {}, "workspace_id": "demo-ws"},
+        headers=auth_headers(admin_token),
+    )
+    assert response.status_code == 502
+    assert response.json()["data"]["code"] == "invalid_response"
+    assert (
+        await session.scalar(
+            select(HarnessRun).where(HarnessRun.harness_run_id == "hr-bad")
+        )
+        is None
+    )
+
+
+async def test_long_user_agent_does_not_break_create(
+    client, admin_token, fake_client
+):
+    headers = {
+        **auth_headers(admin_token),
+        "User-Agent": "u" * 400,
+    }
+    response = await client.post(
+        "/api/v1/harness/runs",
+        json={"task": {}, "workspace_id": "demo-ws"},
+        headers=headers,
+    )
+    assert response.status_code == 200
+    assert response.json()["data"]["run_id"] == "hr-1"

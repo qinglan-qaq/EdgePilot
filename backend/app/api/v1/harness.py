@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Path, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, require_role
@@ -18,6 +18,7 @@ from app.db import get_db
 from app.harness.client import HarnessControlClient
 from app.schemas.common import ok
 from app.schemas.harness import (
+    WORKSPACE_ID_PATTERN,
     CreateRunRequest,
     InterruptRequest,
     ReplayRequest,
@@ -33,7 +34,9 @@ WRITE_ROLES = ("admin", "operator")
 
 def _client_meta(request: Request) -> tuple[str | None, str | None]:
     ip = request.client.host if request.client else None
-    return ip, request.headers.get("user-agent")
+    user_agent = request.headers.get("user-agent")
+    # audit_logs.user_agent 是 String(255)；截断避免审计写入失败回滚会话。
+    return ip, user_agent[:255] if user_agent else None
 
 
 async def get_harness_client() -> AsyncIterator[HarnessControlClient]:
@@ -202,7 +205,7 @@ async def replay_run(
 
 @router.get("/workspaces/{workspace_id}/checkpoints")
 async def get_checkpoints(
-    workspace_id: str,
+    workspace_id: str = Path(..., pattern=WORKSPACE_ID_PATTERN),
     _=Depends(get_current_user),
     session: AsyncSession = Depends(get_db),
     client=Depends(get_harness_client),
@@ -214,9 +217,9 @@ async def get_checkpoints(
 
 @router.post("/workspaces/{workspace_id}/rollback")
 async def rollback_workspace(
-    workspace_id: str,
     payload: RollbackWorkspaceRequest,
     request: Request,
+    workspace_id: str = Path(..., pattern=WORKSPACE_ID_PATTERN),
     user=Depends(require_role(*WRITE_ROLES)),
     session: AsyncSession = Depends(get_db),
     client=Depends(get_harness_client),
