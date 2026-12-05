@@ -8,7 +8,7 @@
 //
 // Consistency boundary: Append writes the pending event and updates the
 // file's current SHA-256 in one bbolt transaction; MarkAck removes the pending
-// event, updates files.sha256/last_synced_sha256, and records the ACK in one
+// event, updates files.last_synced_sha256, and records the ACK in one
 // transaction. Snapshot reads all buckets in one read transaction, so it never
 // observes a half-applied ACK.
 package store
@@ -35,6 +35,10 @@ const (
 	bucketAcks      = "acks"
 	bucketConflicts = "conflicts"
 )
+
+// openTimeout bounds how long Open waits for the bbolt file lock. A second
+// process opening the same database fails instead of blocking indefinitely.
+const openTimeout = time.Second
 
 // Meta bucket keys from spec §7.2.4.
 const (
@@ -125,7 +129,7 @@ func Open(path string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	db, err := bolt.Open(path, 0o600, nil)
+	db, err := bolt.Open(path, 0o600, &bolt.Options{Timeout: openTimeout})
 	if err != nil {
 		return nil, err
 	}
@@ -223,10 +227,14 @@ func (s *Store) GetFile(path string) (FileState, bool, error) {
 	return state, found, err
 }
 
-// MarkAck applies a SYNC_ACK. It removes the pending event, sets both
-// files.sha256 and files.last_synced_sha256 to sha, records the ACK by
-// event_id, and advances meta.local_revision to the ACK revision. All of that
-// happens in one transaction.
+// MarkAck applies a SYNC_ACK. It removes the pending event, sets
+// files.last_synced_sha256 to sha, records the ACK by event_id, and advances
+// meta.local_revision to the ACK revision. All of that happens in one
+// transaction.
+//
+// MarkAck deliberately does not touch files.sha256: the current local hash is
+// owned by watcher writes (spec §7.2.6), so ACKing an older event must not
+// regress a hash already updated by a newer pending event.
 //
 // An event_id with a retained ACK is a no-op so replayed ACKs are idempotent.
 // An event_id with neither a pending event nor an ACK returns ErrUnknownEvent.
@@ -256,7 +264,6 @@ func (s *Store) MarkAck(eventID string, revision uint64, sha string) error {
 			if err != nil {
 				return err
 			}
-			state.SHA256 = sha
 			state.LastSyncedSHA256 = sha
 			if err := writeFileState(files, event.Path, state); err != nil {
 				return err

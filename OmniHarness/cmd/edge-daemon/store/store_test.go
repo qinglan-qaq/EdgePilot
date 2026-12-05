@@ -95,6 +95,33 @@ func TestAckUpdatesLastSyncedHash(t *testing.T) {
 	}
 }
 
+func TestAckDoesNotRegressNewerPendingHash(t *testing.T) {
+	s := openStore(t)
+	if err := s.Append(store.Event{EventID: "e1", Path: "a.py", SHA256: "A", Op: "WRITE"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(store.Event{EventID: "e2", Path: "a.py", SHA256: "B", Op: "WRITE"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkAck("e1", 1, "A"); err != nil {
+		t.Fatal(err)
+	}
+	file, ok, err := s.GetFile("a.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || file.SHA256 != "B" || file.LastSyncedSHA256 != "A" {
+		t.Fatalf("unexpected file after ACK: %#v ok=%v", file, ok)
+	}
+	pending, err := s.Pending()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || pending[0].EventID != "e2" {
+		t.Fatalf("pending after ACK = %#v, want only e2", pending)
+	}
+}
+
 func TestDuplicateEventIsIdempotent(t *testing.T) {
 	s := openStore(t)
 	first := store.Event{EventID: "e1", Path: "a.py", SHA256: "one", Op: "WRITE"}
@@ -240,4 +267,25 @@ func TestOpenRejectsEmptyPath(t *testing.T) {
 	if _, err := store.Open(""); !errors.Is(err, store.ErrEmptyPath) {
 		t.Fatalf("Open(\"\") = %v, want ErrEmptyPath", err)
 	}
+}
+
+func TestOpenFailsWhileDatabaseIsLocked(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sync.db")
+	first, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second, err := store.Open(path); err == nil {
+		_ = second.Close()
+		_ = first.Close()
+		t.Fatal("Open succeeded while the database was already locked")
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("Open after releasing the lock: %v", err)
+	}
+	defer reopened.Close()
 }
