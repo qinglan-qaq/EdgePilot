@@ -251,6 +251,39 @@ async def test_engine_workspace_rollback_to_commit_uses_new_route() -> None:
 
 
 @pytest.mark.asyncio
+async def test_engine_workspace_create_branch_posts_rewind_contract() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path.endswith("/branches"):
+            return httpx.Response(
+                200,
+                json={
+                    "branch": "rewind/run-1/1",
+                    "commit_hash": "a" * 40,
+                },
+            )
+        return httpx.Response(404, json={"code": "not_found"})
+
+    workspace = EngineWorkspace(
+        BASE, "t", "ws", transport=httpx.MockTransport(handler)
+    )
+
+    result = await workspace.create_branch("rewind/run-1/1", "a" * 40)
+
+    assert result == {"branch": "rewind/run-1/1", "commit_hash": "a" * 40}
+    request = seen[-1]
+    assert request.method == "POST"
+    assert request.url.path == "/internal/v1/workspaces/ws/branches"
+    assert json.loads(request.content) == {
+        "name": "rewind/run-1/1",
+        "commit_hash": "a" * 40,
+    }
+    assert _authorization(request) == "Bearer t"
+
+
+@pytest.mark.asyncio
 async def test_engine_sandbox_close_kills_and_stops_once() -> None:
     creates: list[httpx.Request] = []
     kills: list[dict] = []

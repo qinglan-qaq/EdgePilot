@@ -21,6 +21,7 @@ from harness_control.app import _status_for as control_status_for
 from runtime.models import HarnessError
 
 CHAOS_DIR = Path(__file__).resolve().parent
+OMNIHARNESS_DIR = CHAOS_DIR.parent.parent
 COMPOSE_PATH = CHAOS_DIR / "docker-compose.showcase.yml"
 
 REQUIRED_SERVICES = {
@@ -126,6 +127,47 @@ def test_sandbox_image_is_built_before_the_engine_starts() -> None:
     )
 
 
+def _run_lines_before_user(dockerfile: Path, user_instruction: str) -> list[str]:
+    text = dockerfile.read_text(encoding="utf-8")
+    before_user = text.partition(user_instruction)[0]
+    assert before_user != text, f"{dockerfile} must declare {user_instruction!r}"
+    # Join backslash continuations so a multi-line RUN is one instruction.
+    joined = before_user.replace("\\\n", " ")
+    return [
+        line.strip()
+        for line in joined.splitlines()
+        if line.strip().startswith("RUN ")
+    ]
+
+
+def test_edge_daemon_owns_the_local_mount_before_dropping_privileges() -> None:
+    run_lines = _run_lines_before_user(
+        OMNIHARNESS_DIR / "cmd/edge-daemon/Dockerfile", "USER harness"
+    )
+    local_lines = [line for line in run_lines if "/data/local" in line]
+
+    assert local_lines, "edge-daemon must create /data/local before USER"
+    assert any("mkdir" in line for line in local_lines)
+    assert any("chown" in line for line in local_lines)
+
+    daemon_volumes = set(_services()["edge-daemon"]["volumes"])
+    assert "local_data:/data/local" in daemon_volumes
+
+
+def test_workspace_engine_owns_both_mounted_data_paths() -> None:
+    dockerfile = OMNIHARNESS_DIR / "workspace/Dockerfile.engine"
+    run_lines = _run_lines_before_user(dockerfile, "USER 10001:10001")
+    data_lines = [
+        line
+        for line in run_lines
+        if "/data/workspaces" in line or "/data/harness_meta" in line
+    ]
+
+    assert any("/data/workspaces" in line for line in data_lines)
+    assert any("/data/harness_meta" in line for line in data_lines)
+    assert any("chown" in line for line in data_lines)
+
+
 def test_edge_daemon_waits_for_toxiproxy_init_and_uses_proxy_url() -> None:
     services = _services()
     daemon = services["edge-daemon"]
@@ -135,6 +177,8 @@ def test_edge_daemon_waits_for_toxiproxy_init_and_uses_proxy_url() -> None:
     assert "--local-dir=/data/local" in command
     assert "--db=/data/edge/.harness_sync.db" in command
     assert "ws://toxiproxy:8666/ws/sync/demo-ws" in " ".join(command)
+    assert daemon["build"]["context"] == "../../cmd/edge-daemon"
+    assert daemon["build"]["dockerfile"] == "Dockerfile"
     assert daemon["depends_on"]["toxiproxy-init"]["condition"] == (
         "service_completed_successfully"
     )

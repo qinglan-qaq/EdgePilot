@@ -65,6 +65,7 @@ META_ROOT = pinned_root(
 
 _WORKSPACE_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _HASH_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
+_BRANCH_NAME_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
 _DIFF_LIMIT = 256 * 1024
 _CACHE_LIMIT = 1024
 _LOCK_LIMIT = 1024
@@ -123,6 +124,13 @@ class RollbackCommitBody(BaseModel):
     commit_hash: str = Field(min_length=1)
 
 
+class BranchBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=128)
+    commit_hash: str = Field(min_length=1)
+
+
 class KillPgidBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -163,6 +171,8 @@ def _status_for(code: str) -> int:
     if code.endswith("_not_found"):
         return 404
     if code == "workspace_busy":
+        return 409
+    if code == "branch_exists":
         return 409
     if code in {
         "internal_error",
@@ -327,6 +337,24 @@ def manager() -> SandboxManager:
 def _assert_workspace_id(workspace_id: str) -> None:
     if not _WORKSPACE_RE.match(workspace_id):
         raise HarnessError("invalid_argument", f"invalid workspace_id: {workspace_id!r}")
+
+
+def _validate_branch_name(name: str) -> str:
+    """Reject refs that Git could interpret as options or unsafe pathspecs."""
+    parts = name.split("/")
+    if (
+        not _BRANCH_NAME_RE.fullmatch(name)
+        or name.startswith("-")
+        or ".." in name
+        or "//" in name
+        or any(part in {"", ".", ".."} for part in parts)
+    ):
+        raise HarnessError(
+            "branch_failed",
+            f"invalid branch name: {name!r}",
+            detail={"name": name},
+        )
+    return name
 
 
 def _workspace_root(workspace_id: str, *, create: bool = True) -> Path:
@@ -623,6 +651,39 @@ def checkpoint(workspace_id: str, body: CheckpointBody) -> dict[str, Any]:
                 },
             )
             return result.model_dump(mode="json")
+
+
+@app.post("/internal/v1/workspaces/{workspace_id}/branches")
+def create_branch(workspace_id: str, body: BranchBody) -> dict[str, str]:
+    """Create a branch at ``commit_hash`` without checking it out."""
+    _assert_workspace_id(workspace_id)
+    name = _validate_branch_name(body.name)
+    with _workspace_lease(workspace_id):
+        with log_context(workspace_id=workspace_id):
+            snapshotter = _snapshotter(workspace_id)
+            existing = snapshotter.git(
+                "show-ref",
+                "--verify",
+                "--quiet",
+                f"refs/heads/{name}",
+                check=False,
+            )
+            if existing.returncode == 0:
+                raise HarnessError(
+                    "branch_exists",
+                    f"branch {name!r} already exists",
+                    detail={"branch": name},
+                )
+            resolved = snapshotter.create_branch(name, body.commit_hash)
+            logger.info(
+                "workspace branch created",
+                extra={
+                    "event": "branch",
+                    "workspace_id": workspace_id,
+                    "branch": name,
+                },
+            )
+            return {"branch": name, "commit_hash": resolved}
 
 
 @app.get("/internal/v1/workspaces/{workspace_id}/head")

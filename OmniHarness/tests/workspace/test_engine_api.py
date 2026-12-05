@@ -94,6 +94,86 @@ def test_engine_requires_bearer(tmp_path, monkeypatch) -> None:
     assert response.json()["code"] == "auth_failed"
 
 
+def test_branch_route_creates_refs_and_rejects_bad_input(
+    tmp_path, monkeypatch
+) -> None:
+    workspace_root = tmp_path / "ws1"
+    workspace_root.mkdir()
+    (workspace_root / "file.txt").write_text("one\n", encoding="utf-8")
+
+    engine_mod = _reload_engine(monkeypatch, tmp_path)
+    _install_fake(monkeypatch, engine_mod, FakeDocker())
+    client = TestClient(engine_mod.app)
+
+    baseline = client.post(
+        "/internal/v1/workspaces/ws1/checkpoints",
+        json={"step_id": "baseline", "metadata": {}},
+        headers=_headers(),
+    ).json()["commit_hash"]
+    (workspace_root / "file.txt").write_text("two\n", encoding="utf-8")
+    head = client.post(
+        "/internal/v1/workspaces/ws1/checkpoints",
+        json={"step_id": "step-1", "metadata": {}},
+        headers=_headers(),
+    ).json()["commit_hash"]
+    assert baseline != head
+
+    previous = client.post(
+        "/internal/v1/workspaces/ws1/branches",
+        json={"name": "rewind/run/prev", "commit_hash": baseline},
+        headers=_headers(),
+    )
+    at_head = client.post(
+        "/internal/v1/workspaces/ws1/branches",
+        json={"name": "rewind/run/head", "commit_hash": head},
+        headers=_headers(),
+    )
+
+    assert previous.status_code == 200
+    assert previous.json() == {
+        "branch": "rewind/run/prev",
+        "commit_hash": baseline,
+    }
+    assert at_head.status_code == 200
+    assert at_head.json() == {"branch": "rewind/run/head", "commit_hash": head}
+
+    snapshotter = engine_mod._snapshotter("ws1", create=False)
+    for branch, expected in (
+        ("rewind/run/prev", baseline),
+        ("rewind/run/head", head),
+    ):
+        resolved = snapshotter.git(
+            "rev-parse", "--verify", f"refs/heads/{branch}", check=False
+        )
+        assert resolved.returncode == 0
+        assert resolved.stdout.strip() == expected
+
+    duplicate = client.post(
+        "/internal/v1/workspaces/ws1/branches",
+        json={"name": "rewind/run/prev", "commit_hash": head},
+        headers=_headers(),
+    )
+    assert duplicate.status_code == 409
+    assert duplicate.json()["code"] == "branch_exists"
+
+    for bad_name in ("bad name", "-oops", "a..b", "a//b", "/leading"):
+        rejected = client.post(
+            "/internal/v1/workspaces/ws1/branches",
+            json={"name": bad_name, "commit_hash": head},
+            headers=_headers(),
+        )
+        assert rejected.status_code == 400, bad_name
+        assert rejected.json()["code"] == "branch_failed"
+
+    missing = client.post(
+        "/internal/v1/workspaces/ws1/branches",
+        json={"name": "rewind/run/missing", "commit_hash": "deadbeef" * 5},
+        headers=_headers(),
+    )
+    assert missing.status_code == 404
+    assert missing.json()["code"] == "checkpoint_not_found"
+
+
 def test_checkpoint_is_idempotent_and_durable(tmp_path, monkeypatch) -> None:
     workspace_root = tmp_path / "ws1"
     workspace_root.mkdir()

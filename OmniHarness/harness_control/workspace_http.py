@@ -135,6 +135,16 @@ class EngineWorkspace:
             json={"step_id": step_id, "metadata": metadata or {}},
         )
 
+    async def create_branch(
+        self, name: str, commit: str
+    ) -> dict[str, Any]:
+        """REWIND_AND_BRANCH workspace protocol: branch at a checkpoint."""
+        return await self._json(
+            "POST",
+            "branches",
+            json={"name": name, "commit_hash": commit},
+        )
+
     async def rollback_to_step(self, step_id: str) -> dict[str, Any]:
         return await self._json(
             "POST", "rollback", json={"step_id": step_id}

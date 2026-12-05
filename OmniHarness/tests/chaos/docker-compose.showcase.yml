@@ -78,8 +78,9 @@ services:
 
   edge-daemon:
     build:
-      context: ../..
-      dockerfile: cmd/edge-daemon/Dockerfile
+      # The Go module lives under cmd/edge-daemon; build from its module root.
+      context: ../../cmd/edge-daemon
+      dockerfile: Dockerfile
     command:
       - --workspace-id=demo-ws
       - --local-dir=/data/local
