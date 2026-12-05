@@ -96,6 +96,36 @@ def _tool_payload(spec: Any) -> dict[str, Any]:
     }
 
 
+def _normalise_tool_calls(raw: Any) -> list[Any]:
+    """Flatten OpenAI's nested function calls to the runtime's shape.
+
+    ``HarnessRuntime._normalise_tool_calls`` reads top-level ``name`` and
+    ``arguments``.  Legacy entries are passed through untouched and malformed
+    entries become nameless objects so the runtime (not this transport
+    adapter) rejects them with a typed error.
+    """
+    calls: list[Any] = []
+    for item in raw or []:
+        if not isinstance(item, dict):
+            # ``LLMResponse.tool_calls`` only holds objects.  Keep a marker so
+            # the runtime still sees an entry and rejects it with a typed
+            # ``invalid_tool_call`` instead of this adapter crashing.
+            calls.append({"name": None, "arguments": None})
+            continue
+        function = item.get("function")
+        if not isinstance(function, dict):
+            calls.append(item)
+            continue
+        calls.append(
+            {
+                "id": item.get("id"),
+                "name": function.get("name"),
+                "arguments": function.get("arguments"),
+            }
+        )
+    return calls
+
+
 class HttpLLM:
     """Single-request OpenAI-compatible chat-completions client."""
 
@@ -188,7 +218,7 @@ class HttpLLM:
             content = str(content)
         return LLMResponse(
             content=content,
-            tool_calls=list(message.get("tool_calls") or []),
+            tool_calls=_normalise_tool_calls(message.get("tool_calls")),
             usage=dict(body.get("usage") or {}),
             raw=body if isinstance(body, dict) else None,
             model=str(body.get("model") or self.model),
@@ -297,6 +327,55 @@ def _build_replayer(
     )
 
 
+def _bounded_sync_metadata(payload: dict[str, Any]) -> dict[str, Any]:
+    """Clamp sync metadata so a hostile path cannot bloat a trace span."""
+    revision = payload.get("revision")
+    if not isinstance(revision, int):
+        try:
+            revision = int(revision)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            revision = 0
+    return {
+        "op": str(payload.get("op", ""))[:16],
+        "path": str(payload.get("path", ""))[:512],
+        "revision": revision,
+        "batch_id": str(payload.get("batch_id", ""))[:128],
+    }
+
+
+def _build_sync_trace_sink(
+    service: Any, recorder: Any
+) -> Any:
+    """Record an applied edge sync as a ``SYNC_EVENT`` span.
+
+    The gateway only calls this after a successful apply.  When the workspace
+    has no open run there is nothing to attach the span to, so the sink is a
+    no-op.  Any recorder failure is logged and swallowed: trace recording must
+    never turn a successful sync into an error.
+    """
+
+    async def on_sync_applied(
+        workspace_id: str, payload: dict[str, Any]
+    ) -> None:
+        try:
+            trace_id = service.active_trace_for_workspace(workspace_id)
+            if trace_id is None:
+                return
+            metadata = _bounded_sync_metadata(payload)
+            async with recorder.span(
+                trace_id, "SYNC_EVENT", "sync.apply", input=metadata
+            ) as span:
+                span.output = dict(metadata)
+        except Exception:  # noqa: BLE001 - observability is best effort
+            logger.warning(
+                "failed to record SYNC_EVENT for workspace %s",
+                workspace_id,
+                exc_info=True,
+            )
+
+    return on_sync_applied
+
+
 def create_production_app() -> FastAPI:
     engine_url = _required_env("HARNESS_ENGINE_URL")
     engine_token = _required_env("HARNESS_ENGINE_TOKEN")
@@ -321,17 +400,20 @@ def create_production_app() -> FastAPI:
     # Toxiproxy forwards 8666 -> this app's 8100 port, so the edge daemon never
     # needs a separate gateway deployment (spec §10.4).
     sync_store = SyncStore(_required_env("HARNESS_SYNC_DB"))
+    on_sync_applied = _build_sync_trace_sink(service, recorder)
     sync_router = create_sync_router(
         store=sync_store,
         engine=EngineClient(engine_url, engine_token),
         workspaces_root=os.environ.get("HARNESS_WORKSPACES_ROOT"),
         token=os.environ.get("HARNESS_SYNC_TOKEN"),
+        on_applied=on_sync_applied,
     )
     application.include_router(sync_router)
     application.state.sync_store = sync_store
     application.state.sync_gateway = sync_router.sync_gateway  # type: ignore[attr-defined]
     application.state.connections = sync_router.sync_connections  # type: ignore[attr-defined]
     application.state.sync_token = sync_router.sync_token  # type: ignore[attr-defined]
+    application.state.sync_on_applied = on_sync_applied
     return application
 
 

@@ -161,6 +161,15 @@ class MergeBody(BaseModel):
     verify_cmd: str | None = None
 
 
+class SwarmAgentBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # Same shape as ``SwarmWorkspaceCoordinator._AGENT_ID_RE`` so an invalid id
+    # is a typed 422 validation error instead of a domain ``invalid_agent_id``.
+    agent_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
+    base_branch: str | None = Field(default=None, max_length=128)
+
+
 def _trace_id(request: Request) -> str:
     return getattr(request.state, "request_id", "") or request.headers.get("X-Request-Id", "")
 
@@ -373,6 +382,26 @@ def _snapshotter(workspace_id: str, *, create: bool = True) -> WorkspaceSnapshot
 def _safe_path(workspace_id: str, rel_path: str, *, create: bool = True) -> Path:
     root = _workspace_root(workspace_id, create=create)
     return safe_relative_path(root, rel_path, extra_denied=(META_ROOT,))
+
+
+def _swarm_coordinator(
+    workspace_id: str,
+    *,
+    create: bool = True,
+    sandbox: bool = False,
+) -> SwarmWorkspaceCoordinator:
+    """Build the coordinator shared by every swarm route.
+
+    Merge needs the sandbox manager for verification; create/list do not, so
+    they stay usable without touching Docker.  Path resolution, worktree root
+    and lease semantics all come from this one construction path.
+    """
+    return SwarmWorkspaceCoordinator(
+        _snapshotter(workspace_id, create=create),
+        _workspace_root(workspace_id, create=create),
+        workspaces_root=ROOT,
+        sandbox_manager=manager() if sandbox else None,
+    )
 
 
 def _workspace_lock(workspace_id: str) -> threading.Lock:
@@ -937,18 +966,57 @@ def files_batch(workspace_id: str, body: FileBatchBody) -> dict[str, Any]:
         return result
 
 
+@app.post("/internal/v1/workspaces/{workspace_id}/swarm/agents")
+def create_swarm_agent(
+    workspace_id: str, body: SwarmAgentBody
+) -> dict[str, Any]:
+    """Create one agent branch plus its isolated worktree at HEAD."""
+    _assert_workspace_id(workspace_id)
+    if body.base_branch is not None:
+        _validate_branch_name(body.base_branch)
+    with _workspace_lease(workspace_id):
+        with log_context(workspace_id=workspace_id, agent_id=body.agent_id):
+            started = time.monotonic()
+            result = _swarm_coordinator(workspace_id).create_agent_workspace(
+                body.agent_id, body.base_branch
+            )
+            logger.info(
+                "swarm agent workspace created",
+                extra={
+                    "event": "swarm_agent_create",
+                    "workspace_id": workspace_id,
+                    "agent_id": result.agent_id,
+                    "branch": result.branch,
+                    "duration_ms": int((time.monotonic() - started) * 1000),
+                },
+            )
+            return result.model_dump(mode="json")
+
+
+@app.get("/internal/v1/workspaces/{workspace_id}/swarm/agents")
+def list_swarm_agents(workspace_id: str) -> dict[str, Any]:
+    """List agent worktrees; a missing workspace has no agent branches."""
+    _assert_workspace_id(workspace_id)
+    try:
+        coordinator = _swarm_coordinator(workspace_id, create=False)
+    except HarnessError as exc:
+        if exc.code == "workspace_not_found":
+            return {"agents": []}
+        raise
+    return {
+        "agents": [
+            agent.model_dump(mode="json")
+            for agent in coordinator.list_agent_workspaces()
+        ]
+    }
+
+
 @app.post("/internal/v1/workspaces/{workspace_id}/swarm/merge")
 def swarm_merge(workspace_id: str, body: MergeBody) -> dict[str, Any]:
     with _workspace_lease(workspace_id):
         with log_context(workspace_id=workspace_id):
             started = time.monotonic()
-            snapshotter = _snapshotter(workspace_id)
-            coordinator = SwarmWorkspaceCoordinator(
-                snapshotter,
-                _workspace_root(workspace_id),
-                workspaces_root=ROOT,
-                sandbox_manager=manager(),
-            )
+            coordinator = _swarm_coordinator(workspace_id, sandbox=True)
             result = coordinator.merge_agent_branch(body.agent_id, body.verify_cmd)
             logger.info(
                 "swarm merge finished",

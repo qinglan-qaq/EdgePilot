@@ -145,6 +145,23 @@ class HarnessControlService:
         handle = self._handles.get(run_id)
         return handle.trace_id if handle is not None else None
 
+    def active_trace_for_workspace(self, workspace_id: str) -> str | None:
+        """Return the newest run's open trace for ``workspace_id``.
+
+        A run is active while it has not reached a terminal state and its
+        trace has not been closed (paused/approval runs stay open so a resume
+        keeps writing to the same trace).  Insertion order is creation order,
+        so the last matching handle is the most recently created one.
+        """
+        for handle in reversed(list(self._handles.values())):
+            if (
+                handle.workspace_id == workspace_id
+                and handle.terminal_state is None
+                and not handle.trace_closed
+            ):
+                return handle.trace_id
+        return None
+
     # -- lifecycle forwarding ---------------------------------------------
 
     async def pause(self, run_id: str) -> RunView:

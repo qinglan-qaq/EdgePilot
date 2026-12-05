@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -236,6 +237,9 @@ async def test_create_production_app_uses_build_runtime_and_ops(
     assert service.workspace_ops.base_url == "http://engine"
     assert service.trace_root == tmp_path / "traces"
     assert app.state.token == "control-token"
+    # The co-hosted sync gateway shares the control plane's trace recorder.
+    assert callable(app.state.sync_on_applied)
+    assert app.state.sync_gateway.on_applied is app.state.sync_on_applied
 
 
 @pytest.mark.asyncio
@@ -282,7 +286,9 @@ async def test_http_llm_maps_openai_response() -> None:
     )
 
     assert response.content == "hello"
-    assert response.tool_calls[0]["id"] == "call-1"
+    assert response.tool_calls == [
+        {"id": "call-1", "name": "harness.exec", "arguments": "{}"}
+    ]
     assert response.usage == {"total_tokens": 7}
     assert response.model == "mock-model"
     assert captured["url"] == "http://llm/v1/chat/completions"
@@ -311,6 +317,122 @@ async def test_http_llm_error_is_typed() -> None:
 
     assert exc.value.code == "llm_overloaded"
     assert exc.value.retryable is True
+
+
+@pytest.mark.asyncio
+async def test_http_llm_keeps_legacy_and_malformed_tool_calls() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "tool_calls": [
+                                {
+                                    "id": "legacy",
+                                    "name": "harness.exec",
+                                    "arguments": "{}",
+                                },
+                                "not-an-object",
+                                {"id": "broken", "function": {"arguments": "{}"}},
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    llm = production.HttpLLM(
+        "http://llm", "", transport=httpx.MockTransport(handler)
+    )
+    response = await llm.complete([{"role": "user", "content": "hi"}])
+
+    # Legacy top-level calls pass through unchanged and malformed entries are
+    # kept as nameless objects so the runtime can reject them.
+    assert response.tool_calls == [
+        {"id": "legacy", "name": "harness.exec", "arguments": "{}"},
+        {"name": None, "arguments": None},
+        {"id": "broken", "name": None, "arguments": "{}"},
+    ]
+
+
+class _FakeTraceRecorder:
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+        self.spans: list[dict] = []
+
+    @asynccontextmanager
+    async def span(self, trace_id, type, name, *, input=None):
+        if self.fail:
+            raise RuntimeError("recorder down")
+        self.spans.append(
+            {"trace_id": trace_id, "type": type, "name": name, "input": input}
+        )
+
+        class _Handle:
+            output = None
+
+        yield _Handle()
+
+
+class _FakeService:
+    def __init__(self, trace_id: str | None) -> None:
+        self.trace_id = trace_id
+
+    def active_trace_for_workspace(self, workspace_id: str) -> str | None:
+        return self.trace_id
+
+
+@pytest.mark.asyncio
+async def test_sync_trace_sink_records_bounded_metadata_span() -> None:
+    recorder = _FakeTraceRecorder()
+    sink = production._build_sync_trace_sink(
+        _FakeService("trace-1"), recorder
+    )
+
+    await sink(
+        "ws-1",
+        {
+            "op": "UPSERT",
+            "path": "a" * 1000,
+            "revision": "7",
+            "batch_id": "b" * 300,
+            "data_b64": "must-not-leak",
+        },
+    )
+
+    assert len(recorder.spans) == 1
+    span = recorder.spans[0]
+    assert span["trace_id"] == "trace-1"
+    assert span["type"] == "SYNC_EVENT"
+    assert span["name"] == "sync.apply"
+    assert span["input"] == {
+        "op": "UPSERT",
+        "path": "a" * 512,
+        "revision": 7,
+        "batch_id": "b" * 128,
+    }
+    assert "must-not-leak" not in json.dumps(span["input"])
+
+
+@pytest.mark.asyncio
+async def test_sync_trace_sink_is_noop_without_active_trace() -> None:
+    recorder = _FakeTraceRecorder()
+    sink = production._build_sync_trace_sink(_FakeService(None), recorder)
+
+    await sink("ws-1", {"op": "DELETE", "path": "a.py", "revision": 1})
+
+    assert recorder.spans == []
+
+
+@pytest.mark.asyncio
+async def test_sync_trace_sink_swallows_recorder_failure() -> None:
+    sink = production._build_sync_trace_sink(
+        _FakeService("trace-1"), _FakeTraceRecorder(fail=True)
+    )
+
+    await sink("ws-1", {"op": "UPSERT", "path": "a.py", "revision": 1})
 
 
 class ReplayRuntime:

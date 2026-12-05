@@ -13,6 +13,7 @@ import base64
 import binascii
 import hashlib
 import hmac
+import inspect
 import json
 import logging
 import os
@@ -24,7 +25,7 @@ import uuid
 from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Annotated, Any, Protocol
+from typing import Annotated, Any, Callable, Protocol
 
 import jsonschema
 import patch_ng
@@ -743,12 +744,16 @@ class SyncGateway:
         checkpoint_on_sync: bool = False,
         workspaces_root: str | os.PathLike[str] | None = None,
         workspace_quota_bytes: int = DEFAULT_WORKSPACE_QUOTA_BYTES,
+        on_applied: Callable[[str, dict[str, Any]], Any] | None = None,
     ) -> None:
         self.store = store
         self.engine = engine
         self.checkpoint_on_sync = checkpoint_on_sync
         self.workspaces_root = workspaces_root
         self.workspace_quota_bytes = int(workspace_quota_bytes)
+        # Optional observability sink.  It receives metadata only and must never
+        # be able to fail delivery: apply errors are logged and swallowed.
+        self.on_applied = on_applied
         self.connections: ConnectionManager | None = None
         self._seeded_workspaces: set[str] = set()
         # Multi-frame chunk accumulation for edge -> cloud pushes:
@@ -1296,7 +1301,38 @@ class SyncGateway:
                     self.store.remove_file(workspace_id, op["path"])
             self.store.update_revision(workspace_id, result.revision)
 
+        if result.applied:
+            await self._notify_applied(
+                workspace_id, op, result.revision, batch_id
+            )
         return self._ack(msg, workspace_id, result.revision)
+
+    async def _notify_applied(
+        self,
+        workspace_id: str,
+        op: dict[str, Any],
+        revision: int,
+        batch_id: str,
+    ) -> None:
+        """Fan out a metadata-only applied event without affecting the ACK."""
+        callback = self.on_applied
+        if callback is None:
+            return
+        payload = {
+            "op": op["op"],
+            "path": op["path"],
+            "revision": revision,
+            "batch_id": batch_id,
+        }
+        try:
+            outcome = callback(workspace_id, payload)
+            if inspect.isawaitable(outcome):
+                await outcome
+        except Exception:  # noqa: BLE001 - sink failure must not fail sync
+            logger.exception(
+                "sync on_applied callback failed for workspace %s",
+                workspace_id,
+            )
 
     async def _ensure_index_seeded(self, workspace_id: str) -> None:
         """Bootstrap the SQLite index from the authoritative engine listing.
@@ -1761,6 +1797,7 @@ def _build_sync_gateway(
     token: str | None,
     allow_insecure: bool | None,
     workspace_quota_bytes: int,
+    on_applied: Callable[[str, dict[str, Any]], Any] | None = None,
 ) -> tuple[SyncStore, str, SyncGateway, ConnectionManager]:
     """Resolve auth/store configuration and build the gateway state."""
     sync_store = store if store is not None else SyncStore(":memory:")
@@ -1778,6 +1815,7 @@ def _build_sync_gateway(
         checkpoint_on_sync=checkpoint_on_sync,
         workspaces_root=workspaces_root,
         workspace_quota_bytes=workspace_quota_bytes,
+        on_applied=on_applied,
     )
     connections = ConnectionManager()
     gateway.connections = connections
@@ -1792,6 +1830,7 @@ def create_sync_router(
     token: str | None = None,
     allow_insecure: bool | None = None,
     workspace_quota_bytes: int = DEFAULT_WORKSPACE_QUOTA_BYTES,
+    on_applied: Callable[[str, dict[str, Any]], Any] | None = None,
 ) -> APIRouter:
     """Build the sync gateway routes for mounting into another FastAPI app.
 
@@ -1813,6 +1852,7 @@ def create_sync_router(
         token,
         allow_insecure,
         workspace_quota_bytes,
+        on_applied,
     )
     router = APIRouter()
 
@@ -1965,6 +2005,7 @@ def create_app(
     token: str | None = None,
     allow_insecure: bool | None = None,
     workspace_quota_bytes: int = DEFAULT_WORKSPACE_QUOTA_BYTES,
+    on_applied: Callable[[str, dict[str, Any]], Any] | None = None,
 ) -> FastAPI:
     """Build the standalone gateway FastAPI app.
 
@@ -1983,6 +2024,7 @@ def create_app(
         token=token,
         allow_insecure=allow_insecure,
         workspace_quota_bytes=workspace_quota_bytes,
+        on_applied=on_applied,
     )
     sync_store = router.sync_store  # type: ignore[attr-defined]
     expected_token = router.sync_token  # type: ignore[attr-defined]

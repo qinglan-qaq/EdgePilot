@@ -922,3 +922,52 @@ async def test_sandbox_closes_once_after_cancel() -> None:
         await client.post(f"/api/v1/runs/{run_id}/cancel", headers=AUTH)
 
     assert runtime.aclose_calls == 1
+
+
+class _CountingTrace(FakeTraceLifecycle):
+    def __init__(self) -> None:
+        super().__init__()
+        self._count = 0
+
+    async def start(self, run_id: str, workspace_id: str) -> str:
+        self._count += 1
+        trace_id = f"trace-{self._count}"
+        self.started.append((run_id, workspace_id))
+        return trace_id
+
+
+@pytest.mark.asyncio
+async def test_active_trace_for_workspace_selects_newest_open_run() -> None:
+    first_runtime = PausedRuntime(RunState.WAITING_APPROVAL)
+    second_runtime = FakeRuntime()
+    runtimes = [first_runtime, second_runtime]
+
+    def factory(workspace_id: str) -> FakeRuntime:
+        return runtimes.pop(0)
+
+    trace = _CountingTrace()
+    service = HarnessControlService(factory, trace)
+
+    first = await service.create(
+        CreateRunRequest(task={}, workspace_id="ws-a")
+    )
+    first_runtime.release.set()
+    await asyncio.wait_for(first_runtime.started.wait(), 1)
+    await asyncio.wait_for(service.wait(first.run_id), 1)
+
+    # A waiting-approval run is non-terminal: its trace stays active.
+    assert service.active_trace_for_workspace("ws-a") == "trace-1"
+    assert service.active_trace_for_workspace("ws-b") is None
+
+    second = await service.create(
+        CreateRunRequest(task={}, workspace_id="ws-a")
+    )
+    assert service.active_trace_for_workspace("ws-a") == "trace-2"
+
+    # The newest run completes and closes its trace, so the older open run is
+    # selected again.
+    second_runtime.release.set()
+    await asyncio.wait_for(second_runtime.started.wait(), 1)
+    await asyncio.wait_for(service.wait(second.run_id), 1)
+    assert service.active_trace_for_workspace("ws-a") == "trace-1"
+

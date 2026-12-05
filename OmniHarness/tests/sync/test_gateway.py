@@ -1350,6 +1350,111 @@ async def test_workspace_quota_rejects_before_engine_apply(
     assert store.get_applied_revision(msg["event_id"]) is None
 
 
+@pytest.mark.asyncio
+async def test_on_applied_receives_metadata_only_on_upsert_and_delete(
+    store: SyncStore,
+) -> None:
+    applied: list[tuple[str, dict]] = []
+
+    async def callback(workspace_id: str, payload: dict) -> None:
+        applied.append((workspace_id, dict(payload)))
+
+    engine = FakeEngine(files={"src/a.py": CONTENT})
+    gateway = SyncGateway(store, engine, on_applied=callback)
+    store.upsert_file(
+        WORKSPACE,
+        "src/a.py",
+        sha256=CONTENT_SHA,
+        size=len(CONTENT),
+        mode=0o644,
+    )
+    upsert = upsert_message(
+        path="src/a.py", content=b"v2\n", base_sha256=CONTENT_SHA
+    )
+    delete = delete_message(path="src/a.py", base_sha256=CONTENT_SHA)
+
+    upsert_ack = await gateway.handle_message(WORKSPACE, upsert)
+    delete_ack = await gateway.handle_message(WORKSPACE, delete)
+
+    assert upsert_ack["operation"] == "SYNC_ACK"
+    assert delete_ack["operation"] == "SYNC_ACK"
+    assert applied == [
+        (
+            WORKSPACE,
+            {
+                "op": "UPSERT",
+                "path": "src/a.py",
+                "revision": 1,
+                "batch_id": upsert["msg_id"],
+            },
+        ),
+        (
+            WORKSPACE,
+            {
+                "op": "DELETE",
+                "path": "src/a.py",
+                "revision": 2,
+                "batch_id": delete["msg_id"],
+            },
+        ),
+    ]
+    for _, payload in applied:
+        assert set(payload) == {"op", "path", "revision", "batch_id"}
+        assert "data_b64" not in json.dumps(payload)
+        assert "patch_or_content" not in payload
+
+
+@pytest.mark.asyncio
+async def test_on_applied_not_called_on_conflict_or_apply_failure(
+    store: SyncStore,
+) -> None:
+    applied: list[tuple[str, dict]] = []
+
+    def callback(workspace_id: str, payload: dict) -> None:
+        applied.append((workspace_id, dict(payload)))
+
+    conflict_engine = FakeEngine(files={"src/a.py": CONTENT})
+    conflict_gateway = SyncGateway(
+        store, conflict_engine, on_applied=callback
+    )
+    with pytest.raises(HarnessError) as conflict:
+        await conflict_gateway.handle_message(
+            WORKSPACE, upsert_message(path="src/a.py", content=b"edge\n")
+        )
+    assert conflict.value.code == "sync_conflict"
+
+    failure = {"path": "src/a.py", "error": "disk full"}
+    failed_engine = FakeEngine(
+        outcome=FileBatchResult(applied=0, revision=3, failed=[failure])
+    )
+    failed_gateway = SyncGateway(store, failed_engine, on_applied=callback)
+    with pytest.raises(HarnessError) as failure_error:
+        await failed_gateway.handle_message(WORKSPACE, upsert_message())
+
+    assert failure_error.value.code == "sync_apply_failed"
+    assert applied == []
+
+
+@pytest.mark.asyncio
+async def test_on_applied_failure_does_not_fail_the_ack(
+    store: SyncStore,
+) -> None:
+    async def callback(workspace_id: str, payload: dict) -> None:
+        await asyncio.sleep(0)
+        raise RuntimeError("trace recorder down")
+
+    engine = FakeEngine()
+    gateway = SyncGateway(store, engine, on_applied=callback)
+    msg = upsert_message()
+
+    ack = await gateway.handle_message(WORKSPACE, msg)
+
+    assert ack["operation"] == "SYNC_ACK"
+    assert ack["applied_revision"] == 1
+    assert engine.calls == 1
+    assert store.get_applied_revision(msg["event_id"]) == 1
+
+
 class _TransientEngine(FakeEngine):
     """Fake engine that fails the first apply, then succeeds."""
 

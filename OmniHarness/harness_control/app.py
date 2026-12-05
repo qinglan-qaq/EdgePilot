@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse
 
 from runtime.barge_in import InterruptRequest
 from runtime.models import HarnessError
+from workspace.models import HarnessError as WorkspaceHarnessError
 
 from .models import (
     CheckpointRequest,
@@ -151,6 +152,25 @@ def create_app(
             exc.message,
             detail=exc.detail,
             trace_id=trace_id,
+        )
+
+    # The sync gateway raises ``workspace.models.HarnessError``, which is a
+    # distinct class from the runtime one above.  Without this handler a mounted
+    # sync route would fall through to the catch-all 500.
+    @application.exception_handler(WorkspaceHarnessError)
+    async def sync_harness_error_handler(
+        request: Request, exc: WorkspaceHarnessError
+    ) -> JSONResponse:
+        status_code = _status_for(exc.code)
+        if request.url.path.startswith(("/internal/", "/ws/sync/")):
+            from workspace.sync_server import sync_http_status
+
+            status_code = sync_http_status(exc.code)
+        return _error(
+            status_code,
+            exc.code,
+            exc.message,
+            detail=exc.detail,
         )
 
     @application.exception_handler(Exception)

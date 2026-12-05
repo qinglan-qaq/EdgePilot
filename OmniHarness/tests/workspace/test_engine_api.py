@@ -623,6 +623,93 @@ def test_swarm_merge_route(tmp_path, monkeypatch) -> None:
     assert (workspace_root / "app.py").read_text() == "v2\n"
 
 
+def test_swarm_agent_routes_create_list_conflict_and_validation(
+    tmp_path, monkeypatch
+) -> None:
+    workspace_root = tmp_path / "ws1"
+    workspace_root.mkdir()
+    (workspace_root / "app.py").write_text("v1\n", encoding="utf-8")
+    engine_mod = _reload_engine(monkeypatch, tmp_path)
+    _install_fake(monkeypatch, engine_mod, FakeDocker())
+    client = TestClient(engine_mod.app)
+
+    baseline = client.post(
+        "/internal/v1/workspaces/ws1/checkpoints",
+        json={"step_id": "baseline", "metadata": {}},
+        headers=_headers(),
+    ).json()["commit_hash"]
+
+    created = client.post(
+        "/internal/v1/workspaces/ws1/swarm/agents",
+        json={"agent_id": "a"},
+        headers=_headers(),
+    )
+
+    assert created.status_code == 200, created.text
+    body = created.json()
+    assert body["agent_id"] == "a"
+    assert body["branch"] == "agent/a"
+    assert body["base_hash"] == baseline
+    worktree = Path(body["worktree_path"])
+    expected_root = tmp_path / ".harness_worktrees" / "ws1"
+    assert worktree.resolve() == (expected_root / "agent-a").resolve()
+    assert worktree.is_dir()
+    ref = engine_mod._snapshotter("ws1", create=False).git(
+        "rev-parse", "--verify", "refs/heads/agent/a", check=False
+    )
+    assert ref.returncode == 0
+    assert ref.stdout.strip() == baseline
+
+    duplicate = client.post(
+        "/internal/v1/workspaces/ws1/swarm/agents",
+        json={"agent_id": "a"},
+        headers=_headers(),
+    )
+    assert duplicate.status_code == 409
+    assert duplicate.json()["code"] == "branch_exists"
+
+    invalid = client.post(
+        "/internal/v1/workspaces/ws1/swarm/agents",
+        json={"agent_id": "bad id"},
+        headers=_headers(),
+    )
+    assert invalid.status_code == 422
+    assert invalid.json()["code"] == "invalid_argument"
+
+    unknown_base = client.post(
+        "/internal/v1/workspaces/ws1/swarm/agents",
+        json={"agent_id": "b", "base_branch": "does-not-exist"},
+        headers=_headers(),
+    )
+    assert unknown_base.status_code == 404
+    assert unknown_base.json()["code"] == "checkpoint_not_found"
+
+    listed = client.get(
+        "/internal/v1/workspaces/ws1/swarm/agents", headers=_headers()
+    )
+
+    assert listed.status_code == 200
+    agents = listed.json()["agents"]
+    assert [agent["agent_id"] for agent in agents] == ["a"]
+    assert agents[0]["branch"] == "agent/a"
+    assert agents[0]["head_hash"] == baseline
+    assert Path(agents[0]["worktree_path"]).resolve() == worktree.resolve()
+
+
+def test_swarm_agent_list_missing_workspace_is_empty(tmp_path, monkeypatch) -> None:
+    engine_mod = _reload_engine(monkeypatch, tmp_path)
+    _install_fake(monkeypatch, engine_mod, FakeDocker())
+    client = TestClient(engine_mod.app)
+
+    response = client.get(
+        "/internal/v1/workspaces/missing/swarm/agents", headers=_headers()
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"agents": []}
+    assert not (tmp_path / "missing").exists()
+
+
 def _symlinked_workspace(tmp_path: Path) -> Path:
     outside = tmp_path.parent / f"{tmp_path.name}-outside"
     outside.mkdir()
