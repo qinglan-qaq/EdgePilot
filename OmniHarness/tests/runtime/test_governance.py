@@ -10,6 +10,8 @@ awaited directly.
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from pathlib import Path
 
 import pytest
@@ -54,6 +56,120 @@ class ProbeWorkspace:
 
     def delete(self) -> None:
         self.deleted.append("delete")
+
+
+async def wait_for(predicate, *, attempts: int = 1000) -> None:
+    """Bounded polling helper (5ms * 1000 ≈ 5s); no fixed-duration waits."""
+    for _ in range(attempts):
+        if predicate():
+            return
+        await asyncio.sleep(0.005)
+    raise AssertionError("condition was not observed before the poll bound")
+
+
+class RecordingLLM(ScriptedLLM):
+    """LLM boundary fake that also records the messages it was given."""
+
+    def __init__(self, responses: list[LLMResponse]) -> None:
+        super().__init__(responses)
+        self.seen: list[list[dict]] = []
+
+    async def complete(self, messages, tools, *, run_id: str, step_id: str):
+        self.seen.append(list(messages))
+        return await super().complete(
+            messages, tools, run_id=run_id, step_id=step_id
+        )
+
+
+class AdvancingLLM(ScriptedLLM):
+    """LLM boundary fake that advances an injected clock after each call."""
+
+    def __init__(self, responses, clock: FakeClock, advance: float) -> None:
+        super().__init__(responses)
+        self.clock = clock
+        self.advance = advance
+
+    async def complete(self, messages, tools, *, run_id: str, step_id: str):
+        response = await super().complete(
+            messages, tools, run_id=run_id, step_id=step_id
+        )
+        self.clock.advance(self.advance)
+        return response
+
+
+class ControlledLLM(ScriptedLLM):
+    """Scripted LLM with an armable per-call clock advance."""
+
+    def __init__(self, responses, clock: FakeClock) -> None:
+        super().__init__(responses)
+        self.clock = clock
+        self.advance_next = 0.0
+
+    async def complete(self, messages, tools, *, run_id: str, step_id: str):
+        response = await super().complete(
+            messages, tools, run_id=run_id, step_id=step_id
+        )
+        if self.advance_next:
+            self.clock.advance(self.advance_next)
+        return response
+
+
+class GatedLLM:
+    """LLM boundary fake that blocks inside ``complete`` until released."""
+
+    def __init__(self, response: LLMResponse) -> None:
+        self.response = response
+        self.started = asyncio.Event()
+        self.gate = asyncio.Event()
+
+    async def complete(self, messages, tools, *, run_id: str, step_id: str):
+        self.started.set()
+        await self.gate.wait()
+        return self.response
+
+
+class SlowBudgetExceededStore(SQLiteStateStore):
+    """Real store whose first BUDGET_EXCEEDED append blocks in a thread."""
+
+    def __init__(self, path) -> None:
+        super().__init__(path)
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self._blocked = False
+        self._block_lock = threading.Lock()
+
+    def append_event(self, run_id, event_type, payload) -> int:
+        should_block = False
+        if event_type == "BUDGET_EXCEEDED":
+            with self._block_lock:
+                if not self._blocked:
+                    self._blocked = True
+                    should_block = True
+        if should_block:
+            self.entered.set()
+            if not self.release.wait(timeout=5):
+                raise AssertionError("budget store gate was never released")
+        return super().append_event(run_id, event_type, payload)
+
+
+def assert_tool_history_balanced(messages: list[dict]) -> None:
+    """Every assistant tool_call must have a matching role=tool message."""
+    tool_ids = {
+        message.get("tool_call_id")
+        for message in messages
+        if isinstance(message, dict) and message.get("role") == "tool"
+    }
+    assistant_ids: set[str] = set()
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        for call in message.get("tool_calls") or []:
+            call_id = call.get("id")
+            assistant_ids.add(call_id)
+            assert call_id in tool_ids, (
+                f"assistant tool_call {call_id!r} has no tool message"
+            )
+    assert tool_ids <= assistant_ids
 
 
 @pytest.fixture
@@ -342,30 +458,67 @@ async def test_wall_clock_budget_uses_injected_clock(
     guard = BudgetGuard(
         BudgetConfig(max_wall_time_sec=10.0), clock=clock
     )
-    # The guard starts its wall clock at construction.  No real waiting: the
-    # injected clock jumps past the limit before the run begins.
-    clock.advance(11.0)
-
+    # No real waiting: the LLM boundary fake advances the injected clock past
+    # the limit, and the very next loop check suspends the run.
+    tools = FakeTools()
     runtime = make_runtime(
         store,
-        ScriptedLLM([LLMResponse(content="must not be reached")]),
-        FakeTools(),
+        AdvancingLLM(
+            [LLMResponse(tool_calls=[tool_call("c0")])], clock, 11.0
+        ),
+        tools,
         budget=guard,
     )
 
-    result = await runtime.start({"goal": "wall clock"})
+    result = await runtime.start({"goal": "wall clock"}, run_id="run-wall")
 
     assert result.status == RunState.WAITING_APPROVAL
     assert result.error_code == "budget_exceeded"
-    assert result.tool_calls == 0
-    assert result.total_tokens == 0
-    assert events_of(store, result.run_id, "LLM_REQUEST") == []
-    assert events_of(store, result.run_id, "LLM_RESPONSE") == []
-
-    exceeded = events_of(store, result.run_id, "BUDGET_EXCEEDED")
+    assert tools.executions == []
+    assert events_of(store, "run-wall", "LLM_REQUEST")
+    exceeded = events_of(store, "run-wall", "BUDGET_EXCEEDED")
     assert len(exceeded) == 1
     assert exceeded[0]["payload"]["code"] == "budget_exceeded"
     assert "wall" in exceeded[0]["payload"]["reason"].lower()
+    assert exceeded[0]["payload"]["detail"]["budget"] == "wall_clock"
+    assert guard.snapshot("run-wall")["elapsed_sec"] == pytest.approx(11.0)
+
+
+@pytest.mark.asyncio
+async def test_wall_clock_is_per_run_on_reused_runtime(
+    store: SQLiteStateStore,
+) -> None:
+    clock = FakeClock()
+    guard = BudgetGuard(
+        BudgetConfig(max_wall_time_sec=10.0), clock=clock
+    )
+    llm = ControlledLLM(
+        [
+            LLMResponse(content="first done"),
+            LLMResponse(tool_calls=[tool_call("c0")]),
+            LLMResponse(content="must not be reached"),
+        ],
+        clock,
+    )
+    runtime = make_runtime(store, llm, FakeTools(), budget=guard)
+
+    first = await runtime.start({"goal": "first"}, run_id="run-wall-one")
+    assert first.status == RunState.COMPLETED
+    assert guard.snapshot("run-wall-one")["elapsed_sec"] == pytest.approx(0.0)
+
+    # A long gap between runs must not be charged to the second run.
+    clock.advance(100.0)
+    llm.advance_next = 11.0
+    second = await runtime.start({"goal": "second"}, run_id="run-wall-two")
+
+    assert second.status == RunState.WAITING_APPROVAL
+    assert second.error_code == "budget_exceeded"
+    # The second run's first check happened at its own start (elapsed 0), and
+    # only the in-run advance pushed it over the limit.
+    assert guard.snapshot("run-wall-two")["elapsed_sec"] == pytest.approx(11.0)
+    exceeded = events_of(store, "run-wall-two", "BUDGET_EXCEEDED")
+    assert exceeded[0]["payload"]["detail"]["elapsed_sec"] == pytest.approx(11.0)
+    assert len(events_of(store, "run-wall-two", "LLM_REQUEST")) == 1
 
 
 @pytest.mark.asyncio
@@ -403,10 +556,367 @@ async def test_tool_call_budget_blocks_51st_call(
     assert result.tool_calls == 0
     assert tools.executions == []
     assert events_of(store, run_id, "TOOL_REQUEST") == []
-    assert events_of(store, run_id, "TOOL_RESULT") == []
+    results = events_of(store, run_id, "TOOL_RESULT")
+    assert len(results) == 1
+    assert results[0]["payload"]["step_id"] == "c51"
+    assert results[0]["payload"]["suspended"] is True
+    assert results[0]["payload"]["error_code"] == "budget_exceeded"
 
     exceeded = events_of(store, run_id, "BUDGET_EXCEEDED")
     assert len(exceeded) == 1
     assert exceeded[0]["payload"]["code"] == "budget_exceeded"
     assert "tool" in exceeded[0]["payload"]["reason"].lower()
     assert guard.snapshot(run_id)["tool_calls"] == 50
+
+
+@pytest.mark.asyncio
+async def test_budget_reserved_event_is_persisted(
+    store: SQLiteStateStore,
+) -> None:
+    guard = BudgetGuard(BudgetConfig(), clock=lambda: 0.0)
+    runtime = make_runtime(
+        store,
+        ScriptedLLM(
+            [LLMResponse(content="done", usage={"total_tokens": 7})]
+        ),
+        FakeTools(),
+        budget=guard,
+    )
+
+    result = await runtime.start({"goal": "reserve"}, run_id="run-reserved")
+
+    assert result.status == RunState.COMPLETED
+    events = store.load_events("run-reserved")
+    types = [event["type"] for event in events]
+    assert types.count("BUDGET_RESERVED") == 1
+    index = types.index("BUDGET_RESERVED")
+    assert types[index + 1] == "LLM_REQUEST"
+    payload = events[index]["payload"]
+    assert payload["reserved"] == 4_096
+    assert payload["consumed"] == 0
+    assert payload["remaining"] == 60_000 - 4_096
+    assert payload["estimated_tokens"] >= 1
+    completed = store.load_latest_snapshot("run-reserved")
+    assert completed["budget"]["consumed"] == 7
+    assert completed["budget"]["reserved"] == 0
+
+
+@pytest.mark.asyncio
+async def test_runtime_honors_config_budget_when_constructor_budget_absent(
+    store: SQLiteStateStore,
+) -> None:
+    runtime = make_runtime(
+        store,
+        ScriptedLLM([LLMResponse(content="must not be reached")]),
+        FakeTools(),
+    )
+
+    result = await runtime.start(
+        {"goal": "config budget"},
+        RuntimeConfig(
+            budget={"max_tokens": 100, "reserve_tokens_per_llm": 101}
+        ),
+        run_id="run-config-budget",
+    )
+
+    assert result.status == RunState.WAITING_APPROVAL
+    assert result.error_code == "budget_exceeded"
+    assert events_of(store, "run-config-budget", "LLM_REQUEST") == []
+
+    # A later run without a config budget must not inherit the earlier guard.
+    runtime.llm = ScriptedLLM([LLMResponse(content="done")])
+    second = await runtime.start({"goal": "no budget"}, run_id="run-no-budget")
+    assert second.status == RunState.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_pause_releases_llm_reservation(
+    store: SQLiteStateStore,
+) -> None:
+    run_id = "run-pause-budget"
+    guard = BudgetGuard(BudgetConfig(), clock=lambda: 0.0)
+    llm = GatedLLM(LLMResponse(content="unused"))
+    runtime = make_runtime(store, llm, FakeTools(), budget=guard)
+    task = asyncio.create_task(
+        runtime.start({"goal": "pause after reserve"}, run_id=run_id)
+    )
+
+    await wait_for(llm.started.is_set)
+    assert guard.snapshot(run_id)["reserved"] == 4_096
+
+    await runtime.pause(run_id)
+    # pause refunds immediately, before the abandoned response unwinds.
+    assert guard.snapshot(run_id)["reserved"] == 0
+
+    llm.gate.set()
+    result = await task
+    assert result.status == RunState.INTERRUPTED
+    assert guard.snapshot(run_id)["reserved"] == 0
+
+    fresh_guard = BudgetGuard(BudgetConfig(), clock=lambda: 0.0)
+    fresh = make_runtime(
+        store,
+        ScriptedLLM(
+            [LLMResponse(content="done", usage={"total_tokens": 1})]
+        ),
+        FakeTools(),
+        budget=fresh_guard,
+    )
+    resumed = await fresh.resume(run_id)
+
+    assert resumed.status == RunState.COMPLETED
+    assert fresh_guard.snapshot(run_id)["reserved"] == 0
+    assert fresh_guard.snapshot(run_id)["consumed"] == 1
+
+
+@pytest.mark.asyncio
+async def test_cancel_releases_llm_reservation(
+    store: SQLiteStateStore,
+) -> None:
+    run_id = "run-cancel-budget"
+    guard = BudgetGuard(BudgetConfig(), clock=lambda: 0.0)
+    llm = GatedLLM(LLMResponse(content="unused"))
+    runtime = make_runtime(store, llm, FakeTools(), budget=guard)
+    task = asyncio.create_task(
+        runtime.start({"goal": "cancel after reserve"}, run_id=run_id)
+    )
+
+    await wait_for(llm.started.is_set)
+    assert guard.snapshot(run_id)["reserved"] == 4_096
+
+    await runtime.cancel(run_id)
+    assert guard.snapshot(run_id)["reserved"] == 0
+
+    llm.gate.set()
+    result = await task
+    assert result.status == RunState.FAILED
+    assert result.error_code == "cancelled"
+    assert guard.snapshot(run_id)["reserved"] == 0
+
+
+@pytest.mark.asyncio
+async def test_llm_error_releases_llm_reservation(
+    store: SQLiteStateStore,
+) -> None:
+    run_id = "run-error-budget"
+    guard = BudgetGuard(BudgetConfig(), clock=lambda: 0.0)
+    runtime = make_runtime(
+        store,
+        ScriptedLLM([], fail_with=RuntimeError("provider exploded")),
+        FakeTools(),
+        budget=guard,
+    )
+
+    result = await runtime.start({"goal": "llm error"}, run_id=run_id)
+
+    assert result.status == RunState.FAILED
+    assert result.error_code == "runtime_error"
+    assert guard.snapshot(run_id)["reserved"] == 0
+
+
+@pytest.mark.asyncio
+async def test_resume_rehydrates_token_budget(
+    store: SQLiteStateStore,
+) -> None:
+    run_id = "run-resume-token"
+    config = BudgetConfig(max_tokens=1_000, reserve_tokens_per_llm=1_000)
+    guard = BudgetGuard(config, clock=lambda: 0.0)
+    runtime = make_runtime(
+        store,
+        ScriptedLLM(
+            [
+                LLMResponse(
+                    tool_calls=[tool_call("c0", i=0)],
+                    usage={"total_tokens": 5},
+                ),
+                LLMResponse(content="must not be reached"),
+            ]
+        ),
+        FakeTools(),
+        budget=guard,
+    )
+
+    first = await runtime.start(
+        {"goal": "tokens"}, RuntimeConfig(max_steps=10), run_id=run_id
+    )
+    assert first.status == RunState.WAITING_APPROVAL
+    assert len(events_of(store, run_id, "BUDGET_EXCEEDED")) == 1
+    snapshot = store.load_latest_snapshot(run_id)
+    assert snapshot["budget"]["consumed"] == 5
+    assert snapshot["budget"]["tool_calls"] == 1
+    assert snapshot["budget_started_at"] is not None
+
+    fresh_guard = BudgetGuard(config, clock=lambda: 0.0)
+    fresh = make_runtime(
+        store,
+        ScriptedLLM([LLMResponse(content="must not be reached")]),
+        FakeTools(),
+        budget=fresh_guard,
+    )
+    resumed = await fresh.resume(run_id)
+
+    assert resumed.status == RunState.WAITING_APPROVAL
+    assert resumed.error_code == "budget_exceeded"
+    rehydrated = fresh_guard.snapshot(run_id)
+    assert rehydrated["consumed"] == 5
+    assert rehydrated["reserved"] == 0
+    assert rehydrated["tool_calls"] == 1
+    # The exhausted cap is still enforced and the LLM was not called again.
+    assert len(events_of(store, run_id, "LLM_REQUEST")) == 1
+    # Repeated resume is idempotent: no duplicate BUDGET_EXCEEDED.
+    again = await fresh.resume(run_id)
+    assert again.status == RunState.WAITING_APPROVAL
+    assert len(events_of(store, run_id, "BUDGET_EXCEEDED")) == 1
+
+
+@pytest.mark.asyncio
+async def test_resume_rehydrates_tool_call_budget(
+    store: SQLiteStateStore,
+) -> None:
+    run_id = "run-resume-tools"
+    config = BudgetConfig(max_tool_calls=50, max_consecutive_same_tool=1_000)
+    guard = BudgetGuard(config, clock=lambda: 0.0)
+    for index in range(50):
+        guard.check_tool(run_id, "warmup", {"i": index})
+    tools = FakeTools()
+    runtime = make_runtime(
+        store,
+        ScriptedLLM(
+            [
+                LLMResponse(tool_calls=[tool_call("c51")]),
+                LLMResponse(content="must not be reached"),
+            ]
+        ),
+        tools,
+        budget=guard,
+    )
+
+    first = await runtime.start(
+        {"goal": "tools"}, RuntimeConfig(max_steps=5), run_id=run_id
+    )
+    assert first.status == RunState.WAITING_APPROVAL
+    assert tools.executions == []
+    assert len(events_of(store, run_id, "BUDGET_EXCEEDED")) == 1
+
+    fresh_guard = BudgetGuard(config, clock=lambda: 0.0)
+    fresh_tools = FakeTools()
+    fresh = make_runtime(
+        store,
+        ScriptedLLM(
+            [
+                LLMResponse(tool_calls=[tool_call("c52")]),
+                LLMResponse(content="must not be reached"),
+            ]
+        ),
+        fresh_tools,
+        budget=fresh_guard,
+    )
+    resumed = await fresh.resume(run_id)
+
+    assert resumed.status == RunState.WAITING_APPROVAL
+    assert resumed.error_code == "budget_exceeded"
+    assert fresh_tools.executions == []
+    assert fresh_guard.snapshot(run_id)["tool_calls"] == 50
+    assert len(events_of(store, run_id, "BUDGET_EXCEEDED")) == 1
+
+
+@pytest.mark.asyncio
+async def test_suspension_keeps_tool_history_balanced(
+    store: SQLiteStateStore, tmp_path
+) -> None:
+    run_id = "run-balanced"
+    workspace = ProbeWorkspace(tmp_path / "balanced-ws")
+    guard = BudgetGuard(
+        BudgetConfig(max_consecutive_same_tool=3), clock=lambda: 0.0
+    )
+    llm = ScriptedLLM(
+        [
+            LLMResponse(tool_calls=[tool_call(f"c{i}", x=1)])
+            for i in range(4)
+        ]
+    )
+    runtime = make_runtime(
+        store, llm, FakeTools(), workspace=workspace, budget=guard
+    )
+
+    result = await runtime.start(
+        {"goal": "balanced"}, RuntimeConfig(max_steps=10), run_id=run_id
+    )
+
+    assert result.status == RunState.WAITING_APPROVAL
+    snapshot = store.load_latest_snapshot(run_id)
+    assert_tool_history_balanced(snapshot["messages"])
+    synthetic = [
+        event
+        for event in events_of(store, run_id, "TOOL_RESULT")
+        if event["payload"].get("suspended")
+    ]
+    assert len(synthetic) == 1
+    payload = synthetic[0]["payload"]
+    assert payload["step_id"] == "c3"
+    assert payload["ok"] is False
+    assert payload["error_code"] == "loop_detected"
+    assert "c3" in [
+        message["tool_call_id"]
+        for message in snapshot["messages"]
+        if message.get("role") == "tool"
+    ]
+
+    # Resume: the next planning call must see the same balanced history.
+    fresh_llm = RecordingLLM([LLMResponse(content="done")])
+    fresh = make_runtime(
+        store,
+        fresh_llm,
+        FakeTools(),
+        workspace=workspace,
+        budget=BudgetGuard(BudgetConfig(), clock=lambda: 0.0),
+    )
+    resumed = await fresh.resume(run_id)
+
+    assert resumed.status == RunState.COMPLETED
+    assert fresh_llm.seen
+    assert_tool_history_balanced(fresh_llm.seen[0])
+    assert_tool_history_balanced(
+        store.load_latest_snapshot(run_id)["messages"]
+    )
+    assert_workspace_intact(workspace)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_cancel_wins_over_budget_suspension(
+    tmp_path,
+) -> None:
+    store = SlowBudgetExceededStore(tmp_path / "slow-budget.db")
+    try:
+        run_id = "run-budget-cancel-race"
+        guard = BudgetGuard(
+            BudgetConfig(max_tokens=100, reserve_tokens_per_llm=101),
+            clock=lambda: 0.0,
+        )
+        runtime = make_runtime(
+            store,
+            ScriptedLLM([LLMResponse(content="must not be reached")]),
+            FakeTools(),
+            budget=guard,
+        )
+        task = asyncio.create_task(
+            runtime.start({"goal": "race"}, run_id=run_id)
+        )
+
+        await wait_for(store.entered.is_set)
+        cancel_task = asyncio.create_task(runtime.cancel(run_id))
+        await asyncio.sleep(0)  # let cancel queue on the run lock
+        store.release.set()
+
+        await cancel_task
+        result = await task
+
+        assert result.status == RunState.FAILED
+        assert result.error_code == "cancelled"
+        assert await runtime.status(run_id) == RunState.FAILED
+        events = store.load_events(run_id)
+        assert events[-1]["type"] == "RUN_FINISHED"
+        assert events[-1]["payload"]["status"] == RunState.FAILED.value
+        assert events[-1]["payload"]["error_code"] == "cancelled"
+    finally:
+        store.close()

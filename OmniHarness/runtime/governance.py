@@ -52,6 +52,8 @@ class _RunBudget:
     reservations: list[int] = field(default_factory=list)
     tool_calls: int = 0
     history: list[tuple[str, str]] = field(default_factory=list)
+    # Clock-domain timestamp for this run's wall-clock start.
+    started_at: float | None = None
 
 
 def _canonical_args(args: object) -> str:
@@ -82,8 +84,10 @@ class BudgetGuard:
     """Enforce token, wall-clock, tool-count and repetition budgets.
 
     The run id is part of every call so one guard can account for several runs.
-    The wall clock is shared from guard construction (the spec's "guard start"),
-    which keeps an injected clock authoritative for the whole guard lifetime.
+    Each run owns its wall-clock start (``start_run``) so a reused guard/runtime
+    never charges one run for another run's elapsed time.  The guard is
+    thread-safe because ``HarnessRuntime`` invokes sync seams through
+    ``asyncio.to_thread``.
     """
 
     def __init__(
@@ -97,6 +101,68 @@ class BudgetGuard:
         self._lock = threading.RLock()
         self._runs: dict[str, _RunBudget] = {}
 
+    # -- run lifecycle -----------------------------------------------------
+
+    def start_run(
+        self, run_id: str, started_at: float | None = None
+    ) -> float:
+        """Record this run's wall-clock start and return it.
+
+        ``started_at`` is in the guard clock's domain.  The runtime persists
+        the returned value and passes it back through ``restore`` so the
+        original run start survives a fresh-runtime resume.
+        """
+        with self._lock:
+            state = self._state(run_id)
+            state.started_at = (
+                float(started_at)
+                if started_at is not None
+                else float(self.clock())
+            )
+            return state.started_at
+
+    def restore(
+        self,
+        run_id: str,
+        *,
+        consumed_tokens: int = 0,
+        tool_calls: int = 0,
+        started_at: float | None = None,
+    ) -> None:
+        """Rehydrate hard-cap counters from persisted runtime state.
+
+        Outstanding reservations are never persisted as live state: an
+        abandoned reservation is released before the suspension snapshot, and a
+        crash mid-reservation must not keep headroom hostage.  The loop-history
+        window restarts because it is observation state, not a hard cap.
+        """
+        with self._lock:
+            state = self._state(run_id)
+            state.consumed_tokens = max(0, int(consumed_tokens))
+            state.tool_calls = max(0, int(tool_calls))
+            state.reserved_tokens = 0
+            state.reservations.clear()
+            state.history.clear()
+            if started_at is not None:
+                state.started_at = float(started_at)
+            elif state.started_at is None:
+                state.started_at = float(self.started)
+
+    def release_llm(self, run_id: str) -> int:
+        """Release one outstanding LLM reservation.
+
+        Used when an LLM call is abandoned (pause/cancel/error) after
+        ``check_llm`` reserved headroom but before ``record_llm_usage``.
+        Returns the number of tokens released; a no-op returns 0.
+        """
+        with self._lock:
+            state = self._state(run_id)
+            if not state.reservations:
+                return 0
+            released = state.reservations.pop(0)
+            state.reserved_tokens = max(0, state.reserved_tokens - released)
+            return released
+
     # -- LLM budget --------------------------------------------------------
 
     def check_llm(self, run_id: str, estimated_tokens: int = 0) -> None:
@@ -108,7 +174,7 @@ class BudgetGuard:
         """
         with self._lock:
             state = self._state(run_id)
-            self._check_wall_clock(run_id, state)
+            self._check_wall_clock(run_id)
             reserve = max(0, int(self.config.reserve_tokens_per_llm))
             if (
                 state.consumed_tokens + state.reserved_tokens + reserve
@@ -160,7 +226,7 @@ class BudgetGuard:
         canonical = _canonical_args(args)
         with self._lock:
             state = self._state(run_id)
-            self._check_wall_clock(run_id, state)
+            self._check_wall_clock(run_id)
             if self._is_loop(state, tool_name):
                 raise HarnessError(
                     "loop_detected",
@@ -202,15 +268,19 @@ class BudgetGuard:
     def _state(self, run_id: str) -> _RunBudget:
         state = self._runs.get(run_id)
         if state is None:
-            state = _RunBudget()
+            # Direct guard callers that never call start_run keep the old
+            # guard-construction wall-clock origin.
+            state = _RunBudget(started_at=self.started)
             self._runs[run_id] = state
         return state
 
-    def _elapsed(self) -> float:
-        return max(0.0, float(self.clock()) - self.started)
+    def _elapsed(self, run_id: str) -> float:
+        state = self._state(run_id)
+        start = state.started_at if state.started_at is not None else self.started
+        return max(0.0, float(self.clock()) - float(start))
 
-    def _check_wall_clock(self, run_id: str, state: _RunBudget) -> None:
-        elapsed = self._elapsed()
+    def _check_wall_clock(self, run_id: str) -> None:
+        elapsed = self._elapsed(run_id)
         if elapsed > float(self.config.max_wall_time_sec):
             raise HarnessError(
                 "budget_exceeded",
@@ -256,7 +326,7 @@ class BudgetGuard:
             0, max_tokens - state.consumed_tokens - state.reserved_tokens
         )
         max_tool_calls = int(self.config.max_tool_calls)
-        elapsed = self._elapsed()
+        elapsed = self._elapsed(run_id)
         return {
             "run_id": run_id,
             "consumed": state.consumed_tokens,
@@ -266,6 +336,7 @@ class BudgetGuard:
             "tool_calls": state.tool_calls,
             "tool_calls_remaining": max(0, max_tool_calls - state.tool_calls),
             "max_tool_calls": max_tool_calls,
+            "started_at": state.started_at,
             "elapsed_sec": elapsed,
             "wall_time_remaining": max(
                 0.0, float(self.config.max_wall_time_sec) - elapsed

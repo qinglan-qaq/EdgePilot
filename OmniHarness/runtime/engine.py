@@ -242,11 +242,8 @@ class HarnessRuntime:
         self.tools = tools
         self.workspace = workspace
         self.sandbox = sandbox
-        if isinstance(budget, BudgetConfig):
-            budget = BudgetGuard(budget)
-        elif isinstance(budget, dict):
-            budget = BudgetGuard(BudgetConfig.model_validate(budget))
-        self.budget = budget
+        self._budget_from_constructor = budget is not None
+        self.budget = self._coerce_budget(budget)
         self.compactor = compactor
         self.tracer = tracer
         # Optional ToolSpec seam (Task 5): a list of ToolSpec or a
@@ -311,6 +308,9 @@ class HarnessRuntime:
                 f"cannot pause a terminal run: {run_id}",
                 detail={"status": status.value},
             )
+        # A pause abandons any in-flight LLM call: refund the reservation now
+        # so it cannot leak if the response is never recorded.
+        await self._release_pending_llm(run_id)
         if status == RunState.INTERRUPTED:
             return
 
@@ -355,6 +355,7 @@ class HarnessRuntime:
         control = self._controls.get(run_id)
         if control is not None:
             control.cancel = True
+        await self._release_pending_llm(run_id)
 
         lock = self._lock_for(run_id)
         async with lock:
@@ -379,6 +380,7 @@ class HarnessRuntime:
     ) -> RunResult:
         """Execute one task through the five-step loop and persist every step."""
         cfg = config or RuntimeConfig()
+        self._configure_budget(cfg)
         if run_id is None:
             run_id = str(uuid.uuid4())
         elif await self._run_exists(run_id):
@@ -388,6 +390,7 @@ class HarnessRuntime:
         started = _utc_now()
         task_payload = task if isinstance(task, dict) else {"goal": str(task)}
         goal = task_payload.get("goal", "")
+        budget_started_at = self._start_run_budget(run_id)
         run: dict[str, Any] = {
             "status": RunState.INIT,
             "messages": [{"role": "user", "content": goal}],
@@ -401,6 +404,10 @@ class HarnessRuntime:
             "used_step_ids": set(),
             "last_seq": 0,
             "finished": False,
+            "llm_reserved": False,
+            "budget_started_at": budget_started_at,
+            "last_budget_error_code": None,
+            "tool_progress_since_budget": False,
         }
         self._runs[run_id] = run
         self._statuses[run_id] = RunState.INIT
@@ -420,15 +427,18 @@ class HarnessRuntime:
                     # second result table.
                     "trace_id": trace_id,
                     "started_at": started.isoformat(),
+                    "budget_started_at": budget_started_at,
                 },
             )
             await self._transition(run_id, RunState.PLANNING)
             return await self._continue(run_id, trace_id, started)
         except _RunPaused:
+            await self._release_pending_llm(run_id)
             return self._result(
                 run_id, trace_id, RunState.INTERRUPTED, started
             )
         except _RunCancelled:
+            await self._release_pending_llm(run_id)
             return self._result(
                 run_id,
                 trace_id,
@@ -439,6 +449,7 @@ class HarnessRuntime:
         except Exception as exc:  # keep the run result machine-readable
             return await self._fail(run_id, trace_id, started, exc)
         finally:
+            await self._release_pending_llm(run_id)
             if self._controls.get(run_id) is control:
                 del self._controls[run_id]
 
@@ -467,6 +478,10 @@ class HarnessRuntime:
 
         if run["status"] in _TERMINAL_STATES:
             return self._replay_result(run, replay)
+
+        cfg = RuntimeConfig.model_validate(run["config"])
+        self._configure_budget(cfg)
+        self._restore_budget(run_id, replay, run)
 
         control = _RunControl()
         self._controls[run_id] = control
@@ -507,10 +522,12 @@ class HarnessRuntime:
                 completed_results=replay["completed_results"],
             )
         except _RunPaused:
+            await self._release_pending_llm(run_id)
             return self._result(
                 run_id, trace_id, RunState.INTERRUPTED, started
             )
         except _RunCancelled:
+            await self._release_pending_llm(run_id)
             return self._result(
                 run_id,
                 trace_id,
@@ -521,6 +538,7 @@ class HarnessRuntime:
         except Exception as exc:  # keep the run result machine-readable
             return await self._fail(run_id, trace_id, started, exc)
         finally:
+            await self._release_pending_llm(run_id)
             if self._controls.get(run_id) is control:
                 del self._controls[run_id]
 
@@ -722,6 +740,7 @@ class HarnessRuntime:
                         "forced": bool(_get(result, "forced", False)),
                     },
                 )
+                run["tool_progress_since_budget"] = True
                 await self._transition(run_id, RunState.OBSERVING)
 
             if calls:
@@ -863,6 +882,12 @@ class HarnessRuntime:
                 # HEAD is useful recovery metadata, not a reason to abort the
                 # run loop.
                 pass
+        budget_state = await self._budget_snapshot(run_id)
+        budget_started_at = run.get("budget_started_at")
+        if budget_started_at is None and isinstance(budget_state, dict):
+            budget_started_at = budget_state.get("started_at")
+            if budget_started_at is not None:
+                run["budget_started_at"] = budget_started_at
         state = {
             "run_id": run_id,
             "state": status.value,
@@ -876,6 +901,10 @@ class HarnessRuntime:
             "workspace_id": run["workspace_id"],
             "workspace_commit": commit,
             "step_ids": sorted(run["used_step_ids"]),
+            # Hard-cap recovery data: consumed tokens, admitted tool calls and
+            # the run's wall-clock origin survive a fresh-runtime resume.
+            "budget": budget_state,
+            "budget_started_at": budget_started_at,
         }
         await self._call(
             self.store.save_snapshot,
@@ -927,20 +956,99 @@ class HarnessRuntime:
             run = self._runs[run_id]
             if run.get("finished") or run["status"] in _TERMINAL_STATES:
                 return
-            await self._append_locked(
-                run_id,
-                "BUDGET_EXCEEDED",
-                {
-                    "code": code,
-                    "reason": reason,
-                    "detail": detail,
-                    "previous_state": run["status"].value,
-                },
+            # Re-resuming an already exhausted run must not grow the event
+            # stream with another identical BUDGET_EXCEEDED.  A settled tool
+            # result since the last suspension is real progress and allows a
+            # fresh fact to be recorded.
+            duplicate = (
+                run.get("last_budget_error_code") == code
+                and not run.get("tool_progress_since_budget")
+            )
+            if not duplicate:
+                await self._append_locked(
+                    run_id,
+                    "BUDGET_EXCEEDED",
+                    {
+                        "code": code,
+                        "reason": reason,
+                        "detail": detail,
+                        "previous_state": run["status"].value,
+                    },
+                )
+            # The blocked call (and any later call in the same assistant
+            # message) stays in the conversation but has no result.  Persist a
+            # synthetic failed result so resume/approval sees a balanced
+            # assistant tool_calls / tool-message history.
+            await self._settle_suspended_tool_calls_locked(
+                run_id, run, code, reason
             )
             run["status"] = RunState.WAITING_APPROVAL
             run["budget_error_code"] = code
+            run["last_budget_error_code"] = code
+            run["tool_progress_since_budget"] = False
             self._statuses[run_id] = RunState.WAITING_APPROVAL
             await self._save_snapshot(run_id)
+
+    async def _settle_suspended_tool_calls_locked(
+        self,
+        run_id: str,
+        run: dict[str, Any],
+        code: str,
+        reason: str,
+    ) -> None:
+        """Persist non-executed results for unsettled calls in the last turn."""
+        calls = self._current_assistant_tool_calls(run["messages"])
+        if not calls:
+            return
+        settled = {
+            message.get("tool_call_id")
+            for message in run["messages"]
+            if isinstance(message, dict) and message.get("role") == "tool"
+        }
+        for call in calls:
+            if not isinstance(call, dict):
+                continue
+            step_id = call.get("id")
+            if not isinstance(step_id, str) or not step_id:
+                continue
+            if step_id in settled:
+                continue
+            function = call.get("function") or {}
+            name = function.get("name") if isinstance(function, dict) else ""
+            payload = {
+                "step_id": step_id,
+                "name": name,
+                "ok": False,
+                "result": None,
+                "error": {"code": code, "message": reason},
+                "error_code": code,
+                "attempts": 1,
+                "idempotent_reused": False,
+                "forced": False,
+                "suspended": True,
+                "stale": False,
+                "replayed": False,
+            }
+            await self._append_locked(run_id, "TOOL_RESULT", payload)
+            run["messages"].append(
+                {
+                    "role": "tool",
+                    "tool_call_id": step_id,
+                    "content": self._tool_content_from_payload(payload),
+                }
+            )
+            settled.add(step_id)
+
+    @staticmethod
+    def _current_assistant_tool_calls(messages: list[dict]) -> list[dict]:
+        for message in reversed(messages):
+            if not isinstance(message, dict):
+                continue
+            if message.get("role") != "assistant":
+                continue
+            calls = message.get("tool_calls")
+            return list(calls) if isinstance(calls, list) else []
+        return []
 
     @staticmethod
     def _status_from_events(events: list[dict]) -> RunState | None:
@@ -1033,6 +1141,12 @@ class HarnessRuntime:
                 for value in (snapshot.get("step_ids") or [])
                 if isinstance(value, str) and value
             }
+            budget_state = (
+                _json_safe(snapshot.get("budget"))
+                if isinstance(snapshot.get("budget"), dict)
+                else None
+            )
+            budget_started_at = snapshot.get("budget_started_at")
         else:
             status = _coerce_state(created.get("status")) or RunState.INIT
             task = _json_safe(created.get("task") or {})
@@ -1044,6 +1158,13 @@ class HarnessRuntime:
             workspace_id = None
             workspace_commit = None
             used_step_ids = set()
+            budget_state = None
+            budget_started_at = None
+
+        if budget_started_at is None:
+            budget_started_at = created.get("budget_started_at")
+        if budget_started_at is None and isinstance(budget_state, dict):
+            budget_started_at = budget_state.get("started_at")
 
         cfg = RuntimeConfig.model_validate(config)
         if not workspace_id:
@@ -1053,6 +1174,8 @@ class HarnessRuntime:
         # may already cover everything before snapshot_seq.
         completed_results: dict[str, dict] = {}
         previous_state: RunState | None = None
+        last_budget_error_code: str | None = None
+        tool_progress_since_budget = False
         for event in events:
             event_type = event["type"]
             payload = event.get("payload") or {}
@@ -1063,13 +1186,23 @@ class HarnessRuntime:
             if event_type == "TOOL_RESULT":
                 step_id = payload.get("step_id")
                 # Stale interrupt results never entered state (Task 8 owns the
-                # full barge-in cleanup path).
+                # full barge-in cleanup path).  Suspended results are a
+                # synthetic settlement for human approval, not a completed
+                # execution that a resumed LLM should reuse.
                 if (
                     isinstance(step_id, str)
                     and step_id
                     and not payload.get("stale")
+                    and not payload.get("suspended")
                 ):
                     completed_results[step_id] = payload
+                    # A replayed result is history reconstruction, not new
+                    # progress since the last suspension.
+                    if not payload.get("replayed"):
+                        tool_progress_since_budget = True
+            elif event_type == "BUDGET_EXCEEDED":
+                last_budget_error_code = payload.get("code")
+                tool_progress_since_budget = False
             elif event_type == "PAUSE":
                 previous = _coerce_state(payload.get("previous_state"))
                 if previous is not None:
@@ -1109,6 +1242,8 @@ class HarnessRuntime:
                     previous_state = previous
             elif event_type == "BUDGET_EXCEEDED":
                 status = RunState.WAITING_APPROVAL
+                last_budget_error_code = payload.get("code")
+                tool_progress_since_budget = False
             elif event_type == "CANCEL":
                 status = RunState.FAILED
                 finished = True
@@ -1165,8 +1300,11 @@ class HarnessRuntime:
                     # Do not reconstruct discarded interrupt results; Task 8
                     # handles the full stale-result semantics.
                     continue
-                if step_id and not payload.get("replayed"):
+                suspended = bool(payload.get("suspended"))
+                if step_id and not payload.get("replayed") and not suspended:
                     tool_calls += 1
+                if not suspended and not payload.get("replayed"):
+                    tool_progress_since_budget = True
                 if step_id:
                     messages.append(
                         {
@@ -1207,6 +1345,10 @@ class HarnessRuntime:
             # A restored HEAD is the authoritative recovery point until a new
             # checkpoint supersedes it.
             "workspace_commit_restored": workspace_commit is not None,
+            "llm_reserved": False,
+            "budget_started_at": budget_started_at,
+            "last_budget_error_code": last_budget_error_code,
+            "tool_progress_since_budget": tool_progress_since_budget,
         }
         return {
             "run_id": run_id,
@@ -1219,6 +1361,8 @@ class HarnessRuntime:
             "last_final_output": last_final_output,
             "trace_id": created.get("trace_id") or uuid.uuid4().hex,
             "started_at": started,
+            "budget": budget_state,
+            "budget_started_at": budget_started_at,
         }
 
     def _replay_result(
@@ -1265,6 +1409,104 @@ class HarnessRuntime:
         except Exception as exc:
             raise HarnessError("tool_list_failed", str(exc)) from exc
 
+    @staticmethod
+    def _coerce_budget(budget):
+        if isinstance(budget, BudgetConfig):
+            return BudgetGuard(budget)
+        if isinstance(budget, dict):
+            return BudgetGuard(BudgetConfig.model_validate(budget))
+        return budget
+
+    def _configure_budget(self, cfg: RuntimeConfig) -> None:
+        """Honor ``RuntimeConfig.budget`` when no constructor budget was given.
+
+        A constructor budget is a process-level seam and is kept for every run.
+        Otherwise each run's persisted config decides: a config budget creates
+        a fresh guard (later rehydrated from the snapshot), and a run without
+        one does not inherit a previous run's guard.
+        """
+        if self._budget_from_constructor:
+            return
+        self.budget = self._coerce_budget(cfg.budget) if cfg.budget else None
+
+    def _start_run_budget(self, run_id: str) -> float | None:
+        if self.budget is None:
+            return None
+        starter = getattr(self.budget, "start_run", None)
+        if not callable(starter):
+            return None
+        try:
+            return starter(run_id)
+        except Exception as exc:
+            logger.warning(
+                "budget start_run failed for %s: %s", run_id, exc
+            )
+            return None
+
+    async def _budget_snapshot(self, run_id: str) -> dict | None:
+        if self.budget is None:
+            return None
+        snapshotter = getattr(self.budget, "snapshot", None)
+        if not callable(snapshotter):
+            return None
+        try:
+            value = await self._call(snapshotter, run_id)
+        except Exception as exc:
+            logger.warning(
+                "budget snapshot failed for %s: %s", run_id, exc
+            )
+            return None
+        if isinstance(value, dict):
+            return _json_safe(value)
+        return None
+
+    def _restore_budget(
+        self, run_id: str, replay: dict[str, Any], run: dict[str, Any]
+    ) -> None:
+        if self.budget is None:
+            return
+        restore = getattr(self.budget, "restore", None)
+        if not callable(restore):
+            return
+        state = replay.get("budget") or {}
+        started_at = replay.get("budget_started_at")
+        if started_at is None:
+            started_at = state.get("started_at")
+        try:
+            restore(
+                run_id,
+                consumed_tokens=state.get("consumed", run["total_tokens"]),
+                tool_calls=state.get("tool_calls", run["tool_calls"]),
+                started_at=started_at,
+            )
+        except Exception as exc:
+            logger.warning(
+                "budget restore failed for %s: %s", run_id, exc
+            )
+            return
+        run["budget_started_at"] = started_at
+
+    async def _release_pending_llm(self, run_id: str) -> None:
+        """Refund a reservation whose LLM response will never be recorded."""
+        run = self._runs.get(run_id)
+        if run is None or not run.get("llm_reserved"):
+            return
+        release = (
+            getattr(self.budget, "release_llm", None)
+            if self.budget is not None
+            else None
+        )
+        if callable(release):
+            try:
+                await self._call(release, run_id)
+            except Exception as exc:
+                logger.warning(
+                    "budget reservation release failed for %s: %s",
+                    run_id,
+                    exc,
+                )
+        run["llm_reserved"] = False
+
     async def _compact_context(self, run_id: str, messages: list[dict]) -> None:
         if self.compactor is None:
             return
@@ -1289,11 +1531,20 @@ class HarnessRuntime:
     async def _check_llm(self, run_id: str, messages: list[dict]) -> None:
         if self.budget is None:
             return
+        estimate = _estimate_tokens(messages)
         await self._call(
             self.budget.check_llm,
             run_id,
-            _estimate_tokens(messages),
+            estimate,
         )
+        run = self._runs.get(run_id)
+        if run is not None:
+            run["llm_reserved"] = True
+        snapshot = await self._budget_snapshot(run_id)
+        if snapshot is not None:
+            payload = dict(snapshot)
+            payload["estimated_tokens"] = estimate
+            await self._append(run_id, "BUDGET_RESERVED", payload)
 
     async def _check_tool(self, run_id: str, call: dict) -> None:
         if self.budget is None:
@@ -1450,6 +1701,9 @@ class HarnessRuntime:
         )
         if self.budget is not None:
             await self._call(self.budget.record_llm_usage, run_id, usage)
+        # The response (and therefore the actual usage correction) is now
+        # persisted; there is no outstanding reservation to release.
+        run["llm_reserved"] = False
 
     async def _load_run(self, run_id: str) -> dict[str, Any]:
         """Return the live run, restoring it from the event stream if needed.
@@ -1698,6 +1952,7 @@ class HarnessRuntime:
         code = getattr(exc, "code", None)
         if not isinstance(code, str) or not code:
             code = "runtime_error"
+        await self._release_pending_llm(run_id)
         run = self._runs.get(run_id)
         if run is not None and run["status"] in _TERMINAL_STATES:
             # Never append a second RUN_FINISHED after a terminal state, and
@@ -1732,12 +1987,34 @@ class HarnessRuntime:
             # technical failures: park the run for human approval and keep the
             # workspace exactly as it is.
             await self._suspend_for_budget(run_id, exc)
+            control = self._controls.get(run_id)
+            if control is not None and control.cancel:
+                # A concurrent cancel is already queued on the run lock.  Its
+                # persisted outcome is FAILED(cancelled); never report a
+                # fabricated WAITING_APPROVAL to the caller.
+                return self._result(
+                    run_id,
+                    trace_id,
+                    RunState.FAILED,
+                    started,
+                    error_code="cancelled",
+                )
+            status = run["status"]
+            if status == RunState.WAITING_APPROVAL:
+                result_code = code
+            elif status == RunState.COMPLETED:
+                result_code = None
+            else:
+                # A concurrent cancel/finish won the race while the suspension
+                # lock was held; return the persisted outcome, not a fabricated
+                # WAITING_APPROVAL.
+                result_code = run.get("terminal_error_code") or code
             return self._result(
                 run_id,
                 trace_id,
-                RunState.WAITING_APPROVAL,
+                status,
                 started,
-                error_code=code,
+                error_code=result_code,
             )
         if run is not None:
             try:
