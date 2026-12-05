@@ -20,6 +20,7 @@ import { ApiError } from '@/api/http'
 import AsyncState from '@/components/common/AsyncState.vue'
 import PageHeader from '@/components/common/PageHeader.vue'
 import Panel from '@/components/common/Panel.vue'
+import { useAuthStore } from '@/stores/auth'
 import { formatDateTime } from '@/utils/datetime'
 import {
   formatDurationBetween,
@@ -27,6 +28,7 @@ import {
 } from '@/utils/status'
 
 const route = useRoute()
+const auth = useAuthStore()
 
 const SPAN_TYPES: Array<{ value: string; label: string }> = [
   { value: 'LLM_CALL', label: 'LLM 调用' },
@@ -105,6 +107,10 @@ const replayMode = ref('DETERMINISTIC_MOCK')
 const replayLoading = ref(false)
 const replayResult = ref<ReplayResult | null>(null)
 const replayError = ref<string | null>(null)
+
+const canWrite = computed(
+  () => auth.role === 'admin' || auth.role === 'operator',
+)
 
 let loadToken = 0
 
@@ -247,7 +253,10 @@ function syncCheckpointSelection(): void {
   }
 }
 
-async function loadCheckpoints(workspaceId: string): Promise<void> {
+async function loadCheckpoints(workspaceId: string, token: number): Promise<void> {
+  if (token !== loadToken) {
+    return
+  }
   checkpointsError.value = null
   if (!workspaceId) {
     checkpoints.value = []
@@ -256,9 +265,16 @@ async function loadCheckpoints(workspaceId: string): Promise<void> {
   }
   try {
     const response = await listHarnessCheckpoints(workspaceId)
+    // 路由或运行已变化时，旧 workspace 的 checkpoint 绝不能覆盖当前页面。
+    if (token !== loadToken) {
+      return
+    }
     checkpoints.value = normalizeCheckpoints(response)
     syncCheckpointSelection()
   } catch (cause) {
+    if (token !== loadToken) {
+      return
+    }
     checkpoints.value = []
     checkpointsError.value = errorToMessage(cause)
     syncCheckpointSelection()
@@ -266,15 +282,16 @@ async function loadCheckpoints(workspaceId: string): Promise<void> {
 }
 
 /**
- * 加载运行、Trace 与 checkpoint。loadToken 保证路由切换后旧响应不覆盖新页面。
+ * 加载运行与 Trace；checkpoint 由独立请求加载，不阻塞页面主体。
+ * loadToken 保证路由切换后旧响应不覆盖新页面。
  */
 async function load(): Promise<void> {
   const id = runId.value
+  const token = ++loadToken
   if (!id) {
     loading.value = false
     return
   }
-  const token = ++loadToken
   loading.value = true
   loadError.value = null
   actionError.value = null
@@ -289,7 +306,8 @@ async function load(): Promise<void> {
     }
     run.value = runData
     trace.value = traceData
-    await loadCheckpoints(stringValue(runData?.workspace_id))
+    loading.value = false
+    void loadCheckpoints(stringValue(runData?.workspace_id), token)
   } catch (cause) {
     if (token !== loadToken) {
       return
@@ -297,16 +315,15 @@ async function load(): Promise<void> {
     run.value = null
     trace.value = null
     checkpoints.value = []
+    checkpointsError.value = null
     loadError.value = errorToMessage(cause)
-  } finally {
-    if (token === loadToken) {
-      loading.value = false
-    }
+    loading.value = false
   }
 }
 
 async function handleLoadDiff(): Promise<void> {
   const id = runId.value
+  const token = loadToken
   if (!id || !fromHash.value || !toHash.value) {
     diffError.value = '请选择起始与目标 checkpoint'
     return
@@ -315,6 +332,10 @@ async function handleLoadDiff(): Promise<void> {
   diffError.value = null
   try {
     const result = await getHarnessDiff(id, fromHash.value, toHash.value)
+    // 路由或运行已变化时丢弃旧 diff，避免把上一个运行的差异显示在新页面。
+    if (id !== runId.value || token !== loadToken) {
+      return
+    }
     if (typeof result === 'string') {
       diffText.value = result
       diffTruncated.value = false
@@ -323,11 +344,16 @@ async function handleLoadDiff(): Promise<void> {
       diffTruncated.value = Boolean(result?.truncated)
     }
   } catch (cause) {
+    if (id !== runId.value || token !== loadToken) {
+      return
+    }
     diffText.value = ''
     diffTruncated.value = false
     diffError.value = errorToMessage(cause)
   } finally {
-    diffLoading.value = false
+    if (id === runId.value && token === loadToken) {
+      diffLoading.value = false
+    }
   }
 }
 
@@ -335,9 +361,13 @@ async function handleLoadDiff(): Promise<void> {
  * 回滚前必须二次确认；取消时绝不调用接口。成功后刷新运行、Trace 与 checkpoint。
  */
 async function handleRollback(checkpoint: WorkspaceCheckpoint): Promise<void> {
+  if (!canWrite.value) {
+    return
+  }
+  const id = runId.value
   const workspaceId = stringValue(run.value?.workspace_id)
   const stepId = stringValue(checkpoint.step_id)
-  if (!workspaceId || !stepId || rollingBackStep.value !== null) {
+  if (!id || !workspaceId || !stepId || rollingBackStep.value !== null) {
     return
   }
 
@@ -355,32 +385,59 @@ async function handleRollback(checkpoint: WorkspaceCheckpoint): Promise<void> {
     return
   }
 
+  // 确认框打开期间可能已切换运行；旧 checkpoint 不得回滚到新的 workspace。
+  if (
+    id !== runId.value ||
+    stringValue(run.value?.workspace_id) !== workspaceId
+  ) {
+    return
+  }
+
   rollingBackStep.value = stepId
   actionError.value = null
   try {
     await rollbackHarnessCheckpoint(workspaceId, stepId)
     await load()
+    // 回滚后旧 diff 已不再对应当前 HEAD，清空避免误导。
+    diffText.value = ''
+    diffTruncated.value = false
+    diffError.value = null
   } catch (cause) {
     actionError.value = errorToMessage(cause)
   } finally {
-    rollingBackStep.value = null
+    if (runId.value === id) {
+      rollingBackStep.value = null
+    }
   }
 }
 
 async function handleReplay(): Promise<void> {
+  if (!canWrite.value) {
+    return
+  }
   const id = runId.value
+  const token = loadToken
   if (!id || replayLoading.value) {
     return
   }
   replayLoading.value = true
   replayError.value = null
   try {
-    replayResult.value = await replayHarnessRun(id, replayMode.value, 'recorded')
+    const result = await replayHarnessRun(id, replayMode.value, 'recorded')
+    if (id !== runId.value || token !== loadToken) {
+      return
+    }
+    replayResult.value = result
   } catch (cause) {
+    if (id !== runId.value || token !== loadToken) {
+      return
+    }
     replayResult.value = null
     replayError.value = errorToMessage(cause)
   } finally {
-    replayLoading.value = false
+    if (id === runId.value && token === loadToken) {
+      replayLoading.value = false
+    }
   }
 }
 
@@ -390,9 +447,19 @@ watch(
     run.value = null
     trace.value = null
     checkpoints.value = []
-    replayResult.value = null
+    checkpointsError.value = null
+    spanTypeFilter.value = ''
+    fromHash.value = ''
+    toHash.value = ''
     diffText.value = ''
+    diffTruncated.value = false
     diffError.value = null
+    diffLoading.value = false
+    rollingBackStep.value = null
+    actionError.value = null
+    replayResult.value = null
+    replayError.value = null
+    replayLoading.value = false
     void load()
   },
 )
@@ -421,7 +488,15 @@ onBeforeUnmount(() => {
     </PageHeader>
 
     <Panel>
-      <AsyncState :loading="loading" :error="loadError" :empty="false" @retry="load()">
+      <AsyncState
+        :loading="loading"
+        :error="loadError"
+        :empty="!runId"
+        @retry="load()"
+      >
+        <template #empty>
+          <el-empty description="缺少运行 ID" data-test="missing-run-id" />
+        </template>
         <div v-if="run" class="harness" data-test="harness-inspector">
           <header class="harness__header">
             <div class="harness__heading">
@@ -568,6 +643,7 @@ onBeforeUnmount(() => {
                   show-icon
                   :closable="false"
                   :title="diffError"
+                  data-test="diff-error"
                 />
                 <p v-if="diffTruncated" class="harness__muted" data-test="diff-truncated">
                   输出超过后端上限，仅显示截断后的 diff。
@@ -609,7 +685,7 @@ onBeforeUnmount(() => {
                     type="danger"
                     plain
                     data-test="rollback-checkpoint"
-                    :disabled="!stringValue(row.step_id)"
+                    :disabled="!canWrite || !stringValue(row.step_id)"
                     :loading="rollingBackStep !== null && rollingBackStep === stringValue(row.step_id)"
                     @click="handleRollback(row)"
                   >
@@ -641,6 +717,7 @@ onBeforeUnmount(() => {
               <el-button
                 type="primary"
                 :loading="replayLoading"
+                :disabled="!canWrite"
                 data-test="replay-run"
                 @click="handleReplay"
               >

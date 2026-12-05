@@ -2213,6 +2213,7 @@ class RunStatusResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     run_id: str
+    workspace_id: str
     trace_id: str
     status: RunState
     current_step_id: str | None = None
@@ -2234,6 +2235,7 @@ class RollbackWorkspaceRequest(BaseModel):
 ```
 
 - `RunResult`、`RunState` 复用 `runtime.models`（见 §8.1、§8.2），此处不重复定义。
+- `RunStatusResponse.workspace_id` 是 EdgePilot 租户内的 workspace id；后端调用控制面前统一经 `control_workspace_id(tenant_id, workspace_id)` 哈希成控制面全局键，响应只回显调用方传入的租户内 id，不暴露控制面键。
 - `POST /interrupt` 的请求体严格为 `InterruptRequest`（§8.4）。
 - `GET /health` 是 `harness-control` 唯一匿名端点，只返回 `{"status":"ok"}`；其余 `/api/v1/harness/*` 走 EdgePilot 鉴权与租户过滤。
 
