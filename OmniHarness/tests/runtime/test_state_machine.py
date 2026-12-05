@@ -1,14 +1,14 @@
 """HarnessRuntime five-step event-sourced loop (spec §8.1, §8.2, §8.8).
 
 These tests drive the public ``HarnessRuntime`` seam with boundary fakes only
-(``ScriptedLLM``/``FakeTools``/``FakeWorkspace``) and inspect the persisted
-event stream and snapshots through ``StateStore``.
+and assert persisted events, snapshots through ``StateStore``, final state and
+tool-result contents.  Fake call histories are intentionally not exposed.
 """
 
 from __future__ import annotations
 
-import json
 import sqlite3
+from copy import deepcopy
 
 import pytest
 
@@ -52,6 +52,68 @@ def tool_call(call_id: str, name: str = "echo", **arguments) -> dict:
     return {"id": call_id, "name": name, "arguments": arguments}
 
 
+def event_types(store: SQLiteStateStore, run_id: str) -> list[str]:
+    return [event["type"] for event in store.load_events(run_id)]
+
+
+def transitions(store: SQLiteStateStore, run_id: str) -> list[str]:
+    return [
+        event["payload"]["to"]
+        for event in store.load_events(run_id)
+        if event["type"] == "STATE_CHANGED"
+    ]
+
+
+def replay_from_latest_snapshot(store: SQLiteStateStore, run_id: str):
+    """Restore the latest snapshot and replay only the settled events after it."""
+    snapshot = store.load_latest_snapshot(run_id)
+    assert snapshot is not None
+    messages = deepcopy(snapshot["messages"])
+    tool_calls = int(snapshot["tool_calls"])
+    tail = store.load_events(run_id, after_seq=snapshot["snapshot_seq"])
+    for event in tail:
+        # A settled snapshot is only followed by terminal bookkeeping in these
+        # runs; any state-mutating event here means the snapshot was taken too
+        # early and is not replayable.
+        assert event["type"] == "RUN_FINISHED"
+    return messages, tool_calls, snapshot, tail
+
+
+def logical_message_identities(messages: list[dict]) -> list[tuple]:
+    identities = []
+    for message in messages:
+        if message["role"] == "assistant":
+            identities.append(
+                (
+                    "assistant",
+                    tuple(call["id"] for call in message.get("tool_calls", [])),
+                )
+            )
+        elif message["role"] == "tool":
+            identities.append(("tool", message["tool_call_id"]))
+        else:
+            identities.append((message["role"], message["content"]))
+    return identities
+
+
+def logical_message_identities_from_events(events: list[dict]) -> list[tuple]:
+    identities = [("user", events[0]["payload"]["task"].get("goal", ""))]
+    for event in events:
+        if event["type"] == "LLM_RESPONSE" and event["payload"].get("tool_calls"):
+            identities.append(
+                (
+                    "assistant",
+                    tuple(
+                        call.get("id")
+                        for call in event["payload"]["tool_calls"]
+                    ),
+                )
+            )
+        elif event["type"] == "TOOL_RESULT":
+            identities.append(("tool", event["payload"]["step_id"]))
+    return identities
+
+
 @pytest.mark.asyncio
 async def test_completes_five_step_task(store: SQLiteStateStore) -> None:
     responses = [
@@ -61,9 +123,7 @@ async def test_completes_five_step_task(store: SQLiteStateStore) -> None:
         )
         for i in range(5)
     ] + [LLMResponse(content="done", usage={"total_tokens": 5})]
-    llm = ScriptedLLM(responses)
-    tools = FakeTools()
-    runtime = make_runtime(store, llm, tools)
+    runtime = make_runtime(store, ScriptedLLM(responses), FakeTools())
 
     result = await runtime.start({"goal": "five steps"})
 
@@ -71,54 +131,123 @@ async def test_completes_five_step_task(store: SQLiteStateStore) -> None:
     assert result.final_output == "done"
     assert result.tool_calls == 5
     assert result.total_tokens == 30  # six responses, five tokens each
-    assert tools.calls == ["echo"] * 5
     assert await runtime.status(result.run_id) == RunState.COMPLETED
 
     events = store.load_events(result.run_id)
-    assert sum(1 for event in events if event["type"] == "TOOL_RESULT") == 5
+    results = [event for event in events if event["type"] == "TOOL_RESULT"]
+    assert len(results) == 5
     assert events[-1]["type"] == "RUN_FINISHED"
     assert events[-1]["payload"]["status"] == "COMPLETED"
+    for index, event in enumerate(results):
+        payload = event["payload"]
+        assert payload["step_id"] == f"c{index}"
+        assert payload["result"]["step_id"] == f"c{index}"
+        assert payload["result"]["name"] == "echo"
+        assert payload["result"]["args"] == {"i": index}
+        assert payload["result"]["workspace_id"] == result.run_id
+        assert payload["result"]["run_id"] == result.run_id
+        assert payload["result"]["trace_id"]
 
-    # The assistant tool_call and tool result are fed back to the next LLM.
-    second_call = llm.calls[1]
-    assistant = next(message for message in second_call if message["role"] == "assistant")
-    tool_message = next(message for message in second_call if message["role"] == "tool")
-    assert assistant["tool_calls"][0]["id"] == "c0"
-    assert assistant["tool_calls"][0]["function"]["name"] == "echo"
-    assert tool_message["tool_call_id"] == "c0"
-    assert "echo" in tool_message["content"]
-    assert len(llm.calls) == 6
+    messages, tool_calls, snapshot, tail = replay_from_latest_snapshot(
+        store, result.run_id
+    )
+    assert [event["type"] for event in tail] == ["RUN_FINISHED"]
+    assert tool_calls == 5
+    assert snapshot["state"] == "COMPLETED"
+    assert snapshot["snapshot_seq"] == events[-2]["seq"]
+    assert [message["role"] for message in messages] == ["user"] + [
+        role for _ in range(5) for role in ("assistant", "tool")
+    ]
+    assert [
+        message["tool_call_id"] for message in messages if message["role"] == "tool"
+    ] == [f"c{i}" for i in range(5)]
+    assert [
+        call["id"]
+        for message in messages
+        if message["role"] == "assistant"
+        for call in message["tool_calls"]
+    ] == [f"c{i}" for i in range(5)]
 
 
 @pytest.mark.asyncio
 async def test_missing_tool_call_id_gets_generated_step_id(
     store: SQLiteStateStore,
 ) -> None:
-    llm = ScriptedLLM(
-        [
-            LLMResponse(tool_calls=[{"name": "echo", "arguments": {"i": 0}}]),
-            LLMResponse(content="done"),
-        ]
+    runtime = make_runtime(
+        store,
+        ScriptedLLM(
+            [
+                LLMResponse(tool_calls=[{"name": "echo", "arguments": {"i": 0}}]),
+                LLMResponse(content="done"),
+            ]
+        ),
+        FakeTools(),
     )
-    tools = FakeTools()
-    runtime = make_runtime(store, llm, tools)
 
-    result = await runtime.start({"goal": "no call id"})
+    result = await runtime.start({"goal": "no call id", "workspace_id": "ws-42"})
 
     expected = f"{result.run_id}:1"
     events = store.load_events(result.run_id)
     request = next(event for event in events if event["type"] == "TOOL_REQUEST")
     assert request["payload"]["step_id"] == expected
-    assert tools.ctxs[0]["step_id"] == expected
+    result_event = next(event for event in events if event["type"] == "TOOL_RESULT")
+    assert result_event["payload"]["step_id"] == expected
+    assert result_event["payload"]["result"]["step_id"] == expected
+    assert result_event["payload"]["result"]["workspace_id"] == "ws-42"
+    assert result_event["payload"]["result"]["run_id"] == result.run_id
+
+    snapshot = store.load_latest_snapshot(result.run_id)
     tool_message = next(
-        message for message in llm.calls[1] if message["role"] == "tool"
+        message for message in snapshot["messages"] if message["role"] == "tool"
     )
     assert tool_message["tool_call_id"] == expected
 
 
 @pytest.mark.asyncio
+async def test_duplicate_tool_call_ids_are_made_unique(
+    store: SQLiteStateStore,
+) -> None:
+    runtime = make_runtime(
+        store,
+        ScriptedLLM(
+            [
+                LLMResponse(
+                    tool_calls=[
+                        tool_call("dup", i=0),
+                        tool_call("dup", i=1),
+                    ]
+                ),
+                LLMResponse(tool_calls=[tool_call("dup", i=2)]),
+                LLMResponse(content="done"),
+            ]
+        ),
+        FakeTools(),
+    )
+
+    result = await runtime.start({"goal": "duplicate ids"})
+
+    events = store.load_events(result.run_id)
+    request_ids = [
+        event["payload"]["step_id"]
+        for event in events
+        if event["type"] == "TOOL_REQUEST"
+    ]
+    assert request_ids == ["dup", "dup#1", "dup#2"]
+    assert result.tool_calls == 3
+
+    snapshot = store.load_latest_snapshot(result.run_id)
+    tool_ids = [
+        message["tool_call_id"]
+        for message in snapshot["messages"]
+        if message["role"] == "tool"
+    ]
+    assert tool_ids == ["dup", "dup#1", "dup#2"]
+    assert snapshot["step_ids"] == ["dup", "dup#1", "dup#2"]
+
+
+@pytest.mark.asyncio
 async def test_event_order_state_transitions_and_snapshots(
-    store: SQLiteStateStore, tmp_path
+    store: SQLiteStateStore,
 ) -> None:
     responses = [
         LLMResponse(
@@ -159,12 +288,7 @@ async def test_event_order_state_transitions_and_snapshots(
         "RUN_FINISHED",
     ]
     assert [event["seq"] for event in events] == list(range(1, 21))
-    transitions = [
-        event["payload"]["to"]
-        for event in events
-        if event["type"] == "STATE_CHANGED"
-    ]
-    assert transitions == [
+    assert transitions(store, result.run_id) == [
         "PLANNING",
         "EXECUTING_TOOL",
         "OBSERVING",
@@ -184,34 +308,106 @@ async def test_event_order_state_transitions_and_snapshots(
     assert events[6]["payload"]["step_id"] == "c0"
     assert events[6]["payload"]["ok"] is True
 
-    raw = sqlite3.connect(tmp_path / "state.db")
-    try:
-        rows = raw.execute(
-            "SELECT seq, state_json FROM run_snapshots WHERE run_id = ? ORDER BY seq",
-            (result.run_id,),
-        ).fetchall()
-    finally:
-        raw.close()
-
-    snapshot_seqs = {row[0] for row in rows}
-    # Every state transition yields a snapshot; seq 20 also hits the default
-    # every-20-events snapshot cadence.
-    assert {2, 5, 8, 9, 12, 15, 16, 19, 20} <= snapshot_seqs
-    assert 3 not in snapshot_seqs
-    assert 4 not in snapshot_seqs
-
-    latest = json.loads(rows[-1][1])
-    assert latest["state"] == "COMPLETED"
-    assert latest["status"] == "COMPLETED"
-    assert latest["tool_calls"] == 2
-    assert latest["tokens"] == 15
-    assert latest["config"]["max_steps"] == 10
-    assert [message["role"] for message in latest["messages"]] == [
+    messages, tool_calls, snapshot, tail = replay_from_latest_snapshot(
+        store, result.run_id
+    )
+    assert [event["type"] for event in tail] == ["RUN_FINISHED"]
+    assert snapshot["snapshot_seq"] == events[-2]["seq"]
+    assert snapshot["state"] == "COMPLETED"
+    assert snapshot["status"] == "COMPLETED"
+    assert snapshot["tool_calls"] == 2
+    assert snapshot["tokens"] == 15
+    assert snapshot["config"]["max_steps"] == 10
+    assert tool_calls == 2
+    assert messages == snapshot["messages"]
+    assert logical_message_identities(messages) == logical_message_identities_from_events(
+        events
+    )
+    assert tool_calls == sum(
+        1 for event in events if event["type"] == "TOOL_RESULT"
+    )
+    assert [message["role"] for message in messages] == [
         "user",
         "assistant",
         "tool",
         "assistant",
         "tool",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_multi_tool_single_response_uses_legal_transitions(
+    store: SQLiteStateStore,
+) -> None:
+    runtime = make_runtime(
+        store,
+        ScriptedLLM(
+            [
+                LLMResponse(
+                    tool_calls=[
+                        tool_call("a", i=0),
+                        tool_call("b", i=1),
+                    ],
+                    usage={"total_tokens": 5},
+                ),
+                LLMResponse(content="done", usage={"total_tokens": 5}),
+            ]
+        ),
+        FakeTools(),
+    )
+
+    result = await runtime.start({"goal": "parallel calls"})
+
+    assert result.status == RunState.COMPLETED
+    assert result.tool_calls == 2
+    assert event_types(store, result.run_id) == [
+        "RUN_CREATED",
+        "STATE_CHANGED",
+        "LLM_REQUEST",
+        "LLM_RESPONSE",
+        "STATE_CHANGED",
+        "TOOL_REQUEST",
+        "TOOL_RESULT",
+        "STATE_CHANGED",
+        "STATE_CHANGED",
+        "STATE_CHANGED",
+        "TOOL_REQUEST",
+        "TOOL_RESULT",
+        "STATE_CHANGED",
+        "STATE_CHANGED",
+        "LLM_REQUEST",
+        "LLM_RESPONSE",
+        "STATE_CHANGED",
+        "RUN_FINISHED",
+    ]
+    assert transitions(store, result.run_id) == [
+        "PLANNING",
+        "EXECUTING_TOOL",
+        "OBSERVING",
+        "PLANNING",
+        "EXECUTING_TOOL",
+        "OBSERVING",
+        "PLANNING",
+        "COMPLETED",
+    ]
+
+    events = store.load_events(result.run_id)
+    assert [
+        event["payload"]["step_id"]
+        for event in events
+        if event["type"] == "TOOL_RESULT"
+    ] == ["a", "b"]
+    snapshot = store.load_latest_snapshot(result.run_id)
+    assert snapshot["tool_calls"] == 2
+    assert [message["role"] for message in snapshot["messages"]] == [
+        "user",
+        "assistant",
+        "tool",
+        "tool",
+    ]
+    assert [message["tool_call_id"] for message in snapshot["messages"] if message["role"] == "tool"] == [
+        "a",
+        "b",
     ]
 
 
@@ -228,8 +424,7 @@ async def test_no_tool_calls_completes_immediately(store: SQLiteStateStore) -> N
     assert result.status == RunState.COMPLETED
     assert result.final_output == "answer"
     assert result.tool_calls == 0
-    events = store.load_events(result.run_id)
-    assert [event["type"] for event in events] == [
+    assert event_types(store, result.run_id) == [
         "RUN_CREATED",
         "STATE_CHANGED",
         "LLM_REQUEST",
@@ -237,10 +432,11 @@ async def test_no_tool_calls_completes_immediately(store: SQLiteStateStore) -> N
         "STATE_CHANGED",
         "RUN_FINISHED",
     ]
-    assert [event["payload"]["to"] for event in events if event["type"] == "STATE_CHANGED"] == [
-        "PLANNING",
-        "COMPLETED",
-    ]
+    assert transitions(store, result.run_id) == ["PLANNING", "COMPLETED"]
+    snapshot = store.load_latest_snapshot(result.run_id)
+    assert snapshot["state"] == "COMPLETED"
+    assert snapshot["tool_calls"] == 0
+    assert [message["role"] for message in snapshot["messages"]] == ["user"]
 
 
 @pytest.mark.asyncio
@@ -249,20 +445,22 @@ async def test_max_steps_fails_with_stable_error(store: SQLiteStateStore) -> Non
         LLMResponse(tool_calls=[tool_call(f"c{i}", i=i)], usage={"total_tokens": 5})
         for i in range(3)
     ]
-    tools = FakeTools()
-    runtime = make_runtime(store, ScriptedLLM(responses), tools)
+    runtime = make_runtime(store, ScriptedLLM(responses), FakeTools())
 
     result = await runtime.start({"goal": "never ends"}, RuntimeConfig(max_steps=2))
 
     assert result.status == RunState.FAILED
     assert result.error_code == "max_steps"
     assert result.tool_calls == 2
-    assert tools.calls == ["echo", "echo"]
     assert await runtime.status(result.run_id) == RunState.FAILED
     events = store.load_events(result.run_id)
+    assert len([event for event in events if event["type"] == "TOOL_RESULT"]) == 2
     assert events[-1]["type"] == "RUN_FINISHED"
     assert events[-1]["payload"] == {"status": "FAILED", "error_code": "max_steps"}
-    assert [event["payload"]["to"] for event in events if event["type"] == "STATE_CHANGED"][-1] == "FAILED"
+    assert transitions(store, result.run_id)[-1] == "FAILED"
+    snapshot = store.load_latest_snapshot(result.run_id)
+    assert snapshot["state"] == "FAILED"
+    assert snapshot["tool_calls"] == 2
 
 
 @pytest.mark.asyncio
@@ -285,7 +483,8 @@ async def test_tool_exception_fails_without_crashing(store: SQLiteStateStore) ->
     assert events[-1]["payload"]["status"] == "FAILED"
     assert events[-1]["payload"]["error_code"] == "tool_failed"
     assert not [event for event in events if event["type"] == "TOOL_RESULT"]
-    assert [event["payload"]["to"] for event in events if event["type"] == "STATE_CHANGED"][-1] == "FAILED"
+    assert transitions(store, result.run_id)[-1] == "FAILED"
+    assert store.load_latest_snapshot(result.run_id)["state"] == "FAILED"
 
 
 @pytest.mark.asyncio
@@ -301,14 +500,14 @@ async def test_unexpected_exception_maps_to_runtime_error(store: SQLiteStateStor
     assert result.status == RunState.FAILED
     assert result.error_code == "runtime_error"
     assert await runtime.status(result.run_id) == RunState.FAILED
+    assert store.load_events(result.run_id)[-1]["payload"]["error_code"] == "runtime_error"
 
 
 @pytest.mark.asyncio
 async def test_status_reads_persisted_run_from_new_runtime(
     store: SQLiteStateStore, tmp_path
 ) -> None:
-    llm = ScriptedLLM([LLMResponse(content="done")])
-    runtime = make_runtime(store, llm, FakeTools())
+    runtime = make_runtime(store, ScriptedLLM([LLMResponse(content="done")]), FakeTools())
     result = await runtime.start({"goal": "persist"}, run_id="run-persisted")
     assert result.run_id == "run-persisted"
     assert result.status == RunState.COMPLETED
@@ -324,56 +523,97 @@ async def test_status_reads_persisted_run_from_new_runtime(
 
 
 @pytest.mark.asyncio
+async def test_status_propagates_store_errors(store: SQLiteStateStore) -> None:
+    store.close()
+    runtime = make_runtime(store, ScriptedLLM([]), FakeTools())
+
+    with pytest.raises(sqlite3.ProgrammingError):
+        await runtime.status("missing")
+
+
+@pytest.mark.asyncio
+async def test_duplicate_start_with_existing_run_id_is_rejected(
+    store: SQLiteStateStore,
+) -> None:
+    runtime = make_runtime(store, ScriptedLLM([LLMResponse(content="done")]), FakeTools())
+    await runtime.start({"goal": "first"}, run_id="run-once")
+    before = store.load_events("run-once")
+
+    with pytest.raises(HarnessError) as exc_info:
+        await runtime.start({"goal": "second"}, run_id="run-once")
+
+    assert exc_info.value.code == "run_exists"
+    assert store.load_events("run-once") == before
+
+
+@pytest.mark.asyncio
+async def test_budget_check_tool_failure_fails_with_stable_code(
+    store: SQLiteStateStore,
+) -> None:
+    runtime = make_runtime(
+        store,
+        ScriptedLLM([LLMResponse(tool_calls=[tool_call("c0")])]),
+        FakeTools(),
+        budget=RecordingBudget(
+            fail_check_tool=HarnessError("budget_exceeded", "no budget")
+        ),
+    )
+
+    result = await runtime.start({"goal": "budget stops tool"})
+
+    assert result.status == RunState.FAILED
+    assert result.error_code == "budget_exceeded"
+    assert result.tool_calls == 0
+    events = store.load_events(result.run_id)
+    assert not [event for event in events if event["type"] == "TOOL_REQUEST"]
+    assert events[-1]["payload"]["error_code"] == "budget_exceeded"
+    assert transitions(store, result.run_id)[-1] == "FAILED"
+
+
+@pytest.mark.asyncio
 async def test_compactor_budget_and_checkpoint_seams(
-    store: SQLiteStateStore, tmp_path
+    store: SQLiteStateStore,
 ) -> None:
     responses = [
         LLMResponse(tool_calls=[tool_call("c0")], usage={"total_tokens": 5}),
         LLMResponse(content="done", usage={"total_tokens": 5}),
     ]
-    llm = ScriptedLLM(responses)
-    tools = FakeTools(specs=[ToolSpec(name="echo", side_effect=True)])
     workspace = FakeWorkspace()
-    budget = RecordingBudget()
-    compactor = RecordingCompactor()
     runtime = make_runtime(
         store,
-        llm,
-        tools,
+        ScriptedLLM(responses),
+        FakeTools(specs=[ToolSpec(name="echo", side_effect=True)]),
         workspace=workspace,
-        budget=budget,
-        compactor=compactor,
+        budget=RecordingBudget(),
+        compactor=RecordingCompactor(),
     )
 
     result = await runtime.start({"goal": "seams"})
 
     assert result.status == RunState.COMPLETED
-    assert compactor.calls == [
-        (result.run_id, 1),
-        (result.run_id, 3),
-    ]
-    assert len(budget.llm_checks) == 2
-    assert all(run_id == result.run_id and tokens > 0 for run_id, tokens in budget.llm_checks)
-    assert budget.llm_usage == [
-        (result.run_id, {"total_tokens": 5}),
-        (result.run_id, {"total_tokens": 5}),
-    ]
-    assert budget.tool_checks == [(result.run_id, "echo", {})]
-    assert workspace.checkpoints == ["c0"]
-    assert workspace.head == "checkpoint-c0"
-
     events = store.load_events(result.run_id)
     types = [event["type"] for event in events]
     assert "CONTEXT_COMPACTED" in types
     assert "CHECKPOINT_CREATED" in types
     assert types.index("CHECKPOINT_CREATED") < types.index("TOOL_REQUEST")
+    compact_events = [
+        event["payload"]
+        for event in events
+        if event["type"] == "CONTEXT_COMPACTED"
+    ]
+    assert compact_events
+    for payload in compact_events:
+        assert payload["tokens_before"] == 100
+        assert payload["tokens_after"] == 90
+        assert payload["dropped_span_ids"] == ["span-old"]
+        assert payload["summary_span_ids"] == ["span-summary"]
 
-    raw = sqlite3.connect(tmp_path / "state.db")
-    try:
-        commit = raw.execute(
-            "SELECT workspace_commit FROM run_snapshots WHERE run_id = ? ORDER BY seq DESC LIMIT 1",
-            (result.run_id,),
-        ).fetchone()[0]
-    finally:
-        raw.close()
-    assert commit == "checkpoint-c0"
+    snapshot = store.load_latest_snapshot(result.run_id)
+    assert snapshot["state"] == "COMPLETED"
+    assert snapshot["workspace_commit"] == "checkpoint-c0"
+    assert snapshot["tool_calls"] == 1
+    assert [message["role"] for message in snapshot["messages"]] == [
+        "user",
+        "assistant",
+        "tool",
+    ]

@@ -6,9 +6,10 @@
                                                        -> COMPLETED
 
 Every transition and every LLM/tool boundary call is appended to the
-``StateStore`` event stream.  Snapshots are written on each transition and
-every ``SNAPSHOT_EVERY`` events so crash recovery (Task 3) can replay a run
-without re-reading the complete event log.
+``StateStore`` event stream.  A snapshot is written on each transition and
+when ``SNAPSHOT_EVERY`` events have accumulated since the previous snapshot.
+Snapshots are only taken at settled boundaries: after the messages, tool-call
+count, token count and workspace HEAD for the triggering event are final.
 
 Optional seams (budget, compactor, tracer and workspace checkpoints) are
 duck-typed.  Phase 3 Tasks 5-8 can pass their implementations without this
@@ -17,9 +18,11 @@ module importing them.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
 
@@ -29,11 +32,46 @@ from .models import (
     RunResult,
     RunState,
     RuntimeConfig,
+    ToolContext,
     ToolResult,
 )
 from .state_store import StateStore
 
 _TERMINAL_STATES = frozenset({RunState.COMPLETED, RunState.FAILED})
+
+# Spec §8.1.1.  FAILED is reachable from every active state via cancel, and the
+# runtime uses it for terminal failures too.
+_LEGAL_TRANSITIONS: dict[RunState, frozenset[RunState]] = {
+    RunState.INIT: frozenset({RunState.PLANNING, RunState.FAILED}),
+    RunState.PLANNING: frozenset(
+        {
+            RunState.EXECUTING_TOOL,
+            RunState.WAITING_APPROVAL,
+            RunState.COMPLETED,
+            RunState.FAILED,
+        }
+    ),
+    RunState.EXECUTING_TOOL: frozenset(
+        {RunState.OBSERVING, RunState.INTERRUPTED, RunState.FAILED}
+    ),
+    RunState.OBSERVING: frozenset(
+        {RunState.PLANNING, RunState.COMPLETED, RunState.FAILED}
+    ),
+    RunState.INTERRUPTED: frozenset(
+        {
+            RunState.PLANNING,
+            RunState.EXECUTING_TOOL,
+            RunState.OBSERVING,
+            RunState.WAITING_APPROVAL,
+            RunState.FAILED,
+        }
+    ),
+    RunState.WAITING_APPROVAL: frozenset(
+        {RunState.PLANNING, RunState.EXECUTING_TOOL, RunState.FAILED}
+    ),
+    RunState.COMPLETED: frozenset(),
+    RunState.FAILED: frozenset(),
+}
 
 
 def _utc_now() -> datetime:
@@ -85,9 +123,10 @@ class HarnessRuntime:
 
     ``budget`` is expected to expose ``check_llm``, ``record_llm_usage`` and
     ``check_tool``.  ``compactor`` exposes ``compact(run_id, messages)``.
-    ``tools`` may be a plain ``ToolRegistryProtocol`` or an
-    ``IdempotentToolWrapper``; the wrapper is detected from its ``execute``
-    signature.
+    ``tracer`` exposes ``span(trace_id, type, name, **kwargs)`` returning an
+    async context manager.  ``tools`` may be a plain ``ToolRegistryProtocol``
+    or an ``IdempotentToolWrapper``; the wrapper is detected from its
+    ``execute`` signature.
     """
 
     SNAPSHOT_EVERY = 20
@@ -118,32 +157,27 @@ class HarnessRuntime:
     # -- public API --------------------------------------------------------
 
     async def status(self, run_id: str) -> RunState:
-        """Return the in-memory state, else the persisted projection."""
+        """Return the in-memory state, else the persisted projection.
+
+        Unknown runs read as ``INIT``.  Store failures are not converted into
+        ``INIT``: a broken store is an operational error and must surface.
+        """
         current = self._statuses.get(run_id)
         if current is not None:
             return current
 
-        try:
-            events = self.store.load_events(run_id)
-        except Exception:
-            return RunState.INIT
+        events = await self._call(self.store.load_events, run_id)
         persisted = self._status_from_events(events)
         if persisted is not None:
             return persisted
 
-        try:
-            snapshot = self.store.load_latest_snapshot(run_id)
-        except Exception:
-            snapshot = None
+        snapshot = await self._call(self.store.load_latest_snapshot, run_id)
         if isinstance(snapshot, dict):
             persisted = _coerce_state(snapshot.get("state") or snapshot.get("status"))
             if persisted is not None:
                 return persisted
 
-        try:
-            runs = self.store.list_runs()
-        except Exception:
-            runs = []
+        runs = await self._call(self.store.list_runs)
         for row in runs:
             if row.get("run_id") == run_id:
                 persisted = _coerce_state(row.get("status"))
@@ -160,7 +194,11 @@ class HarnessRuntime:
     ) -> RunResult:
         """Execute one task through the five-step loop and persist every step."""
         cfg = config or RuntimeConfig()
-        run_id = run_id or str(uuid.uuid4())
+        if run_id is None:
+            run_id = str(uuid.uuid4())
+        elif await self._run_exists(run_id):
+            raise HarnessError("run_exists", f"run already exists: {run_id}")
+
         trace_id = uuid.uuid4().hex
         started = _utc_now()
         task_payload = task if isinstance(task, dict) else {"goal": str(task)}
@@ -173,13 +211,18 @@ class HarnessRuntime:
             "config": cfg.model_dump(mode="json"),
             "task": task_payload,
             "step": 0,
+            "workspace_id": self._resolve_workspace_id(task_payload, cfg, run_id),
             "workspace_commit": None,
+            "used_step_ids": set(),
+            "last_seq": 0,
+            "events_since_snapshot": 0,
+            "finished": False,
         }
         self._runs[run_id] = run
         self._statuses[run_id] = RunState.INIT
 
         try:
-            seq = self._append(
+            await self._append(
                 run_id,
                 "RUN_CREATED",
                 {
@@ -188,8 +231,8 @@ class HarnessRuntime:
                     "status": RunState.INIT.value,
                 },
             )
-            self._save_snapshot(run_id, seq)
-            self._transition(run_id, RunState.PLANNING)
+            await self._save_snapshot(run_id)
+            await self._transition(run_id, RunState.PLANNING)
 
             tool_specs = await self._load_tool_specs()
             for step_index in range(cfg.max_steps):
@@ -199,29 +242,31 @@ class HarnessRuntime:
                 await self._check_llm(run_id, messages)
 
                 llm_step_id = f"{run_id}:plan-{step_index}"
-                self._append(
+                await self._append(
                     run_id,
                     "LLM_REQUEST",
                     {"step_id": llm_step_id, "message_count": len(messages)},
                 )
-                response = await self.llm.complete(
-                    messages,
-                    tool_specs,
-                    run_id=run_id,
-                    step_id=llm_step_id,
-                )
+                await self._maybe_snapshot(run_id)
+                async with self._span(
+                    trace_id, "llm", llm_step_id, run_id=run_id
+                ):
+                    response = await self._call(
+                        self.llm.complete,
+                        messages,
+                        tool_specs,
+                        run_id=run_id,
+                        step_id=llm_step_id,
+                    )
                 await self._record_llm_response(run_id, run, llm_step_id, response)
 
                 if not response.tool_calls:
                     output = response.content
-                    self._transition(run_id, RunState.COMPLETED)
-                    self._append(
+                    await self._transition(run_id, RunState.COMPLETED)
+                    await self._finish(
                         run_id,
-                        "RUN_FINISHED",
-                        {
-                            "status": RunState.COMPLETED.value,
-                            "final_output": output,
-                        },
+                        RunState.COMPLETED,
+                        final_output=output,
                     )
                     return self._result(
                         run_id,
@@ -250,53 +295,66 @@ class HarnessRuntime:
                     }
                 )
 
-                for call in calls:
-                    step_id = call["id"]
-                    self._transition(run_id, RunState.EXECUTING_TOOL)
+                for index, call in enumerate(calls):
+                    if index > 0:
+                        # OBSERVING -> PLANNING -> EXECUTING_TOOL is the legal
+                        # path for a second call in the same LLM response.
+                        await self._transition(run_id, RunState.PLANNING)
+                    await self._transition(run_id, RunState.EXECUTING_TOOL)
                     await self._check_tool(run_id, call)
                     await self._checkpoint_if_needed(
                         run_id, run, call, tool_specs
                     )
-                    self._append(
+                    await self._append(
                         run_id,
                         "TOOL_REQUEST",
                         {
-                            "step_id": step_id,
+                            "step_id": call["id"],
                             "name": call["name"],
                             "arguments": call["arguments"],
                         },
                     )
-                    result = await self._execute_tool(
-                        run_id, trace_id, call, tool_specs
-                    )
+                    await self._maybe_snapshot(run_id)
+                    async with self._span(
+                        trace_id,
+                        "tool",
+                        call["name"],
+                        run_id=run_id,
+                        step_id=call["id"],
+                    ):
+                        result = await self._execute_tool(
+                            run_id, trace_id, call, tool_specs
+                        )
                     run["tool_calls"] += 1
-                    self._append(
+                    run["messages"].append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call["id"],
+                            "content": self._tool_content(result),
+                        }
+                    )
+                    await self._append(
                         run_id,
                         "TOOL_RESULT",
                         {
-                            "step_id": step_id,
+                            "step_id": call["id"],
                             "name": call["name"],
                             "ok": bool(_get(result, "ok", False)),
                             "result": _get(result, "data"),
                             "error_code": _get(result, "error_code"),
                         },
                     )
-                    run["messages"].append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": step_id,
-                            "content": self._tool_content(result),
-                        }
-                    )
-                    self._transition(run_id, RunState.OBSERVING)
+                    await self._maybe_snapshot(run_id)
+                    await self._transition(run_id, RunState.OBSERVING)
 
-                self._transition(run_id, RunState.PLANNING)
+                if calls:
+                    await self._transition(run_id, RunState.PLANNING)
 
-            self._transition(run_id, RunState.FAILED)
-            self._append(
+            await self._transition(run_id, RunState.FAILED)
+            await self._finish(
                 run_id,
-                "RUN_FINISHED",
-                {"status": RunState.FAILED.value, "error_code": "max_steps"},
+                RunState.FAILED,
+                error_code="max_steps",
             )
             return self._result(
                 run_id,
@@ -306,31 +364,55 @@ class HarnessRuntime:
                 error_code="max_steps",
             )
         except Exception as exc:  # keep the run result machine-readable
-            return self._fail(run_id, trace_id, started, exc)
+            return await self._fail(run_id, trace_id, started, exc)
 
     # -- events and snapshots ---------------------------------------------
 
-    def _append(self, run_id: str, event_type: str, payload: dict) -> int:
-        seq = self.store.append_event(run_id, event_type, _json_safe(payload))
-        if self.SNAPSHOT_EVERY > 0 and seq % self.SNAPSHOT_EVERY == 0:
-            self._save_snapshot(run_id, seq)
-        return seq
+    async def _append(self, run_id: str, event_type: str, payload: dict) -> int:
+        seq = await self._call(
+            self.store.append_event,
+            run_id,
+            event_type,
+            _json_safe(payload),
+        )
+        run = self._runs.get(run_id)
+        if run is not None:
+            run["last_seq"] = int(seq)
+            run["events_since_snapshot"] += 1
+        return int(seq)
 
-    def _transition(self, run_id: str, target: RunState) -> None:
-        run = self._runs[run_id]
-        if run["status"] == target:
+    async def _maybe_snapshot(self, run_id: str) -> None:
+        run = self._runs.get(run_id)
+        if run is None:
             return
+        if (
+            self.SNAPSHOT_EVERY > 0
+            and run["events_since_snapshot"] >= self.SNAPSHOT_EVERY
+        ):
+            await self._save_snapshot(run_id)
+
+    async def _transition(self, run_id: str, target: RunState) -> None:
+        run = self._runs[run_id]
         previous = run["status"]
+        if previous == target:
+            return
+        allowed = _LEGAL_TRANSITIONS.get(previous, frozenset())
+        if target not in allowed:
+            raise HarnessError(
+                "illegal_state_transition",
+                f"illegal transition {previous.value} -> {target.value}",
+                detail={"from": previous.value, "to": target.value},
+            )
         run["status"] = target
         self._statuses[run_id] = target
-        seq = self._append(
+        await self._append(
             run_id,
             "STATE_CHANGED",
             {"from": previous.value, "to": target.value},
         )
-        self._save_snapshot(run_id, seq)
+        await self._save_snapshot(run_id)
 
-    def _save_snapshot(self, run_id: str, seq: int) -> None:
+    async def _save_snapshot(self, run_id: str) -> None:
         run = self._runs.get(run_id)
         if run is None:
             return
@@ -339,10 +421,13 @@ class HarnessRuntime:
         head = getattr(self.workspace, "current_head", None)
         if callable(head):
             try:
-                value = head()
+                value = await self._call(head)
                 if isinstance(value, str) and value:
                     commit = value
+                    run["workspace_commit"] = commit
             except Exception:
+                # HEAD is useful recovery metadata, not a reason to abort the
+                # run loop.
                 pass
         state = {
             "run_id": run_id,
@@ -354,8 +439,30 @@ class HarnessRuntime:
             "config": run["config"],
             "task": run["task"],
             "step": run["step"],
+            "workspace_id": run["workspace_id"],
+            "workspace_commit": commit,
+            "step_ids": sorted(run["used_step_ids"]),
         }
-        self.store.save_snapshot(run_id, seq, _json_safe(state), commit)
+        await self._call(
+            self.store.save_snapshot,
+            run_id,
+            int(run.get("last_seq", 0)),
+            _json_safe(state),
+            commit,
+        )
+        run["events_since_snapshot"] = 0
+
+    async def _finish(self, run_id: str, status: RunState, **payload: Any) -> None:
+        run = self._runs[run_id]
+        if run.get("finished"):
+            return
+        await self._append(
+            run_id,
+            "RUN_FINISHED",
+            {"status": status.value, **payload},
+        )
+        run["finished"] = True
+        await self._maybe_snapshot(run_id)
 
     @staticmethod
     def _status_from_events(events: list[dict]) -> RunState | None:
@@ -386,9 +493,7 @@ class HarnessRuntime:
         if not callable(lister):
             return []
         try:
-            value = lister()
-            if inspect.isawaitable(value):
-                value = await value
+            value = await self._call(lister)
             return list(value or [])
         except HarnessError:
             raise
@@ -398,37 +503,43 @@ class HarnessRuntime:
     async def _compact_context(self, run_id: str, messages: list[dict]) -> None:
         if self.compactor is None:
             return
-        value = self.compactor.compact(run_id, messages)
-        if inspect.isawaitable(value):
-            value = await value
+        value = await self._call(self.compactor.compact, run_id, messages)
         compacted = _get(value, "messages")
         if compacted is None and isinstance(value, list):
             compacted = value
         if compacted is not None:
             messages[:] = list(compacted)
-        self._append(
+        await self._append(
             run_id,
             "CONTEXT_COMPACTED",
             {
                 "tokens_before": _get(value, "tokens_before"),
                 "tokens_after": _get(value, "tokens_after"),
+                "dropped_span_ids": _get(value, "dropped_span_ids") or [],
+                "summary_span_ids": _get(value, "summary_span_ids") or [],
                 "message_count": len(messages),
             },
         )
+        await self._maybe_snapshot(run_id)
 
     async def _check_llm(self, run_id: str, messages: list[dict]) -> None:
         if self.budget is None:
             return
-        value = self.budget.check_llm(run_id, _estimate_tokens(messages))
-        if inspect.isawaitable(value):
-            await value
+        await self._call(
+            self.budget.check_llm,
+            run_id,
+            _estimate_tokens(messages),
+        )
 
     async def _check_tool(self, run_id: str, call: dict) -> None:
         if self.budget is None:
             return
-        value = self.budget.check_tool(run_id, call["name"], call["arguments"])
-        if inspect.isawaitable(value):
-            await value
+        await self._call(
+            self.budget.check_tool,
+            run_id,
+            call["name"],
+            call["arguments"],
+        )
 
     async def _checkpoint_if_needed(
         self,
@@ -445,13 +556,11 @@ class HarnessRuntime:
         creator = getattr(self.workspace, "create_checkpoint", None)
         if not callable(creator):
             return
-        value = creator(call["id"])
-        if inspect.isawaitable(value):
-            value = await value
+        value = await self._call(creator, call["id"])
         commit = _get(value, "commit_hash") or _get(value, "commit")
         if isinstance(commit, str) and commit:
             run["workspace_commit"] = commit
-        self._append(
+        await self._append(
             run_id,
             "CHECKPOINT_CREATED",
             {
@@ -460,6 +569,7 @@ class HarnessRuntime:
                 "workspace_commit": commit,
             },
         )
+        await self._maybe_snapshot(run_id)
 
     async def _execute_tool(
         self,
@@ -471,6 +581,12 @@ class HarnessRuntime:
         executor = getattr(self.tools, "execute", None)
         if not callable(executor):
             raise HarnessError("tool_executor_missing", "tools.execute is missing")
+        ctx = ToolContext(
+            run_id=run_id,
+            step_id=call["id"],
+            workspace_id=self._runs[run_id]["workspace_id"],
+            trace_id=trace_id,
+        )
         try:
             parameters = inspect.signature(executor).parameters
         except (TypeError, ValueError):
@@ -478,20 +594,22 @@ class HarnessRuntime:
         if "tool_name" in parameters:
             # IdempotentToolWrapper seam (Task 5); no import required here.
             spec = self._find_spec(tool_specs, call["name"])
-            idempotent = bool(_get(spec, "idempotent", False))
-            value = executor(
-                run_id=run_id,
-                step_id=call["id"],
-                tool_name=call["name"],
-                args=call["arguments"],
-                idempotent=idempotent,
-            )
-        else:
-            ctx = {"run_id": run_id, "step_id": call["id"], "trace_id": trace_id}
-            value = executor(call["name"], call["arguments"], ctx)
-        if inspect.isawaitable(value):
-            value = await value
-        return value
+            kwargs: dict[str, Any] = {
+                "run_id": run_id,
+                "step_id": call["id"],
+                "tool_name": call["name"],
+                "args": call["arguments"],
+                "idempotent": bool(_get(spec, "idempotent", False)),
+            }
+            if "ctx" in parameters:
+                kwargs["ctx"] = ctx
+            return await self._call(executor, **kwargs)
+        return await self._call(
+            executor,
+            call["name"],
+            call["arguments"],
+            ctx,
+        )
 
     # -- helpers -----------------------------------------------------------
 
@@ -519,7 +637,7 @@ class HarnessRuntime:
                         "arguments": call.get("arguments"),
                     }
                 )
-        self._append(
+        await self._append(
             run_id,
             "LLM_RESPONSE",
             {
@@ -530,10 +648,32 @@ class HarnessRuntime:
                 "model": response.model,
             },
         )
+        await self._maybe_snapshot(run_id)
         if self.budget is not None:
-            value = self.budget.record_llm_usage(run_id, usage)
-            if inspect.isawaitable(value):
-                await value
+            await self._call(self.budget.record_llm_usage, run_id, usage)
+
+    async def _run_exists(self, run_id: str) -> bool:
+        if run_id in self._runs:
+            return True
+        events = await self._call(self.store.load_events, run_id)
+        if events:
+            return True
+        runs = await self._call(self.store.list_runs)
+        return any(row.get("run_id") == run_id for row in runs)
+
+    @staticmethod
+    def _resolve_workspace_id(
+        task_payload: dict, config: RuntimeConfig, run_id: str
+    ) -> str:
+        workspace_id = task_payload.get("workspace_id")
+        workspace = task_payload.get("workspace")
+        if not workspace_id and isinstance(workspace, dict):
+            workspace_id = workspace.get("id") or workspace.get("workspace_id")
+        if not workspace_id:
+            workspace_id = getattr(config, "workspace_id", None)
+        if not workspace_id and isinstance(config, dict):
+            workspace_id = config.get("workspace_id")
+        return str(workspace_id or run_id)
 
     @staticmethod
     def _find_spec(tool_specs: list[Any], name: str) -> Any:
@@ -549,6 +689,7 @@ class HarnessRuntime:
     ) -> list[dict]:
         calls: list[dict] = []
         base = int(run.get("tool_calls", 0))
+        used: set[str] = run.setdefault("used_step_ids", set())
         for index, call in enumerate(tool_calls):
             if not isinstance(call, dict):
                 raise HarnessError("invalid_tool_call", "tool call is not an object")
@@ -567,10 +708,16 @@ class HarnessRuntime:
                 raise HarnessError(
                     "invalid_tool_arguments", "tool arguments must be an object"
                 )
-            call_id = call.get("id")
-            if not isinstance(call_id, str) or not call_id:
-                call_id = f"{run_id}:{base + index + 1}"
-            calls.append({"id": call_id, "name": name, "arguments": args})
+            candidate = call.get("id")
+            if not isinstance(candidate, str) or not candidate:
+                candidate = f"{run_id}:{base + index + 1}"
+            step_id = candidate
+            suffix = 1
+            while step_id in used:
+                step_id = f"{candidate}#{suffix}"
+                suffix += 1
+            used.add(step_id)
+            calls.append({"id": step_id, "name": name, "arguments": args})
         return calls
 
     @staticmethod
@@ -585,6 +732,26 @@ class HarnessRuntime:
             return _canonical_json(error)
         error_code = _get(result, "error_code")
         return "" if error_code is None else str(error_code)
+
+    async def _call(self, fn, *args, **kwargs):
+        """Await async seams; run sync seams in a worker thread."""
+        if inspect.iscoroutinefunction(fn):
+            return await fn(*args, **kwargs)
+        value = await asyncio.to_thread(fn, *args, **kwargs)
+        if inspect.isawaitable(value):
+            return await value
+        return value
+
+    @asynccontextmanager
+    async def _span(self, trace_id: str, span_type: str, name: str, **attributes):
+        if self.tracer is None:
+            yield None
+            return
+        manager = self.tracer.span(trace_id, span_type, name, **attributes)
+        if inspect.isawaitable(manager):
+            manager = await manager
+        async with manager as handle:
+            yield handle
 
     def _result(
         self,
@@ -609,7 +776,7 @@ class HarnessRuntime:
             finished_at=_utc_now(),
         )
 
-    def _fail(
+    async def _fail(
         self,
         run_id: str,
         trace_id: str,
@@ -620,18 +787,23 @@ class HarnessRuntime:
         if not isinstance(code, str) or not code:
             code = "runtime_error"
         run = self._runs.get(run_id)
+        if run is not None and run["status"] in _TERMINAL_STATES:
+            # Never append a second RUN_FINISHED after a terminal state.
+            return self._result(
+                run_id,
+                trace_id,
+                run["status"],
+                started,
+                error_code=None if run["status"] == RunState.COMPLETED else code,
+            )
         if run is not None:
             try:
-                if run["status"] not in _TERMINAL_STATES:
-                    self._transition(run_id, RunState.FAILED)
-                self._append(
+                await self._transition(run_id, RunState.FAILED)
+                await self._finish(
                     run_id,
-                    "RUN_FINISHED",
-                    {
-                        "status": RunState.FAILED.value,
-                        "error_code": code,
-                        "error_type": type(exc).__name__,
-                    },
+                    RunState.FAILED,
+                    error_code=code,
+                    error_type=type(exc).__name__,
                 )
             except Exception:
                 # A failing store must not turn a runtime error into a crash.

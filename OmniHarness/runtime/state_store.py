@@ -278,7 +278,8 @@ class SQLiteStateStore:
         with self._lock:
             row = self._conn.execute(
                 """
-                SELECT state_json FROM run_snapshots
+                SELECT seq, state_json, workspace_commit
+                FROM run_snapshots
                 WHERE run_id = ?
                 ORDER BY seq DESC
                 LIMIT 1
@@ -287,7 +288,12 @@ class SQLiteStateStore:
             ).fetchone()
         if row is None:
             return None
-        return json.loads(row["state_json"])
+        state = json.loads(row["state_json"])
+        # Expose replay coordinates instead of keeping them only in side
+        # columns, so callers can restore the snapshot and replay after it.
+        state["snapshot_seq"] = int(row["seq"])
+        state["workspace_commit"] = row["workspace_commit"]
+        return state
 
     # -- idempotency -------------------------------------------------------
 

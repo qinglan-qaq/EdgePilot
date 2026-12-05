@@ -179,12 +179,22 @@ def test_snapshot_round_trip_returns_latest_by_seq(store: SQLiteStateStore) -> N
     store.save_snapshot("run-snap", 8, {"state": "COMPLETED", "step": 8}, None)
     store.save_snapshot("run-snap", 5, {"state": "PLANNING", "step": 5}, "commit-5")
 
-    assert store.load_latest_snapshot("run-snap") == {"state": "COMPLETED", "step": 8}
+    assert store.load_latest_snapshot("run-snap") == {
+        "state": "COMPLETED",
+        "step": 8,
+        "snapshot_seq": 8,
+        "workspace_commit": None,
+    }
 
     # Re-saving the newest seq replaces that snapshot without changing which
     # seq is latest.
     store.save_snapshot("run-snap", 8, {"state": "OBSERVING", "step": 88}, "commit-88")
-    assert store.load_latest_snapshot("run-snap") == {"state": "OBSERVING", "step": 88}
+    assert store.load_latest_snapshot("run-snap") == {
+        "state": "OBSERVING",
+        "step": 88,
+        "snapshot_seq": 8,
+        "workspace_commit": "commit-88",
+    }
 
     assert store.load_latest_snapshot("other-run") is None
 
