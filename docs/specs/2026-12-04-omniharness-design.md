@@ -1474,7 +1474,8 @@ WAITING_APPROVAL → PLANNING | EXECUTING_TOOL | FAILED
 ```text
 RUN_CREATED, STATE_CHANGED, LLM_REQUEST, LLM_RESPONSE,
 TOOL_REQUEST, TOOL_RESULT, CHECKPOINT_CREATED,
-INTERRUPT_REQUESTED, INTERRUPT_APPLIED, INTERRUPT_REJECTED, PAUSE, RESUME, CANCEL,
+INTERRUPT_REQUESTED, INTERRUPT_APPLIED, INTERRUPT_REJECTED, REWIND,
+INSTRUCTION_APPENDED, PAUSE, RESUME, CANCEL,
 BUDGET_RESERVED, BUDGET_EXCEEDED, CONTEXT_COMPACTED, RUN_FINISHED
 ```
 
@@ -1538,6 +1539,7 @@ class StateStore(Protocol):
 实现：
 
 - `SQLiteStateStore`：默认，WAL 模式，`check_same_thread=False`，所有写操作在 `asyncio.to_thread` 中串行。
+- SQLite 是单写者模型：单连接 + 进程内 `RLock` 串行所有写；同一 DB 不允许跨进程/跨连接并发写，需要多实例时使用 `PostgresStateStore`。
 - `PostgresStateStore`：`asyncpg`，与 EdgePilot 共用实例；表名加 `harness_` 前缀避免冲突。
 
 ### 8.2 `HarnessRuntime`
@@ -1587,6 +1589,8 @@ class RuntimeConfig(BaseModel):
     approval_required: bool = False
     budget: dict | None = None
 ```
+
+`RunResult.finished_at` 只在终态（`COMPLETED`/`FAILED`）写入；`INTERRUPTED`、`WAITING_APPROVAL` 等挂起结果保持 `None`。
 
 执行循环：
 
@@ -1716,6 +1720,7 @@ class BudgetGuard:
 ```
 
 - LLM 前原子扣减 `reserve_tokens_per_llm`；响应后按实际 usage 校正，多退少补。
+- 预算为 opt-in：构造参数与 `RuntimeConfig.budget` 都为空时没有 `BudgetGuard`；显式启用时使用上述默认值（60k tokens / 300s / 50 次工具 / 3 次相似循环）。
 - 工具前 `+1`；超过 `max_tool_calls` 抛 `budget_exceeded`。
 - 墙钟从 `started_at` 起算；每次循环检查；超限抛 `budget_exceeded`。
 - Loop Guard：
