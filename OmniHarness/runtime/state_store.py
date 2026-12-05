@@ -236,6 +236,10 @@ class SQLiteStateStore:
             return RunState.INTERRUPTED.value
         if event_type == "BUDGET_EXCEEDED":
             return RunState.WAITING_APPROVAL.value
+        if event_type == "INTERRUPT_APPLIED" and payload.get("waiting_approval"):
+            # A low-confidence voice barge-in parks for human approval; the
+            # event itself is the authoritative status reason.
+            return RunState.WAITING_APPROVAL.value
         if event_type == "CANCEL":
             return RunState.FAILED.value
         if event_type == "RUN_FINISHED":

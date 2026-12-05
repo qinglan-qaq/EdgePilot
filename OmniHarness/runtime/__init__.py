@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from .barge_in import (
+    DuplexInterruptController,
+    InterruptMode,
+    InterruptRequest,
+)
 from .governance import (
     BudgetConfig,
     BudgetGuard,
@@ -27,8 +32,11 @@ __all__ = [
     "BudgetGuard",
     "CompactResult",
     "ContextCompactor",
+    "DuplexInterruptController",
     "HarnessError",
     "IdempotentToolWrapper",
+    "InterruptMode",
+    "InterruptRequest",
     "LLMResponse",
     "Message",
     "RunResult",
