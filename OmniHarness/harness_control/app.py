@@ -8,6 +8,7 @@ validation failures (422).
 from __future__ import annotations
 
 import hmac
+import logging
 import os
 from typing import Annotated, Any
 
@@ -19,8 +20,10 @@ from fastapi.responses import JSONResponse
 from runtime.barge_in import InterruptRequest
 from runtime.models import HarnessError
 
-from .models import CreateRunRequest, RunView
+from .models import CreateRunRequest, ResumeRequest, RunView
 from .service import HarnessControlService
+
+logger = logging.getLogger(__name__)
 
 _STATUS_BY_CODE = {
     "run_not_found": 404,
@@ -29,6 +32,7 @@ _STATUS_BY_CODE = {
     "conflict": 409,
     "interrupt_conflict": 409,
     "invalid_argument": 422,
+    "invalid_config": 422,
     "internal_error": 500,
 }
 
@@ -83,12 +87,13 @@ def create_app(
         ] = None,
     ) -> None:
         scheme, _, value = (authorization or "").partition(" ")
-        if (
-            scheme.lower() != "bearer"
-            or not value
-            or not expected_token
-            or not hmac.compare_digest(value, expected_token)
-        ):
+        try:
+            matched = bool(value) and hmac.compare_digest(
+                value.encode("utf-8"), expected_token.encode("utf-8")
+            )
+        except (UnicodeEncodeError, TypeError):
+            matched = False
+        if scheme.lower() != "bearer" or not matched:
             raise AuthError("invalid or missing bearer token")
 
     @application.exception_handler(AuthError)
@@ -113,6 +118,9 @@ def create_app(
         request: Request, exc: HarnessError
     ) -> JSONResponse:
         run_id = (exc.detail or {}).get("run_id")
+        if not isinstance(run_id, str):
+            path_run_id = request.path_params.get("run_id")
+            run_id = path_run_id if isinstance(path_run_id, str) else None
         trace_id = (
             service.trace_id_for(run_id) if isinstance(run_id, str) else None
         )
@@ -121,6 +129,22 @@ def create_app(
             exc.code,
             exc.message,
             detail=exc.detail,
+            trace_id=trace_id,
+        )
+
+    @application.exception_handler(Exception)
+    async def unhandled_error_handler(
+        request: Request, exc: Exception
+    ) -> JSONResponse:
+        logger.exception("unhandled control-plane error")
+        run_id = request.path_params.get("run_id")
+        trace_id = (
+            service.trace_id_for(run_id) if isinstance(run_id, str) else None
+        )
+        return _error(
+            500,
+            "internal_error",
+            "internal server error",
             trace_id=trace_id,
         )
 
@@ -166,8 +190,11 @@ def create_app(
         response_model=RunView,
         dependencies=[Depends(require_auth)],
     )
-    async def resume_run(run_id: str) -> RunView:
-        return await service.resume(run_id)
+    async def resume_run(
+        run_id: str, body: ResumeRequest | None = None
+    ) -> RunView:
+        human_input = body.human_input if body is not None else None
+        return await service.resume(run_id, human_input)
 
     @application.post(
         "/api/v1/runs/{run_id}/cancel",

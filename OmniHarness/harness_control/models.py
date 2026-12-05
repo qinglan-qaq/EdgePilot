@@ -38,4 +38,18 @@ class RunView(BaseModel):
     updated_at: datetime
 
 
-__all__ = ["WORKSPACE_ID_PATTERN", "CreateRunRequest", "RunView"]
+class ResumeRequest(BaseModel):
+    """Optional body of ``POST /api/v1/runs/{run_id}/resume``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    human_input: str | None = None
+
+
+__all__ = [
+    "WORKSPACE_ID_PATTERN",
+    "CreateRunRequest",
+    "ResumeRequest",
+    "RunView",
+]
+

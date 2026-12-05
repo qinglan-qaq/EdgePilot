@@ -15,11 +15,16 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Protocol
 
-from runtime.models import HarnessError, RunResult, RunState
+from pydantic import ValidationError
+
+from runtime.models import HarnessError, RunResult, RunState, RuntimeConfig
 
 from .models import CreateRunRequest, RunView
 
 logger = logging.getLogger(__name__)
+
+_TERMINAL_STATES = frozenset({RunState.COMPLETED, RunState.FAILED})
+_TRACE_CANCELLED = "CANCELLED"
 
 
 class TraceLifecycle(Protocol):
@@ -38,6 +43,11 @@ class _RunHandle:
     trace_id: str
     task: asyncio.Task[RunResult] | None = None
     result: RunResult | None = None
+    # Set once the run reaches (or is forced into) a terminal state.  ``_view``
+    # reports this instead of asking a runtime that may still answer INIT after
+    # the background task already failed or was cancelled.
+    terminal_state: RunState | None = None
+    trace_closed: bool = False
     updated_at: datetime = field(
         default_factory=lambda: datetime.now(timezone.utc)
     )
@@ -60,10 +70,14 @@ class HarnessControlService:
     async def create(self, request: CreateRunRequest) -> RunView:
         """Start one run in the background and return its initial view.
 
-        The runtime is built for ``request.workspace_id``; the trace is opened
-        before scheduling so the runtime receives its ``trace_id``.  The HTTP
-        request returns as soon as the task is scheduled.
+        ``request.config`` is validated into ``RuntimeConfig`` before any
+        runtime/trace side effect, so an invalid config is a 422 instead of a
+        background failure the caller cannot see.  The runtime is built for
+        ``request.workspace_id``; the trace is opened before scheduling so the
+        runtime receives its ``trace_id``.  The HTTP request returns as soon as
+        the task is scheduled.
         """
+        config = self._validate_config(request.config)
         run_id = uuid.uuid4().hex
         runtime = self.runtime_factory(request.workspace_id)
         if self.trace_lifecycle is not None:
@@ -80,8 +94,13 @@ class HarnessControlService:
             trace_id=trace_id,
         )
         self._handles[run_id] = handle
-        handle.task = asyncio.create_task(
-            self._execute(handle, request), name=f"harness-run-{run_id}"
+        task = asyncio.create_task(
+            self._execute(handle, request, config),
+            name=f"harness-run-{run_id}",
+        )
+        handle.task = task
+        task.add_done_callback(
+            lambda finished: self._on_task_done(handle, finished)
         )
         return await self._view(handle)
 
@@ -102,7 +121,11 @@ class HarnessControlService:
         return await self._view(handle)
 
     async def list(self) -> list[RunView]:
-        return [await self._view(handle) for handle in self._handles.values()]
+        # Snapshot before awaiting: a concurrent ``create`` mutates the dict,
+        # which would otherwise raise "dictionary changed size during
+        # iteration" or silently include a half-registered run.
+        handles = list(self._handles.items())
+        return [await self._view(handle) for _, handle in handles]
 
     def trace_id_for(self, run_id: str) -> str | None:
         handle = self._handles.get(run_id)
@@ -135,36 +158,115 @@ class HarnessControlService:
 
     # -- internals --------------------------------------------------------
 
+    @staticmethod
+    def _validate_config(
+        config: dict[str, Any] | None,
+    ) -> RuntimeConfig | None:
+        if config is None:
+            return None
+        try:
+            return RuntimeConfig.model_validate(config)
+        except ValidationError as exc:
+            errors = [
+                {
+                    "loc": list(error.get("loc", ())),
+                    "msg": error.get("msg", ""),
+                    "type": error.get("type", ""),
+                }
+                for error in exc.errors(
+                    include_url=False, include_context=False
+                )
+            ]
+            raise HarnessError(
+                "invalid_config",
+                "runtime config is invalid",
+                detail={"errors": errors},
+            ) from exc
+
     async def _execute(
-        self, handle: _RunHandle, request: CreateRunRequest
+        self,
+        handle: _RunHandle,
+        request: CreateRunRequest,
+        config: RuntimeConfig | None,
     ) -> RunResult:
-        terminal = RunState.FAILED
+        close_status: str | None = None
         try:
             result = await handle.runtime.start(
                 request.task,
-                request.config,
+                config,
                 run_id=handle.run_id,
                 trace_id=handle.trace_id,
             )
             handle.result = result
-            terminal = result.status
+            if result.status in _TERMINAL_STATES:
+                handle.terminal_state = result.status
+                close_status = result.status.value
+            # Paused / waiting-for-approval results are not terminal: the trace
+            # stays open so a later resume can keep writing to it.
             return result
+        except asyncio.CancelledError:
+            handle.terminal_state = RunState.FAILED
+            close_status = _TRACE_CANCELLED
+            raise
+        except Exception:
+            handle.terminal_state = RunState.FAILED
+            close_status = RunState.FAILED.value
+            raise
         finally:
-            # A cancelled/errored background run is terminal FAILED even when
-            # the runtime did not get far enough to return a result.
             handle.updated_at = datetime.now(timezone.utc)
-            await self._close_trace(handle.trace_id, terminal)
+            if close_status is not None and not handle.trace_closed:
+                handle.trace_closed = True
+                await self._close_trace(handle.trace_id, close_status)
 
-    async def _close_trace(self, trace_id: str, status: RunState) -> None:
+    def _on_task_done(
+        self, handle: _RunHandle, task: asyncio.Task[RunResult]
+    ) -> None:
+        """Record terminal state and consume a dead task's exception.
+
+        ``await service.wait(run_id)`` still re-raises; reading
+        ``task.exception()`` here only prevents asyncio's "exception was never
+        retrieved" leak when nobody awaits the run.
+        """
+        handle.updated_at = datetime.now(timezone.utc)
+        if task.cancelled():
+            handle.terminal_state = RunState.FAILED
+            if not handle.trace_closed:
+                # Cancelled before the coroutine ever started: ``_execute``'s
+                # finally never ran, so close the trace from the callback.
+                handle.trace_closed = True
+                asyncio.get_running_loop().create_task(
+                    self._close_trace(handle.trace_id, _TRACE_CANCELLED)
+                )
+            return
+
+        error = task.exception()
+        if error is not None:
+            handle.terminal_state = RunState.FAILED
+            logger.error(
+                "run %s background task failed: %s",
+                handle.run_id,
+                error,
+                exc_info=error,
+            )
+            return
+
+        result = task.result()
+        handle.result = result
+        if result.status in _TERMINAL_STATES:
+            handle.terminal_state = result.status
+
+    async def _close_trace(self, trace_id: str, status: str) -> None:
         if self.trace_lifecycle is None:
             return
         try:
-            await self.trace_lifecycle.close(trace_id, status.value)
+            await self.trace_lifecycle.close(trace_id, status)
         except Exception:  # noqa: BLE001 - trace failure must not fail the run
             logger.exception("failed to close trace %s", trace_id)
 
     async def _view(self, handle: _RunHandle) -> RunView:
-        status = await handle.runtime.status(handle.run_id)
+        status = handle.terminal_state
+        if status is None:
+            status = await handle.runtime.status(handle.run_id)
         handle.updated_at = datetime.now(timezone.utc)
         return RunView(
             run_id=handle.run_id,

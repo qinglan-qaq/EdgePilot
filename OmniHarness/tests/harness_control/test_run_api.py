@@ -17,7 +17,7 @@ from pydantic import ValidationError
 from harness_control.app import create_app
 from harness_control.models import CreateRunRequest
 from harness_control.service import HarnessControlService
-from runtime.models import RunResult, RunState
+from runtime.models import HarnessError, RunResult, RunState, RuntimeConfig
 
 AUTH = {"Authorization": "Bearer t"}
 BAD_AUTH = {"Authorization": "Bearer wrong"}
@@ -30,11 +30,15 @@ class FakeRuntime:
         self.started = asyncio.Event()
         self.release = asyncio.Event()
         self.calls: list[tuple] = []
+        self.configs: list[object] = []
         self.status_value: RunState | None = None
         self.status_queries: list[str] = []
+        self.status_gates: dict[str, asyncio.Event] = {}
+        self.status_entered = asyncio.Event()
 
     async def start(self, task, config=None, *, run_id=None, trace_id=None):
         self.calls.append(("start", run_id, trace_id))
+        self.configs.append(config)
         self.started.set()
         await self.release.wait()
         return RunResult(
@@ -46,6 +50,10 @@ class FakeRuntime:
 
     async def status(self, run_id):
         self.status_queries.append(run_id)
+        gate = self.status_gates.get(run_id)
+        if gate is not None:
+            self.status_entered.set()
+            await gate.wait()
         if self.status_value is not None:
             return self.status_value
         return RunState.COMPLETED if self.release.is_set() else RunState.INIT
@@ -86,6 +94,59 @@ class FakeTraceLifecycle:
             raise RuntimeError("trace store unavailable")
 
 
+class FailingRuntime(FakeRuntime):
+    """Background start fails before the runtime records any status."""
+
+    async def start(self, task, config=None, *, run_id=None, trace_id=None):
+        self.calls.append(("start", run_id, trace_id))
+        self.configs.append(config)
+        self.started.set()
+        raise RuntimeError("runtime start failed")
+
+
+class CancellingRuntime(FakeRuntime):
+    """Background start raises CancelledError (task cancelled mid-run)."""
+
+    async def start(self, task, config=None, *, run_id=None, trace_id=None):
+        self.calls.append(("start", run_id, trace_id))
+        self.configs.append(config)
+        self.started.set()
+        raise asyncio.CancelledError
+
+
+class PausedRuntime(FakeRuntime):
+    """Start returns a non-terminal (pause/approval) result."""
+
+    def __init__(self, paused_state: RunState) -> None:
+        super().__init__()
+        self.paused_state = paused_state
+
+    async def start(self, task, config=None, *, run_id=None, trace_id=None):
+        self.calls.append(("start", run_id, trace_id))
+        self.configs.append(config)
+        self.started.set()
+        await self.release.wait()
+        return RunResult(
+            run_id=run_id,
+            trace_id=trace_id or "trace-1",
+            status=self.paused_state,
+            started_at=datetime.now(timezone.utc),
+        )
+
+    async def status(self, run_id):
+        self.status_queries.append(run_id)
+        if self.release.is_set():
+            return self.paused_state
+        return RunState.INIT
+
+
+class TerminalPauseRuntime(FakeRuntime):
+    """Pause raises a HarnessError without a detail run_id."""
+
+    async def pause(self, run_id):
+        raise HarnessError("run_terminal", "cannot pause a terminal run")
+
+
 class Control:
     def __init__(
         self,
@@ -93,11 +154,13 @@ class Control:
         service: HarnessControlService,
         app,
         trace: FakeTraceLifecycle,
+        factory_calls: list[str],
     ) -> None:
         self.runtime = runtime
         self.service = service
         self.app = app
         self.trace = trace
+        self.factory_calls = factory_calls
 
     def client(self) -> httpx.AsyncClient:
         transport = httpx.ASGITransport(app=self.app)
@@ -111,14 +174,16 @@ class Control:
         *,
         workspace_id: str = "demo-ws",
         task: dict | None = None,
+        config: dict | None = None,
     ) -> dict:
+        body: dict = {
+            "task": task or {"goal": "demo"},
+            "workspace_id": workspace_id,
+        }
+        if config is not None:
+            body["config"] = config
         response = await client.post(
-            "/api/v1/runs",
-            headers=AUTH,
-            json={
-                "task": task or {"goal": "demo"},
-                "workspace_id": workspace_id,
-            },
+            "/api/v1/runs", headers=AUTH, json=body
         )
         assert response.status_code == 202, response.text
         return response.json()
@@ -133,9 +198,15 @@ class Control:
 def control() -> Control:
     runtime = FakeRuntime()
     trace = FakeTraceLifecycle()
-    service = HarnessControlService(lambda workspace_id: runtime, trace)
+    factory_calls: list[str] = []
+
+    def factory(workspace_id: str) -> FakeRuntime:
+        factory_calls.append(workspace_id)
+        return runtime
+
+    service = HarnessControlService(factory, trace)
     app = create_app(service, token="t")
-    return Control(runtime, service, app, trace)
+    return Control(runtime, service, app, trace, factory_calls)
 
 
 @pytest.mark.asyncio
@@ -390,3 +461,252 @@ async def test_create_request_model_forbids_extra_fields() -> None:
         CreateRunRequest(
             task={}, workspace_id="demo-ws", unexpected="nope"
         )
+
+
+def build(
+    runtime: FakeRuntime,
+    trace: FakeTraceLifecycle | None = None,
+    *,
+    raise_app_exceptions: bool = True,
+) -> tuple[HarnessControlService, FakeTraceLifecycle, httpx.AsyncClient]:
+    trace = trace if trace is not None else FakeTraceLifecycle()
+    service = HarnessControlService(lambda workspace_id: runtime, trace)
+    app = create_app(service, token="t")
+    transport = httpx.ASGITransport(
+        app=app, raise_app_exceptions=raise_app_exceptions
+    )
+    client = httpx.AsyncClient(
+        transport=transport, base_url="http://control"
+    )
+    return service, trace, client
+
+
+@pytest.mark.asyncio
+async def test_create_forwards_validated_runtime_config(
+    control: Control,
+) -> None:
+    async with control.client() as client:
+        created = await control.create_run(
+            client, config={"max_steps": 5}
+        )
+        run_id = created["run_id"]
+        await control.finish(run_id)
+
+    received = control.runtime.configs[0]
+    assert isinstance(received, RuntimeConfig)
+    assert received.max_steps == 5
+    assert ("start", run_id, "trace-1") in control.runtime.calls
+
+
+@pytest.mark.asyncio
+async def test_invalid_config_is_422_before_any_side_effect(
+    control: Control,
+) -> None:
+    async with control.client() as client:
+        response = await client.post(
+            "/api/v1/runs",
+            headers=AUTH,
+            json={
+                "task": {},
+                "workspace_id": "demo-ws",
+                "config": {"unknown_setting": True},
+            },
+        )
+
+    assert response.status_code == 422
+    body = response.json()
+    assert body["code"] == "invalid_config"
+    assert set(body) == {"code", "message", "detail", "trace_id"}
+    assert body["detail"]["errors"][0]["type"] == "extra_forbidden"
+    assert control.factory_calls == []
+    assert control.trace.started == []
+    assert control.runtime.calls == []
+
+
+@pytest.mark.asyncio
+async def test_background_start_failure_reports_failed() -> None:
+    runtime = FailingRuntime()
+    service, trace, client = build(runtime)
+    async with client:
+        created = await client.post(
+            "/api/v1/runs",
+            headers=AUTH,
+            json={"task": {}, "workspace_id": "demo-ws"},
+        )
+        assert created.status_code == 202
+        run_id = created.json()["run_id"]
+
+        await asyncio.wait_for(runtime.started.wait(), 1)
+        with pytest.raises(RuntimeError):
+            await asyncio.wait_for(service.wait(run_id), 1)
+
+        done = await client.get(f"/api/v1/runs/{run_id}", headers=AUTH)
+        assert done.status_code == 200
+        assert done.json()["status"] == RunState.FAILED.value
+
+    assert trace.closed == [("trace-1", RunState.FAILED.value)]
+
+
+@pytest.mark.asyncio
+async def test_background_cancellation_reports_failed_and_closes_trace() -> None:
+    runtime = CancellingRuntime()
+    service, trace, client = build(runtime)
+    async with client:
+        created = await client.post(
+            "/api/v1/runs",
+            headers=AUTH,
+            json={"task": {}, "workspace_id": "demo-ws"},
+        )
+        assert created.status_code == 202
+        run_id = created.json()["run_id"]
+
+        await asyncio.wait_for(runtime.started.wait(), 1)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(service.wait(run_id), 1)
+
+        done = await client.get(f"/api/v1/runs/{run_id}", headers=AUTH)
+        assert done.status_code == 200
+        assert done.json()["status"] == RunState.FAILED.value
+
+    assert trace.closed == [("trace-1", "CANCELLED")]
+
+
+@pytest.mark.parametrize(
+    "paused_state",
+    [RunState.INTERRUPTED, RunState.WAITING_APPROVAL],
+)
+@pytest.mark.asyncio
+async def test_non_terminal_result_keeps_trace_open(
+    paused_state: RunState,
+) -> None:
+    runtime = PausedRuntime(paused_state)
+    service, trace, client = build(runtime)
+    async with client:
+        created = await client.post(
+            "/api/v1/runs",
+            headers=AUTH,
+            json={"task": {}, "workspace_id": "demo-ws"},
+        )
+        assert created.status_code == 202
+        run_id = created.json()["run_id"]
+
+        runtime.release.set()
+        await asyncio.wait_for(runtime.started.wait(), 1)
+        result = await asyncio.wait_for(service.wait(run_id), 1)
+        assert result.status == paused_state
+
+        view = await client.get(f"/api/v1/runs/{run_id}", headers=AUTH)
+        assert view.json()["status"] == paused_state.value
+
+    assert trace.closed == []
+
+
+@pytest.mark.asyncio
+async def test_list_snapshots_handles_before_awaiting_status() -> None:
+    runtime = FakeRuntime()
+    service = HarnessControlService(lambda workspace_id: runtime, None)
+    first = await service.create(
+        CreateRunRequest(task={}, workspace_id="demo-ws")
+    )
+
+    gate = asyncio.Event()
+    runtime.status_gates[first.run_id] = gate
+    listing = asyncio.create_task(service.list())
+    await asyncio.wait_for(runtime.status_entered.wait(), 1)
+
+    second = await service.create(
+        CreateRunRequest(task={}, workspace_id="demo-ws")
+    )
+    gate.set()
+    views = await asyncio.wait_for(listing, 1)
+    assert [view.run_id for view in views] == [first.run_id]
+
+    runtime.release.set()
+    await asyncio.wait_for(runtime.started.wait(), 1)
+    await asyncio.wait_for(service.wait(first.run_id), 1)
+    await asyncio.wait_for(service.wait(second.run_id), 1)
+
+
+@pytest.mark.asyncio
+async def test_resume_forwards_human_input_strictly(control: Control) -> None:
+    async with control.client() as client:
+        run_id = (await control.create_run(client))["run_id"]
+
+        resumed = await client.post(
+            f"/api/v1/runs/{run_id}/resume",
+            headers=AUTH,
+            json={"human_input": "please continue"},
+        )
+        extra = await client.post(
+            f"/api/v1/runs/{run_id}/resume",
+            headers=AUTH,
+            json={"human_input": "x", "extra": 1},
+        )
+        assert resumed.status_code == 200
+        assert extra.status_code == 422
+        assert extra.json()["code"] == "invalid_argument"
+
+        await control.finish(run_id)
+
+    assert ("resume", run_id, "please continue") in control.runtime.calls
+
+
+@pytest.mark.asyncio
+async def test_non_ascii_bearer_token_is_rejected(control: Control) -> None:
+    async with control.client() as client:
+        response = await client.get(
+            "/api/v1/runs",
+            headers=[(b"authorization", b"Bearer caf\xe9")],
+        )
+    assert response.status_code == 401
+    assert response.json()["code"] == "unauthorized"
+
+
+@pytest.mark.asyncio
+async def test_error_envelope_carries_trace_id_for_known_run() -> None:
+    runtime = TerminalPauseRuntime()
+    service, _trace, client = build(runtime)
+    async with client:
+        created = await client.post(
+            "/api/v1/runs",
+            headers=AUTH,
+            json={"task": {}, "workspace_id": "demo-ws"},
+        )
+        run_id = created.json()["run_id"]
+
+        paused = await client.post(
+            f"/api/v1/runs/{run_id}/pause", headers=AUTH
+        )
+        assert paused.status_code == 409
+        body = paused.json()
+        assert body["code"] == "run_terminal"
+        assert body["trace_id"] == "trace-1"
+
+        runtime.release.set()
+        await asyncio.wait_for(runtime.started.wait(), 1)
+        await asyncio.wait_for(service.wait(run_id), 1)
+
+
+@pytest.mark.asyncio
+async def test_unhandled_create_error_returns_internal_error_envelope() -> None:
+    def broken_factory(workspace_id: str):
+        raise RuntimeError("factory unavailable")
+
+    service = HarnessControlService(broken_factory, FakeTraceLifecycle())
+    app = create_app(service, token="t")
+    transport = httpx.ASGITransport(
+        app=app, raise_app_exceptions=False
+    )
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://control"
+    ) as client:
+        response = await client.post(
+            "/api/v1/runs",
+            headers=AUTH,
+            json={"task": {}, "workspace_id": "demo-ws"},
+        )
+
+    assert response.status_code == 500
+    body = response.json()
+    assert body["code"] == "internal_error"
+    assert set(body) == {"code", "message", "detail", "trace_id"}
