@@ -43,12 +43,12 @@ P1–P5 已合并并推送，但复审发现 14 项 Critical，集中在：
 |---|---|
 | D1 | Mock 回放使用只读 `_ReadOnlyReplayWorkspace`，不触碰真实 `EngineWorkspace`；不新增 clone API |
 | D2 | `allowlist_proxy` 在 sandbox 创建时返回 `not_implemented`；P1-R2 降 PARTIAL |
-| D3 | `SANDBOX_LIVE` 前端隐藏、控制面返回 typed `not_implemented`；P4-R5/P5-R2 标 PARTIAL |
+| D3 | `SANDBOX_LIVE` 前端隐藏、控制面返回 typed `not_implemented`；P4-R5/P5-R1/P5-R2 标 PARTIAL |
 | D4 | Go `Transport.Send`/`OnMessage` 改为 context-aware；唯一额外接线是 `main.go:109` |
 | D5 | 崩溃中未完成 `TOOL_REQUEST` 进入 `WAITING_APPROVAL`/`interrupted_unknown`，禁止自动改 step_id 重发非幂等工具 |
-| D6 | `GET /runs` 只读本地投影，`limit` 默认 20、上限 100，不逐行请求控制面/commit |
+| D6 | `GET /api/v1/harness/runs` 列表只返回本地已存的最后已知 `workspace_commit`（允许为空），不查控制面；仅单条 `GET /api/v1/harness/runs/{id}` 现查控制面 RunView。`limit` 默认 20、上限 100 |
 | D7 | `files/batch` 不实现跨进程 per-path CAS；文档声明 exec 同路径 last-writer-wins |
-| D8 | 推送使用已验证的临时解析参数，不修改系统 hosts |
+| D8 | 网络解析参数放开发者本地 git config，不写死进 spec 或仓库脚本；不修改系统 hosts |
 
 ## 4. 分批实施
 
@@ -59,20 +59,24 @@ P1–P5 已合并并推送，但复审发现 14 项 Critical，集中在：
 #### 1.1 Mock 回放只读隔离
 
 - `OmniHarness/eval/replayer.py`
-  - 新增 `_ReadOnlyReplayWorkspace`：`current_head() -> initial_commit`；`create_checkpoint()` 返回 no-op；`rollback_to_step()`/`rollback_to()` 不执行写操作。
+  - 新增 `_ReadOnlyReplayWorkspace`：`current_head() -> initial_commit`；`create_checkpoint()` 返回 no-op；`rollback_to_step(step_id)` 不执行写操作。
   - `_replay_mock` 不再调用 `snapshotter_factory` 获取真实 workspace；使用只读适配器。
-  - 如显式 mock factory 返回 `mutates_workspace=True`，抛 `HarnessError("replay_workspace_not_isolated")`。
+  - 下游（runtime、replayer）不得读取真实 snapshotter 属性；只读适配器只暴露 `current_head/create_checkpoint/rollback_to_step/rollback_to/create_branch/has_checkpoint/init` 这些 no-op 协议方法。
+  - `rollback_to(target)` 在 Mock 模式仅允许 `target == manifest.initial_commit`；任何其他 target 直接抛 `HarnessError("replay_workspace_not_isolated")`，禁止静默吞掉。
+  - 如显式 mock factory 返回 `mutates_workspace=True`，同样抛 `HarnessError("replay_workspace_not_isolated")`。
 - `OmniHarness/harness_control/production.py`
   - Mock 路径不注入真实 snapshotter；Live 路径保持现状但由 Batch 4 禁用。
 
 **测试**：`tests/eval/test_replayer_mock.py::test_mock_replay_does_not_mutate_live_workspace`
 - 用真实临时 `WorkspaceSnapshotter` 建 HEAD，写入未提交文件；执行 Mock 回放；断言 HEAD 与文件字节不变。
+- 另断言 `_ReadOnlyReplayWorkspace.rollback_to("other-commit")` 抛 `replay_workspace_not_isolated`。
 
 #### 1.2 cwd 路径逃逸
 
 - `OmniHarness/workspace/sandbox.py::_validate_exec_cwd`
-  - 拒绝含 `..` 的路径段；
-  - `resolve()` 后使用 `Path.is_relative_to()` 校验 workspace root/worktree root；
+  - 先拒绝含 `..` 的路径段；
+  - root 与 raw_cwd 都调用 `resolve(strict=False)`（避免 macOS/Linux 临时目录别名误判）；
+  - 用 `Path.is_relative_to()` 校验 workspace root/worktree root；
   - 禁止字符串前缀匹配（防 ws1 匹配 ws10）。
 
 **测试**：`tests/workspace/test_sandbox.py::test_rejects_dotdot_and_prefix_sibling_cwd`
@@ -114,44 +118,66 @@ P1–P5 已合并并推送，但复审发现 14 项 Critical，集中在：
 #### 2.2 读失败/入站失败禁止删除
 
 - `BuildManifest`：区分 `os.IsNotExist` 与其他读错误；其他错误保留 last synced hash，不生成 tombstone。
-- 入站冲突改名后写入失败：恢复 backup，并加入 `blockedTombstones`；manifest 跳过。
+- 入站冲突改名后写入失败：恢复 backup，并把 `blockedTombstones[path]` 写入 bbolt（不允许只放内存）；manifest 跳过这些 path。
+- `blockedTombstones` 仅在恢复成功或人工确认后清除。
 
-**测试**：`TestReadErrorDoesNotDelete`、`TestInboundWriteFailureDoesNotDelete`
+**测试**：`TestReadErrorDoesNotDelete`、`TestInboundWriteFailureDoesNotDelete`、`TestBlockedTombstoneSurvivesRestart`
+- 入站写失败 → 关闭并重建 Loop → `BuildManifest`；断言重启后仍不向云端发 DELETE。
 
-#### 2.3 base 仅用已确认版本
+#### 2.3 base 仅用已确认版本 + 同路径待发合并
 
 - `sendPath` 删除 pending predecessor 启发，只用 `LastSyncedSHA256`。
+- 同一路径在本地队列只保留最新未发版本；发出前合并同路径待发事件，避免 H1 上传后 H2 仍带 `base=H0` 自撞冲突。
 - 永久冲突后 `DropEvent` 清理同 path 的旧 pending。
 
-**测试**：`TestPendingPredecessorNeverUsedAsBase`、`TestPermanentConflictDropsSupersededPending`
+**测试**：`TestPendingPredecessorNeverUsedAsBase`、`TestPermanentConflictDropsSupersededPending`、`TestSamePathPendingEventsMergeBeforeSend`
+- 同一路径连续 H1/H2：断言上传前只剩最新版本，且 H2 的 base 不是 H1。
 
 ### Batch 3：Runtime 可控性
 
 **提交**：`fix(runtime): cancellable child tasks and durable reservations`
 
-#### 3.1 cancel 取消 child
+#### 3.1 cancel 取消 child（防自锁顺序）
 
-- `runtime/engine.py::cancel` 在落终态前取消并 await 当前 child，再强杀沙箱进程组。
-- `_call_tracked` 外部取消路径也 await child。
+- `runtime/engine.py::cancel` 固定顺序：
+  1. 标记取消（`control.cancel=True`）；
+  2. 调用 `child.cancel()`；
+  3. **立即发送沙箱进程组强杀**；
+  4. 带短超时 `await child`；
+  5. 落终态（FAILED/RUN_FINISHED）。
+- 禁止“先 await child 再强杀”，避免 child 阻塞在 exec 上导致 cancel 自锁。
+- `_call_tracked` 外部取消路径也按“标记 → cancel → 杀 → 短超时 await”处理。
 
 **测试**：`tests/runtime/test_pause_resume_cancel.py::test_cancel_awaits_active_child_before_terminal`
+- child 阻塞在假沙箱 `exec_command` 上；
+- 断言 `cancel()` 在 1 秒内返回；
+- 断言进程组强杀发生在 `await child` 完成之前。
 
-#### 3.2 LLM 预留计数
+#### 3.2 LLM 预留计数（唯一 reservation_id）
 
-- `run["llm_reserved"]` 从 bool 改为计数；
-- `_check_llm` +1，`_record_llm_response` -1；`cancel_current_task` 在 LLM 时释放；`_release_pending_llm` 循环释放。
+- 弃用整数加减；每次 `_check_llm` 分配唯一 `reservation_id`，存入集合。
+- 释放按 `reservation_id` 从集合删除，禁止减到负数。
+- 打断先释放；延迟返回的 `_record_llm_response` 再释放同一 id 时必须幂等无副作用。
 - 复用 `BudgetGuard.release_llm` 与 reservations list，不改公共 API。
 
 **测试**：`tests/runtime/test_barge_in.py::test_five_llm_interrupts_do_not_leak_reservations`
+- 连续 5 次打断；断言 `reserved_tokens` 回到 0、集合为空。
+- 模拟延迟返回的 `_record_llm_response` 对已释放 id 再释放，断言不产生负数/额外扣除。
 
-#### 3.3 崩溃中未完成工具
+#### 3.3 崩溃中未完成工具 + WAITING_APPROVAL 出口
 
 - `_replay_state` 记录无 TOOL_RESULT 的 TOOL_REQUEST 到 `unresolved_tool_ids`；
 - 写 synthetic `TOOL_RESULT`（stale=true, error_code=interrupted_unknown）；
 - `_normalise_tool_calls` 对 unresolved id 标记 blocked，不改写 `#1`；
 - runtime 遇到 blocked 调用转 `WAITING_APPROVAL`，不执行工具。
+- 明确 `WAITING_APPROVAL` 的两条 resume 分支：
+  - **retry**：人工显式放行一次，只允许该 step_id 执行一次；
+  - **skip**：保留 `stale=true` 的 synthetic `TOOL_RESULT`，继续规划，不执行原工具。
 
 **测试**：`tests/runtime/test_crash_resume.py::test_crash_mid_tool_parks_unknown_instead_of_reissuing`
+- 崩溃 mid-tool → resume 停在 WAITING_APPROVAL，工具未执行；
+- 紧跟 `resume(skip)`，断言能走出 WAITING_APPROVAL，原工具执行计数仍为 0。
+- 另测 `resume(retry)` 只放行一次，第二次不得自动重试。
 
 #### 3.4 同路径语义声明
 
@@ -169,17 +195,20 @@ P1–P5 已合并并推送，但复审发现 14 项 Critical，集中在：
 - `workspace/sandbox.py`：`allowlist_proxy` 返回 `not_implemented`；默认 `network=none`。
 - P1-R2 改 PARTIAL。
 
-#### 4.2 Live 回放隐藏
+#### 4.2 Live 回放隐藏 + P5-R1 降级
 
 - `web/src/views/HarnessInspector.vue` 删除 Live option；
 - `harness_control/service.py::replay` 对 `SANDBOX_LIVE` 返回 typed `not_implemented`；
-- P4-R5/P5-R2/P5 Live 标 PARTIAL。
+- `register_harness_tools` 仍无生产调用者、默认 registry 不含 `harness.*`；P5-R1、P4-R5、P5-R2 一并标 PARTIAL，并写明缺口。
 
-#### 4.3 RunView 真实投影
+#### 4.3 RunView 真实投影（列表/详情口径分离）
 
 - `runtime/engine.py` 增加只读 `view(run_id)`，返回 `current_step_id`、`budget`、`workspace_commit`；
 - 在 LLM/tool 边界维护 `run["current_step_id"]`；
 - `harness_control/service.py::_view` 使用该投影。
+- 口径写死：
+  - `GET /api/v1/harness/runs` 列表只返回本地已存的最后已知 `workspace_commit`（允许为空），不查控制面；
+  - 仅 `GET /api/v1/harness/runs/{id}` 单条详情现查控制面 RunView。
 
 **测试**：`tests/harness_control/test_run_api.py::test_run_view_projects_step_budget_and_commit`
 
@@ -199,10 +228,11 @@ P1–P5 已合并并推送，但复审发现 14 项 Critical，集中在：
 
 #### 4.6 文档/矩阵对齐
 
-- P1-R2、P2-R3、P3-R1、P4-R5、P5-R2 标 PARTIAL，写明缺口；
+- P1-R2、P2-R3、P3-R1、P4-R5、P5-R1、P5-R2 标 PARTIAL，写明缺口；
 - 更新 P1–P5 计划勾选与实际命令；
 - 记录默认 `-m 'not docker'` 门禁范围；
 - §10.5 场景 4 改为旧进程身份断言。
+- 原始 E2E 日志继续 gitignore；新增脱敏后的 `summary.json` 纳入版本管理，记录场景名、耗时、校验断言、回放前后 HEAD。
 
 ## 5. 验证纪律
 
@@ -212,11 +242,9 @@ P1–P5 已合并并推送，但复审发现 14 项 Critical，集中在：
 2. 实现最小修复；
 3. 运行完整门禁（不只单测片段）；
 4. 输出 `git diff --stat`、关键 `file:line`、完整命令输出；
-5. 独立 commit，并立即推送该批次：
+5. 独立 commit，并立即推送该批次。网络解析参数由开发者本地 git config 提供，不在 spec 或仓库脚本中写死 IP：
    ```bash
-   git -c http.sslBackend=schannel \
-       -c http.curloptResolve=github.com:443:140.82.116.3 \
-       push origin fix/p1-p5-critical
+   git push origin fix/p1-p5-critical
    ```
 
 ### 门禁命令
@@ -243,6 +271,8 @@ cd web && npm test -- --run
 ```bash
 cd OmniHarness && pytest -q
 cd backend && HARNESS_ENABLED=false pytest -q
+cd backend && HARNESS_ENABLED=true pytest tests/integration/test_harness_tools.py tests/integration/test_harness_api.py -q
+cd OmniHarness && pytest -m docker tests/workspace/test_sandbox_docker.py -q
 cd web && npm test -- --run
 docker compose -f OmniHarness/tests/chaos/docker-compose.showcase.yml config -q
 ```
@@ -253,4 +283,5 @@ docker compose -f OmniHarness/tests/chaos/docker-compose.showcase.yml config -q
 - 每批新增失败复现测试在修复前 red、修复后 green。
 - 不新增前端页面/Tab/图表。
 - 未实现能力均标 PARTIAL，不出现新的 DONE 虚报。
+- 脱敏后的 `summary.json` 纳入版本管理（场景名、耗时、校验断言、回放前后 HEAD）；原始 E2E 日志继续 gitignore。
 - `main` 仍保留已知风险的 Critical 文档；修复分支合并前需再次 review。
