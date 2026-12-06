@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 
 import pytest
@@ -69,6 +70,34 @@ class FakeSnapshots:
         if self._rollback_fail:
             raise RuntimeError("rollback failure")
         return {"ok": True}
+
+
+class GatedSnapshots(FakeSnapshots):
+    """创建第 2 个 checkpoint 时点亮事件，供无 sleep 的并发断言使用。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.second_checkpoint = asyncio.Event()
+
+    async def create_checkpoint(self, step_id):
+        result = await super().create_checkpoint(step_id)
+        if len(self.created) >= 2:
+            self.second_checkpoint.set()
+        return result
+
+
+class BlockingSandbox(FakeSandbox):
+    """执行进入后阻塞，直到测试显式放行。"""
+
+    def __init__(self, entered: asyncio.Event, release: asyncio.Event) -> None:
+        super().__init__()
+        self._entered = entered
+        self._release = release
+
+    async def exec_command(self, cmd, timeout_sec, cwd=None, env=None):
+        self._entered.set()
+        await self._release.wait()
+        return await super().exec_command(cmd, timeout_sec, cwd=cwd, env=env)
 
 
 @pytest.fixture
@@ -198,6 +227,70 @@ async def test_retry_with_same_tool_call_id_reuses_checkpoint(ctx) -> None:
     assert snapshots.created == ["tool-1"]  # 只创建一次
     assert snapshots.rollbacks == ["tool-1"]  # 第一次失败回滚一次
     assert len(sandbox.commands) == 2
+
+
+@pytest.mark.asyncio
+async def test_gate_state_is_tenant_scoped() -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    sandbox = BlockingSandbox(entered, release)
+    snapshots = GatedSnapshots()
+    gate = HarnessToolGate(sandbox=sandbox, snapshots=snapshots)
+    tenant_a = uuid.UUID("11111111-1111-1111-1111-111111111111")
+    tenant_b = uuid.UUID("22222222-2222-2222-2222-222222222222")
+    ctx_a = ToolContext(
+        tenant_id=tenant_a, tool_call_id="tool-1", workspace_id="demo-ws"
+    )
+    ctx_b = ToolContext(
+        tenant_id=tenant_b, tool_call_id="tool-1", workspace_id="demo-ws"
+    )
+
+    task_a = asyncio.create_task(
+        gate.execute("harness.exec", {"cmd": "echo hi"}, ctx_a)
+    )
+    task_b: asyncio.Task | None = None
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        task_b = asyncio.create_task(
+            gate.execute("harness.exec", {"cmd": "echo hi"}, ctx_b)
+        )
+        # A 持有自己的 checkpoint 并阻塞；B 必须无需等待 A 就能创建自己的
+        # checkpoint。若锁/缓存仍按 workspace 共享，这里会超时。
+        await asyncio.wait_for(snapshots.second_checkpoint.wait(), timeout=2)
+        assert snapshots.created == ["tool-1", "tool-1"]
+        release.set()
+        result_a, result_b = await asyncio.wait_for(
+            asyncio.gather(task_a, task_b), timeout=2
+        )
+    finally:
+        release.set()
+        pending = [task for task in (task_a, task_b) if task is not None]
+        for task in pending:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+
+    assert result_a["stdout"] == "ok"
+    assert result_b["stdout"] == "ok"
+    assert snapshots.created == ["tool-1", "tool-1"]
+
+
+@pytest.mark.asyncio
+async def test_missing_tenant_is_denied_before_checkpoint(ctx, monkeypatch) -> None:
+    sandbox = FakeSandbox()
+    snapshots = FakeSnapshots()
+    gate = HarnessToolGate(sandbox=sandbox, snapshots=snapshots)
+    ctx.tenant_id = None
+    monkeypatch.setattr(
+        "app.harness.tools.current_tenant_id_or_none", lambda: None
+    )
+
+    with pytest.raises(ToolExecutionError) as exc:
+        await gate.execute("harness.exec", {"cmd": "true"}, ctx)
+
+    assert exc.value.code == "permission_denied"
+    assert snapshots.created == []
+    assert sandbox.commands == []
 
 
 @pytest.mark.asyncio

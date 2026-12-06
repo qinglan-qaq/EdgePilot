@@ -11,6 +11,7 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import hmac
 import logging
 import os
 import re
@@ -50,7 +51,21 @@ from .swarm_merge import SwarmWorkspaceCoordinator
 
 logger = configure_logging()
 
-TOKEN = os.environ.get("HARNESS_ENGINE_TOKEN", "dev-token")
+
+def _load_engine_token() -> str:
+    """读取引擎 Bearer token；缺失时 fail closed（本地开发需显式开启 dev mode）。"""
+    token = os.environ.get("HARNESS_ENGINE_TOKEN")
+    if token:
+        return token
+    if os.environ.get("HARNESS_DEV_MODE") == "1":
+        return "dev-token"
+    raise RuntimeError(
+        "HARNESS_ENGINE_TOKEN is not set; refusing to start "
+        "(set HARNESS_DEV_MODE=1 only for local development)"
+    )
+
+
+TOKEN = _load_engine_token()
 ROOT = pinned_root(os.environ.get("HARNESS_WORKSPACES_ROOT", "/data/workspaces"))
 _configured_meta = os.environ.get("HARNESS_META_ROOT")
 META_ROOT = pinned_root(
@@ -77,8 +92,10 @@ _RECLAIM_TTL_SEC = int(os.environ.get("HARNESS_RECLAIM_TTL_SEC", "3600"))
 def require_token(
     authorization: Annotated[str | None, Header(alias="Authorization")] = None,
 ) -> None:
-    """校验 ``Authorization: Bearer <HARNESS_ENGINE_TOKEN>``。"""
-    if authorization != f"Bearer {TOKEN}":
+    """校验 ``Authorization: Bearer <HARNESS_ENGINE_TOKEN>``（常数时间比较）。"""
+    expected = f"Bearer {TOKEN}".encode("utf-8")
+    presented = (authorization or "").encode("utf-8")
+    if not hmac.compare_digest(presented, expected):
         raise HarnessError("auth_failed", "invalid or missing bearer token")
 
 
