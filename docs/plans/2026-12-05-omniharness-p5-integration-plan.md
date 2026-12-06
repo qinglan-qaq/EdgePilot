@@ -747,6 +747,7 @@ git commit -m "docs(chaos): Phase 5 四场景验收与文档收口"
 - `cd web && npm test -- --run` → 退出码 0（本机 npm 未输出摘要）；直接 `node node_modules/vitest/vitest.mjs run` → `26 passed` 文件 / `221 passed` 用例（退出码 0）。
 - `docker compose -f OmniHarness/tests/chaos/docker-compose.showcase.yml config -q` → 退出码 0。
 - P5-R1 保持 `PARTIAL`：`register_harness_tools` 没有生产调用者，默认 registry 不含 `harness.*`。P5-R2 保持 `PARTIAL`：Live 选项已删除，列表 `workspace_commit` 当前故意为空、等待 schema 工作。
+- P3-R1 保持 `PARTIAL`：D5 的 `skip`/`retry` 审批出口只存在于**进程内运行时**（`resume(..., approval=...)`）；控制面 `POST /runs/{id}/resume` 当前只转发 `human_input`，不暴露 `approval`，外部恢复只能 `cancel`；把审批出口接入 API 是后续工作。
 - 原始 Task 1–9 复选框是初始计划模板，未逐项回填；本批以真实门禁输出与提交哈希为准。
 
 ## 自检

@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
@@ -434,5 +435,138 @@ func TestInboundDeleteFailureRestoresBackup(t *testing.T) {
 	}
 	if entry.SHA256 != repairDigest(base) {
 		t.Fatalf("blocked path lost its last-synced hash after failed inbound delete: %#v", entry)
+	}
+}
+
+// injectWalkError makes the walk fail for directories matching match. The
+// permission bits cannot be used portably (and do not stop root), so the seam
+// reproduces exactly what WalkDir reports for an unreadable directory.
+func injectWalkError(t *testing.T, match func(path string, d fs.DirEntry) bool) {
+	t.Helper()
+	original := walkDirFn
+	walkDirFn = func(root string, fn fs.WalkDirFunc) error {
+		return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err == nil && d != nil && match(path, d) {
+				return fn(path, d, errors.New("injected walk failure"))
+			}
+			return fn(path, d, err)
+		})
+	}
+	t.Cleanup(func() { walkDirFn = original })
+}
+
+func TestUnreadableSubdirDoesNotDelete(t *testing.T) {
+	h := newRepairHarness(t)
+	defer h.close()
+
+	lastSynced := []byte("hidden\n")
+	h.seedSynced("locked/secret.py", lastSynced)
+	h.write("locked/secret.py", []byte("still there\n"))
+
+	injectWalkError(t, func(path string, d fs.DirEntry) bool {
+		return d.IsDir() && filepath.Base(path) == "locked"
+	})
+
+	manifest, err := h.loop.BuildManifest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, ok := manifest.Entries["locked/secret.py"]
+	if !ok {
+		t.Fatal("file under an unreadable directory was omitted instead of retaining its hash")
+	}
+	if entry.Deleted {
+		t.Fatalf("unreadable directory produced a delete tombstone: %#v", entry)
+	}
+	if entry.SHA256 != repairDigest(lastSynced) || entry.LastSyncedSHA256 != repairDigest(lastSynced) {
+		t.Fatalf("file under an unreadable directory lost its last-synced hash: %#v", entry)
+	}
+
+	reconcileWithRemote(t, h.loop, "locked/secret.py", repairDigest(lastSynced))
+	assertNoDelete(t, h.tr)
+}
+
+func TestUnreadableRootReturnsError(t *testing.T) {
+	h := newRepairHarness(t)
+	defer h.close()
+
+	data := []byte("x\n")
+	h.seedSynced("a.py", data)
+	h.write("a.py", data)
+
+	original := walkDirFn
+	walkDirFn = func(root string, fn fs.WalkDirFunc) error {
+		return fn(root, nil, errors.New("injected root failure"))
+	}
+	t.Cleanup(func() { walkDirFn = original })
+
+	if _, err := h.loop.BuildManifest(); err == nil {
+		t.Fatal("unreadable root did not return the walk error")
+	}
+	if deletes := h.tr.find("DELETE", ""); len(deletes) != 0 {
+		t.Fatalf("unreadable root emitted a DELETE: %#v", deletes)
+	}
+}
+
+func TestSuccessfulInboundDeleteClearsBlocked(t *testing.T) {
+	h := newRepairHarness(t)
+	defer h.close()
+
+	local := []byte("local\n")
+	h.seedSynced("a.py", local)
+	h.write("a.py", local)
+	if err := h.st.PutBlocked("a.py"); err != nil {
+		t.Fatal(err)
+	}
+
+	h.loop.HandleMessage(context.Background(), repairDelete("inbound-delete-clear", "a.py", repairDigest(local)))
+
+	if _, err := os.Stat(filepath.Join(h.local, "a.py")); !os.IsNotExist(err) {
+		t.Fatalf("successful inbound delete did not remove the local file: %v", err)
+	}
+	blocked, err := h.st.BlockedTombstones()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if blocked["a.py"] {
+		t.Fatalf("successful inbound delete left the path blocked: %#v", blocked)
+	}
+	if acks := h.tr.find("SYNC_ACK", ""); len(acks) != 1 {
+		t.Fatalf("successful inbound delete ACK count = %d, want 1: %#v", len(acks), acks)
+	}
+
+	recreated := []byte("recreated\n")
+	h.write("a.py", recreated)
+	h.loop.HandleEvent(watcher.Event{Path: "a.py", Op: "WRITE", SHA256: repairDigest(recreated)})
+	if upserts := h.tr.find("UPSERT", "a.py"); len(upserts) == 0 {
+		t.Fatal("recreated path did not UPSERT after the block was cleared")
+	}
+}
+
+// blockedReadErrorStore fails only the blocked-tombstone read; every other
+// operation reaches the real bbolt store.
+type blockedReadErrorStore struct {
+	*store.Store
+}
+
+func (s blockedReadErrorStore) BlockedTombstones() (map[string]bool, error) {
+	return nil, errors.New("injected blocked read failure")
+}
+
+func TestSendPathFailsClosedOnBlockedReadError(t *testing.T) {
+	h := newRepairHarness(t)
+	defer h.close()
+
+	data := []byte("local\n")
+	h.write("a.py", data)
+	h.loop.cfg.Store = blockedReadErrorStore{Store: h.st}
+
+	h.loop.HandleEvent(watcher.Event{Path: "a.py", Op: "WRITE", SHA256: repairDigest(data)})
+
+	if msgs := h.tr.find("UPSERT", "a.py"); len(msgs) != 0 {
+		t.Fatalf("blocked-read failure emitted an UPSERT: %#v", msgs)
+	}
+	if msgs := h.tr.find("DELETE", ""); len(msgs) != 0 {
+		t.Fatalf("blocked-read failure emitted a DELETE: %#v", msgs)
 	}
 }

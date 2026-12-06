@@ -1005,7 +1005,7 @@ git commit -m "feat(runtime): 打断契约与 Phase 3 收口"
 
 - 分支 `fix/p1-p5-critical`，基线 HEAD `3eb5b56`。本批修复提交：`effbf9a`（cancel 先标记/取消 child/强杀再短超时 await；LLM reservation_id 集合）、`80c5f3b`（崩溃中未完成工具停泊 `WAITING_APPROVAL`，声明 exec 同路径 last-writer-wins）。
 - `cd OmniHarness && python -m pytest tests/runtime -q` → `170 passed in 12.12s`（退出码 0）。
-- P3-R1 实际状态为 `PARTIAL`：崩溃 mid-tool 的未完成 `TOOL_REQUEST` 会被标记 blocked 并停在 `WAITING_APPROVAL`，要求人工显式 `skip` 或 `retry`（`retry` 仅放行一次）；不是全自动恢复。
+- P3-R1 实际状态为 `PARTIAL`：崩溃 mid-tool 的未完成 `TOOL_REQUEST` 会被标记 blocked 并停在 `WAITING_APPROVAL`；`skip`/`retry`（`retry` 仅放行一次）只是**进程内运行时** `resume(..., approval=...)` 的出口，控制面 `POST /runs/{id}/resume` 当前只转发 `human_input`，不暴露 `approval`，外部恢复只能 `cancel`；把审批出口接入 API 是后续工作。这是可控停泊，不是全自动恢复。
 - 原始 Task 1–9 复选框是初始计划模板，未逐项回填；本批以真实门禁输出与提交哈希为准。
 
 ## 自检

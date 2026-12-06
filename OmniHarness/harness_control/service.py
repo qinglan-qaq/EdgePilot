@@ -671,8 +671,20 @@ class HarnessControlService:
         if callable(view_method):
             try:
                 projection = await self._resolve(view_method(handle.run_id))
-            except Exception:  # noqa: BLE001 - projection is best effort
+            except HarnessError as exc:
+                if exc.code != "run_not_found":
+                    # A corrupt or failed state store must surface instead of
+                    # being projected as an empty run.
+                    logger.exception(
+                        "run view projection failed for %s", handle.run_id
+                    )
+                    raise
                 projection = None
+            except Exception:
+                logger.exception(
+                    "run view projection failed for %s", handle.run_id
+                )
+                raise
             if isinstance(projection, dict):
                 current_step_id = projection.get("current_step_id")
                 budget = projection.get("budget") or {}

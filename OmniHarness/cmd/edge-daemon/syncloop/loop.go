@@ -42,10 +42,11 @@ const (
 )
 
 // Filesystem seams. Production uses the os implementations; tests override
-// them to inject read and rename failures deterministically instead of relying
-// on platform-specific permission behaviour.
+// them to inject read, walk and rename failures deterministically instead of
+// relying on platform-specific permission behaviour.
 var (
 	readFileFn   = os.ReadFile
+	walkDirFn    = filepath.WalkDir
 	atomicRename = os.Rename
 	removeFileFn = os.Remove
 )
@@ -275,10 +276,12 @@ func (l *Loop) Hello() (map[string]any, error) {
 // store knows but the disk no longer has become Deleted tombstones; without
 // those a reconnect would silently resurrect them.
 //
-// Two classes of paths are never tombstoned: paths whose read failed for a
-// reason other than "not exist", and paths with a persisted blocked tombstone
-// from a failed inbound write. Both retain their confirmed last-synced hash so
+// Three classes of paths are never tombstoned: paths whose read failed for a
+// reason other than "not exist", paths under a directory whose walk failed for
+// a reason other than "not exist", and paths with a persisted blocked tombstone
+// from a failed inbound write. All retain their confirmed last-synced hash so
 // reconciliation treats them as unchanged instead of deleting the cloud copy.
+// An unreadable root returns the walk error rather than a tombstone manifest.
 func (l *Loop) ignored(path string) bool {
 	return l.cfg.Ignore != nil && l.cfg.Ignore(path)
 }
@@ -295,23 +298,38 @@ func (l *Loop) BuildManifest() (reconciler.Manifest, error) {
 	entries := make(map[string]reconciler.Entry)
 	// unresolved paths must never be re-added as delete tombstones.
 	unresolved := make(map[string]struct{})
-	err = filepath.WalkDir(l.cfg.LocalDir, func(path string, d os.DirEntry, walkErr error) error {
+	err = walkDirFn(l.cfg.LocalDir, func(path string, d os.DirEntry, walkErr error) error {
 		rel, ok := l.relPath(path)
+		if walkErr != nil {
+			// An unreadable root says nothing about the files below it: every
+			// known file would otherwise become a DELETE tombstone. Refuse to
+			// build a manifest instead. A root that genuinely vanished is
+			// still a real delete.
+			if path == l.cfg.LocalDir {
+				if !os.IsNotExist(walkErr) {
+					return walkErr
+				}
+				return nil
+			}
+			if !ok || rel == "." {
+				return nil
+			}
+			// A directory that cannot be read is unresolved as a whole: none
+			// of the paths below it were inspected, so none may be tombstoned.
+			if !os.IsNotExist(walkErr) {
+				unresolved[rel] = struct{}{}
+			}
+			if d != nil && d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		if !ok || rel == "." {
 			return nil
 		}
 		if l.ignored(rel) {
 			if d != nil && d.IsDir() {
 				return filepath.SkipDir
-			}
-			return nil
-		}
-		if walkErr != nil {
-			if d != nil && d.IsDir() {
-				return filepath.SkipDir
-			}
-			if !os.IsNotExist(walkErr) {
-				unresolved[rel] = struct{}{}
 			}
 			return nil
 		}
@@ -383,9 +401,33 @@ func (l *Loop) BuildManifest() (reconciler.Manifest, error) {
 			}
 			continue
 		}
+		if underUnresolvedDir(p, unresolved) {
+			// The file was never inspected because a parent directory could not
+			// be read. Keep the confirmed hash (or omit the path) instead of
+			// claiming the cloud copy was deleted locally.
+			if state.LastSyncedSHA256 != "" {
+				entries[p] = reconciler.Entry{
+					SHA256:           state.LastSyncedSHA256,
+					LastSyncedSHA256: state.LastSyncedSHA256,
+				}
+			}
+			continue
+		}
 		entries[p] = reconciler.Entry{Deleted: true, LastSyncedSHA256: state.LastSyncedSHA256}
 	}
 	return reconciler.Manifest{Entries: entries}, nil
+}
+
+// underUnresolvedDir reports whether path lives under a directory whose walk
+// failed for a reason other than "not exist". The exact-path case is handled by
+// the caller's unresolved lookup.
+func underUnresolvedDir(path string, unresolved map[string]struct{}) bool {
+	for dir := range unresolved {
+		if strings.HasPrefix(path, dir+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // HandleMessage is the transport OnMessage callback. ctx is the callback's
@@ -660,8 +702,12 @@ func (l *Loop) resendExpired(ctx context.Context) {
 func (l *Loop) sendPath(ctx context.Context, path, eventID, sha string, forceFull bool) {
 	blocked, err := l.cfg.Store.BlockedTombstones()
 	if err != nil {
+		// Fail closed: without the blocked set a blocked path could be
+		// clobbered by an UPSERT or DELETE before its block is resolved.
 		l.cfg.Logger.Printf("syncloop: read blocked paths before send %s: %v", path, err)
-	} else if blocked[path] {
+		return
+	}
+	if blocked[path] {
 		// A blocked path has no trustworthy local state. Sending either an
 		// UPSERT or a DELETE would clobber the cloud copy before the block is
 		// resolved by a successful inbound write.
@@ -1219,6 +1265,9 @@ func (l *Loop) handleInboundDelete(ctx context.Context, msg map[string]any) {
 			}
 			return
 		}
+	}
+	if err := l.cfg.Store.ClearBlocked(path); err != nil {
+		l.cfg.Logger.Printf("syncloop: clear blocked path %s: %v", path, err)
 	}
 	l.markSuppressed(path, "")
 	l.recordInbound(msg, path, "")
