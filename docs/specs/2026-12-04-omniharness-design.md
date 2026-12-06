@@ -2450,7 +2450,7 @@ curl -fsS -X POST "$TOXIPROXY_URL/proxies/sync" \
 - `harness-control` 在同一个 FastAPI 进程内挂载 Runtime API 与 `workspace.sync_server` 的 `/ws/sync/{workspace_id}` 路由；toxiproxy 的 8666 转发到该 8100 端口。
 - `toxiproxy` 用于场景二的断网注入：`POST /proxies/sync/toxics` 添加 `timeout`/`reset_peer`，恢复时删除 toxic。
 - `mock-llm` 按脚本返回固定 `tool_calls` 与 usage，供 3 分钟演示确定性运行。
-- `egress-proxy` 仅在 `--profile egress` 时启动，`tests/chaos/tinyproxy.conf` 只允许预置域名白名单；默认演示不启用，用于验证 `allowlist_proxy` 模式。
+- `egress-proxy` 仅在 `--profile egress` 时启动，`tests/chaos/tinyproxy.conf` 只允许预置域名白名单；默认演示不启用。它当前只是为未来 `allowlist_proxy` 预留的规划入口，不能用于验证已交付的 allowlist 隔离（P1-R2 已降为 `PARTIAL`，MVP 只支持 `network=none`）。
 
 ### 10.5 四个混沌场景
 
@@ -2662,11 +2662,11 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4 → Phase 5
 | P4-R4 | DETERMINISTIC_MOCK 回放 | §9.3 | `test_mock_replay_reuses_recorded_tool_outputs`、`test_missing_recorded_output_fails_loudly`、`test_replay_uses_sanitized_tool_args_hash` | T/A | DONE |
 | P4-R5 | SANDBOX_LIVE 恢复 commit 真实重跑 | §9.3 | `test_live_replay_restores_initial_commit`、`test_live_resolves_final_commit_tree`、`test_live_failure_cleans_up_temp_worktree` | T/A | PARTIAL |
 | P4-R6 | RegressionRunner 六项指标 + Markdown | §9.4 | `test_regression_report_metrics_and_markdown`、`test_regression_cost_is_null_when_either_arm_missing`、`test_regression_exception_becomes_error_case`（`avg_recovery_ms` 为回放准备耗时） | T/A | DONE |
-| P4-R7 | `tests/eval` 覆盖录制 + 双模式回放 | §9.5 | `pytest tests/eval -q`（96 passed） | T/A | DONE |
+| P4-R7 | `tests/eval` 覆盖录制 + 双模式回放 | §9.5 | `pytest tests/eval -q`（103 passed） | T/A | DONE |
 | P5-R1 | EdgePilot 接入 Sandbox/Daemon/Runtime | §10.1–10.2 | `backend/tests/integration/test_harness_api.py`、`test_harness_tools.py`、`test_harness_workflow.py`（52 passed）；`OmniHarness/tests/harness_control` | P/T | PARTIAL |
 | P5-R2 | 保留 Vue3 前端，Inspector 看 Trace/Diff | §10.3 | `web/tests/test_harness_inspector.spec.ts`、`web/tests/test_harness_api.spec.ts` | P/T | PARTIAL |
-| P5-R3 | 4 场景混沌演示 | §10.5 | `OmniHarness/tests/chaos/e2e_showcase.py`（真实栈 4/4 PASS；artifact `tests/chaos/artifacts/20261206-033009`；sync 203ms、断网冲突、swarm 门禁、rewind+replay） | P/T/A | DONE |
-| P5-R4 | 3 分钟内全自动、PASS/FAIL | §10.5 | 总耗时 22.55s / 180s 预算；退出码 0 仅当 4/4 PASS | P/A | DONE |
+| P5-R3 | 4 场景混沌演示 | §10.5 | `OmniHarness/tests/chaos/e2e_showcase.py`（真实栈 4/4 PASS；artifact `tests/chaos/artifacts/20261207-022905`；sync 218ms、断网冲突、swarm 门禁、rewind+replay；脱敏汇总 `artifacts/summary.json`） | P/T/A | DONE |
+| P5-R4 | 3 分钟内全自动、PASS/FAIL | §10.5 | 总耗时 22.98s / 180s 预算；退出码 0 仅当 4/4 PASS | P/A | DONE |
 | P5-R5 | Compose 含 Control Plane/Sync/Toxiproxy/Daemon | §10.4 | `OmniHarness/tests/chaos/test_compose_contract.py`（17 passed）、`docker compose config -q` | P/A | DONE |
 | P5-R6 | 每阶段 Mermaid 进 architecture.md | §11.4 | `docs/architecture.md` §7–§11 Mermaid（时序/状态/流程/集成图） | P/A | DONE |
 | P5-R7 | `toxiproxy-init` 自动创建 `sync` 代理，消除 8666 冷启动竞态 | §10.4 | `test_toxiproxy_init_is_idempotent_and_waits_for_health`、`test_edge_daemon_waits_for_toxiproxy_init_and_uses_proxy_url` | P/A | DONE |
@@ -2688,7 +2688,7 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4 → Phase 5
 > **P5 实施状态说明（v1.8）**：
 > - P5-R1：`register_harness_tools` 与 5 个 `harness.*` 工具的门禁有单测/集成测试，但该函数当前没有生产调用者，默认工具注册表也不包含任何 `harness.*`；生产接线仍是缺口，故记 `PARTIAL`。
 > - P5-R2：Inspector 的只读 Trace/Diff 视图仍在，但 Live 回放选项已移除；`GET /api/v1/harness/runs` 列表只返回本地已存的最后已知 `workspace_commit`（允许为空），当前示例数据故意为空，等待后续 schema 工作，故记 `PARTIAL`。
-> - P5-R3/R4：在干净栈（删除沙箱后 `down -v`、重建全部镜像）执行 `python tests/chaos/e2e_showcase.py`，4/4 PASS、退出码 0、总耗时 22.55s（预算 180s），artifact 为 `OmniHarness/tests/chaos/artifacts/20261206-033009`。四场景分别验证：sync 203ms + 运行期 `SYNC_EVENT`；Toxiproxy 断网后云端 `CLOUD`/本地 `CLOUD`/`app/main.py.local.conflict=LOCAL` 且冲突记录未解决；swarm A `merged`、B `verification_failed`、C `conflict` 且 HEAD 不变；第 3 步 `sleep 5` 在途时 `REWIND_AND_BRANCH`，旧进程组按 PID+starttime 确认退出，`rewind/<run_id>/1` 分支存在且指向 checkpoint，run `COMPLETED`，`DETERMINISTIC_MOCK` replay `status=ok/final_state=COMPLETED`。场景 4 不断言“系统中不再存在任何 sleep 5”，因为 rewind 会合法地重新执行被回滚的第 3 步；断言的是被打断的旧进程身份消失。
+> - P5-R3/R4：在干净栈（删除沙箱后 `down -v`、重建全部镜像）执行 `python tests/chaos/e2e_showcase.py`，4/4 PASS、退出码 0、总耗时 22.98s（预算 180s），artifact 为 `OmniHarness/tests/chaos/artifacts/20261207-022905`，脱敏汇总为 `artifacts/summary.json`。四场景分别验证：sync 218ms + 运行期 `SYNC_EVENT`；Toxiproxy 断网后云端 `CLOUD`/本地 `CLOUD`/`app/main.py.local.conflict=LOCAL` 且冲突记录未解决；swarm A `merged`、B `verification_failed`、C `conflict` 且 HEAD 不变；第 3 步 `sleep 5` 在途时 `REWIND_AND_BRANCH`，旧进程组按 PID+starttime 确认退出，`rewind/<run_id>/1` 分支存在且指向 checkpoint，run `COMPLETED`，`DETERMINISTIC_MOCK` replay `status=ok/final_state=COMPLETED`。真实引擎 run 的最终 commit 为 `b475467`；Mock replay 使用只读适配器、head 为录制初始 commit `49b9285`，不修改 EngineWorkspace，故不把 `49b9285` 当作回放后的引擎 HEAD。场景 4 不断言“系统中不再存在任何 sleep 5”，因为 rewind 会合法地重新执行被回滚的第 3 步；断言的是被打断的旧进程身份消失。
 > - 真实链路暴露并修复的产品缺陷：`workspace/Dockerfile.workspace` 的 `harness-exec` CRLF 导致沙箱 exec 全部 255（`sed` 归一化 + 契约测试）；HTTP docker-socket-proxy 重新分块被 hijack 的 exec 流导致 stdout 丢失/每次 10s（`Dockerfile.dockerproxy` + `docker_proxy.go` 透明转发）；engine workspace 租约全互斥使同步在长工具期间 409（改为 exec/files-batch 共享、checkpoint/rollback/merge 独占，`test_files_batch_is_allowed_while_exec_holds_shared_lease`）；rewind 复用幂等记录导致回滚后的工具不再执行（`e1708bc`，按 `(run, step)` 删除并强制重执行 + tini 回收）；回放把 rewind 前后两次尝试当成一条轨迹导致 `replay_tool_output_missing`（`250683c`/`9b010b7`，按目标 checkpoint 收敛到最终分支、使用 rewind 后的 plan 并重编号工具序号）。
 > - 复审修复（`9b010b7`）：files/batch 在共享租约内增加每工作区批处理互斥，保证 `base_sha256` 检查与写入原子；branch 在同一 commit 上重试幂等，崩溃恢复不再 `branch_exists`；`CHECKPOINT_CREATED` 持久化 pre-call messages，重启后 REWIND 可恢复对话（`test_live_rewind_after_resume_reexecutes_target` 断言截断）；checkpoint 在旧分支被回滚后生成新代际（`test_recheckpoint_after_rewind_captures_new_tree`）。
 > - 门禁（复审后）：OmniHarness full 613 passed / 4 skipped / 4 deselected；`tests/chaos` 24 passed；web 220 passed；Go edge-daemon 全包通过；backend harness 52 passed；backend full `HARNESS_ENABLED=false` 933 passed / 2 skipped（2 个 Redis 依赖用例在无 Redis 环境下失败，提供 Redis 后均通过）。
