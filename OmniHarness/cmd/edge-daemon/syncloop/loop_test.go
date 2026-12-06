@@ -33,7 +33,7 @@ type fakeTransport struct {
 	msgs []map[string]any
 }
 
-func (f *fakeTransport) Send(msg map[string]any) error {
+func (f *fakeTransport) Send(_ context.Context, msg map[string]any) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.msgs = append(f.msgs, msg)
@@ -213,7 +213,7 @@ func TestInboundIgnoredPathIsAckedWithoutApplying(t *testing.T) {
 	writeFile(t, local, path, sentinel)
 	msg := upsertMessage("00000000-0000-4000-8000-000000000901", path, []byte("cloud bytes\n"), "")
 
-	loop.HandleMessage(msg)
+	loop.HandleMessage(context.Background(), msg)
 
 	if got := readFile(t, local, path); !bytes.Equal(got, sentinel) {
 		t.Fatalf("ignored path was overwritten: %q", got)
@@ -242,7 +242,7 @@ func TestInboundIgnoredPathIsAckedWithoutApplying(t *testing.T) {
 		"operation":    "DELETE",
 		"path":         path,
 	}
-	loop.HandleMessage(del)
+	loop.HandleMessage(context.Background(), del)
 	if got := readFile(t, local, path); !bytes.Equal(got, sentinel) {
 		t.Fatalf("ignored delete removed the local file: %q", got)
 	}
@@ -291,7 +291,7 @@ func TestInboundUpsertSuppressesWatcherEcho(t *testing.T) {
 	data := []byte("cloud\n")
 	eventID := "00000000-0000-4000-8000-0000000000b1"
 
-	loop.HandleMessage(upsertMessage(eventID, "a.py", data, ""))
+	loop.HandleMessage(context.Background(), upsertMessage(eventID, "a.py", data, ""))
 
 	if got := readFile(t, local, "a.py"); !bytes.Equal(got, data) {
 		t.Fatalf("file = %q, want %q", got, data)
@@ -338,19 +338,19 @@ func TestInboundUpsertIsAtomicAndValidated(t *testing.T) {
 
 	bad := upsertMessage("00000000-0000-4000-8000-0000000000c1", "a.py", []byte("new\n"), "")
 	bad["sha256"] = strings.Repeat("f", 64)
-	loop.HandleMessage(bad)
+	loop.HandleMessage(context.Background(), bad)
 	if got := readFile(t, local, "a.py"); !bytes.Equal(got, original) {
 		t.Fatalf("bad upsert modified the file: %q", got)
 	}
 
 	escape := upsertMessage("00000000-0000-4000-8000-0000000000c2", ".git/config", []byte("evil\n"), "")
-	loop.HandleMessage(escape)
+	loop.HandleMessage(context.Background(), escape)
 	if _, err := os.Stat(filepath.Join(local, ".git", "config")); !os.IsNotExist(err) {
 		t.Fatalf("reserved path was written: %v", err)
 	}
 
 	good := upsertMessage("00000000-0000-4000-8000-0000000000c3", "a.py", []byte("new\n"), "")
-	loop.HandleMessage(good)
+	loop.HandleMessage(context.Background(), good)
 	if got := readFile(t, local, "a.py"); string(got) != "new\n" {
 		t.Fatalf("valid upsert = %q", got)
 	}
@@ -380,7 +380,7 @@ func TestInboundDeleteRemovesFileAndRecordsTombstone(t *testing.T) {
 		"base_sha256":  digest(data),
 	}
 
-	loop.HandleMessage(msg)
+	loop.HandleMessage(context.Background(), msg)
 
 	if _, err := os.Stat(filepath.Join(local, "a.py")); !os.IsNotExist(err) {
 		t.Fatalf("file still exists: %v", err)
@@ -410,7 +410,7 @@ func TestReconcileUploadsLocalChangeWithBase(t *testing.T) {
 	localData := []byte("local\n")
 	writeFile(t, local, "a.py", localData)
 
-	loop.HandleMessage(map[string]any{
+	loop.HandleMessage(context.Background(), map[string]any{
 		"msg_id":        "00000000-0000-4000-8000-0000000000e2",
 		"workspace_id":  workspaceID,
 		"device_id":     "cloud-gateway",
@@ -452,7 +452,7 @@ func TestReconcileConflictRenamesLocalAndPushesCloudVersion(t *testing.T) {
 	cloudData := []byte("CLOUD\n")
 	writeFile(t, local, "a.py", localData)
 
-	loop.HandleMessage(map[string]any{
+	loop.HandleMessage(context.Background(), map[string]any{
 		"msg_id":        "00000000-0000-4000-8000-0000000000f2",
 		"workspace_id":  workspaceID,
 		"device_id":     "cloud-gateway",
@@ -491,7 +491,7 @@ func TestReconcileConflictRenamesLocalAndPushesCloudVersion(t *testing.T) {
 		"base_sha256":         digest(base),
 		"local_conflict_path": "a.py.local.conflict",
 	}
-	loop.HandleMessage(push)
+	loop.HandleMessage(context.Background(), push)
 
 	if got := readFile(t, local, "a.py"); !bytes.Equal(got, cloudData) {
 		t.Fatalf("cloud version = %q", got)
@@ -512,7 +512,7 @@ func TestInboundMultiFrameChunksOverEightMiB(t *testing.T) {
 	frames := chunkFrames(eventID, "big.bin", data, 18, "")
 
 	for index, frame := range frames {
-		loop.HandleMessage(frame)
+		loop.HandleMessage(context.Background(), frame)
 		_, err := os.Stat(filepath.Join(local, "big.bin"))
 		if index < len(frames)-1 && !os.IsNotExist(err) {
 			t.Fatalf("file written before the final chunk frame (frame %d)", index)
@@ -619,7 +619,7 @@ func TestInboundChunkedConflictWithStaleBasePreservesLocalVersion(t *testing.T) 
 	frames := chunkFrames(eventID, "big.bin", cloudData, 18, staleBase)
 
 	for index, frame := range frames {
-		loop.HandleMessage(frame)
+		loop.HandleMessage(context.Background(), frame)
 		if index < len(frames)-1 {
 			if _, err := os.Stat(filepath.Join(local, "big.bin.local.conflict")); err == nil {
 				t.Fatal("conflict file created before the final frame")

@@ -56,7 +56,7 @@ type Store interface {
 
 // Transport is the outbound WebSocket seam. transport.Client satisfies it.
 type Transport interface {
-	Send(map[string]any) error
+	Send(ctx context.Context, msg map[string]any) error
 }
 
 // Config is the resolved loop configuration.
@@ -95,6 +95,9 @@ type chunkBuffer struct {
 // Loop is the single-writer sync coordinator for one local directory.
 type Loop struct {
 	cfg Config
+
+	ctxMu sync.RWMutex
+	ctx   context.Context
 
 	mu               sync.Mutex
 	exact            map[string]time.Time // path + NUL + sha -> expiry
@@ -138,14 +141,35 @@ func New(cfg Config) (*Loop, error) {
 	cfg.LocalDir = abs
 	return &Loop{
 		cfg:    cfg,
+		ctx:    context.Background(),
 		exact:  make(map[string]time.Time),
 		sent:   make(map[string]*tracked),
 		chunks: make(map[string]*chunkBuffer),
 	}, nil
 }
 
+// loopContext returns the context Run was started with (Background before Run).
+func (l *Loop) loopContext() context.Context {
+	l.ctxMu.RLock()
+	defer l.ctxMu.RUnlock()
+	if l.ctx == nil {
+		return context.Background()
+	}
+	return l.ctx
+}
+
+func (l *Loop) setContext(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	l.ctxMu.Lock()
+	l.ctx = ctx
+	l.ctxMu.Unlock()
+}
+
 // Run resends unacknowledged data messages until ctx is canceled.
 func (l *Loop) Run(ctx context.Context) error {
+	l.setContext(ctx)
 	interval := l.cfg.AckTimeout / 2
 	if interval <= 0 {
 		interval = 10 * time.Millisecond
@@ -157,7 +181,7 @@ func (l *Loop) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			l.resendExpired()
+			l.resendExpired(ctx)
 		}
 	}
 }
@@ -186,7 +210,7 @@ func (l *Loop) HandleEvent(e watcher.Event) {
 		l.cfg.Logger.Printf("syncloop: append event for %s: %v", e.Path, err)
 		return
 	}
-	l.sendPath(e.Path, eventID, sha, false)
+	l.sendPath(l.loopContext(), e.Path, eventID, sha, false)
 }
 
 // Hello builds the HELLO frame sent on every connection.
@@ -305,18 +329,22 @@ func (l *Loop) BuildManifest() (reconciler.Manifest, error) {
 	return reconciler.Manifest{Entries: entries}, nil
 }
 
-// HandleMessage is the transport OnMessage callback.
-func (l *Loop) HandleMessage(msg map[string]any) {
+// HandleMessage is the transport OnMessage callback. ctx is the callback's
+// context; when nil (direct callers/tests) the loop's own Run context is used.
+func (l *Loop) HandleMessage(ctx context.Context, msg map[string]any) {
+	if ctx == nil {
+		ctx = l.loopContext()
+	}
 	op, _ := msg["operation"].(string)
 	switch op {
 	case "SYNC_ACK":
-		l.handleAck(msg)
+		l.handleAck(ctx, msg)
 	case "RECONCILE":
-		l.handleReconcile(msg)
+		l.handleReconcile(ctx, msg)
 	case "UPSERT":
-		l.handleInboundUpsert(msg)
+		l.handleInboundUpsert(ctx, msg)
 	case "DELETE":
-		l.handleInboundDelete(msg)
+		l.handleInboundDelete(ctx, msg)
 	case "ERROR":
 		l.handleError(msg)
 	default:
@@ -324,7 +352,7 @@ func (l *Loop) HandleMessage(msg map[string]any) {
 	}
 }
 
-func (l *Loop) handleAck(msg map[string]any) {
+func (l *Loop) handleAck(ctx context.Context, msg map[string]any) {
 	ackID, _ := msg["ack_msg_id"].(string)
 	revision := asUint(msg["applied_revision"])
 	needsFull, _ := msg["needs_full"].(bool)
@@ -341,7 +369,7 @@ func (l *Loop) handleAck(msg map[string]any) {
 	if needsFull && entry.storeBacked && entry.sha != "" {
 		path, _ := entry.msg["path"].(string)
 		if path != "" {
-			l.sendPath(path, entry.eventID, entry.sha, true)
+			l.sendPath(ctx, path, entry.eventID, entry.sha, true)
 			return
 		}
 	}
@@ -465,7 +493,7 @@ func (l *Loop) MaybeReconcile() {
 	}
 	hello["msg_id"] = msgID
 	hello["operation"] = "HELLO"
-	if err := l.cfg.Transport.Send(hello); err != nil {
+	if err := l.cfg.Transport.Send(l.loopContext(), hello); err != nil {
 		l.cfg.Logger.Printf("syncloop: send reconcile HELLO: %v", err)
 		return
 	}
@@ -474,7 +502,7 @@ func (l *Loop) MaybeReconcile() {
 	l.mu.Unlock()
 }
 
-func (l *Loop) resendExpired() {
+func (l *Loop) resendExpired(ctx context.Context) {
 	now := time.Now()
 	var resend []*tracked
 	l.mu.Lock()
@@ -493,7 +521,7 @@ func (l *Loop) resendExpired() {
 	}
 	l.mu.Unlock()
 	for _, entry := range resend {
-		if err := l.cfg.Transport.Send(entry.msg); err != nil {
+		if err := l.cfg.Transport.Send(ctx, entry.msg); err != nil {
 			l.cfg.Logger.Printf("syncloop: resend %s: %v", entry.eventID, err)
 		}
 	}
@@ -501,7 +529,7 @@ func (l *Loop) resendExpired() {
 
 // --- outbound ---------------------------------------------------------------
 
-func (l *Loop) sendPath(path, eventID, sha string, forceFull bool) {
+func (l *Loop) sendPath(ctx context.Context, path, eventID, sha string, forceFull bool) {
 	file, found, err := l.cfg.Store.GetFile(path)
 	if err != nil {
 		l.cfg.Logger.Printf("syncloop: read file state %s: %v", path, err)
@@ -533,7 +561,7 @@ func (l *Loop) sendPath(path, eventID, sha string, forceFull bool) {
 		if base != nil {
 			msg["base_sha256"] = *base
 		}
-		l.sendTracked(msg, eventID, "", true)
+		l.sendTracked(ctx, msg, eventID, "", true)
 		return
 	}
 
@@ -563,7 +591,7 @@ func (l *Loop) sendPath(path, eventID, sha string, forceFull bool) {
 			"sha256":   digest,
 			"data_b64": base64.StdEncoding.EncodeToString(data),
 		}
-		l.sendTracked(msg, eventID, digest, true)
+		l.sendTracked(ctx, msg, eventID, digest, true)
 		return
 	}
 
@@ -591,7 +619,7 @@ func (l *Loop) sendPath(path, eventID, sha string, forceFull bool) {
 		msg["chunk_index"] = frameIndex
 		msg["chunk_count"] = totalFrames
 		frameIndex++
-		l.sendTracked(msg, eventID, digest, true)
+		l.sendTracked(ctx, msg, eventID, digest, true)
 	}
 }
 
@@ -626,7 +654,7 @@ func (l *Loop) envelope(op, path, eventID string, revision uint64) map[string]an
 	}
 }
 
-func (l *Loop) sendTracked(msg map[string]any, eventID, sha string, storeBacked bool) {
+func (l *Loop) sendTracked(ctx context.Context, msg map[string]any, eventID, sha string, storeBacked bool) {
 	msgID, _ := msg["msg_id"].(string)
 	if msgID == "" {
 		return
@@ -640,14 +668,14 @@ func (l *Loop) sendTracked(msg map[string]any, eventID, sha string, storeBacked 
 		deadline:    time.Now().Add(l.cfg.AckTimeout),
 	}
 	l.mu.Unlock()
-	if err := l.cfg.Transport.Send(msg); err != nil {
+	if err := l.cfg.Transport.Send(ctx, msg); err != nil {
 		l.cfg.Logger.Printf("syncloop: send %s: %v", eventID, err)
 	}
 }
 
 // --- reconcile --------------------------------------------------------------
 
-func (l *Loop) handleReconcile(msg map[string]any) {
+func (l *Loop) handleReconcile(ctx context.Context, msg map[string]any) {
 	remote, err := parseManifest(msg["manifest"])
 	if err != nil {
 		l.cfg.Logger.Printf("syncloop: invalid RECONCILE manifest: %v", err)
@@ -683,17 +711,17 @@ func (l *Loop) handleReconcile(msg map[string]any) {
 		if eventID == "" {
 			continue
 		}
-		l.sendPath(path, eventID, sha, false)
+		l.sendPath(ctx, path, eventID, sha, false)
 	}
 	for _, conflict := range plan.Conflicts {
-		l.applyConflict(conflict)
+		l.applyConflict(ctx, conflict)
 	}
 }
 
 // applyConflict renames the local version and records the conflict. The cloud
 // version at Path is written when the gateway pushes it (with conflict
 // metadata); this function never overwrites either side.
-func (l *Loop) applyConflict(c reconciler.Conflict) {
+func (l *Loop) applyConflict(ctx context.Context, c reconciler.Conflict) {
 	conflictPath := ""
 	localSHA := c.LocalSHA
 	if localSHA != "" {
@@ -738,7 +766,7 @@ func (l *Loop) applyConflict(c reconciler.Conflict) {
 		"base_sha256":         c.BaseSHA,
 		"local_conflict_path": conflictPath,
 	}
-	l.sendTracked(msg, eventID, "", false)
+	l.sendTracked(ctx, msg, eventID, "", false)
 }
 
 func (l *Loop) ensureConflictEvent(c reconciler.Conflict) string {
@@ -796,7 +824,7 @@ func (l *Loop) trustedBase(path string) (string, bool) {
 	return state.LastSyncedSHA256, true
 }
 
-func (l *Loop) handleInboundUpsert(msg map[string]any) {
+func (l *Loop) handleInboundUpsert(ctx context.Context, msg map[string]any) {
 	path, err := validateRelPath(stringField(msg, "path"))
 	if err != nil {
 		l.cfg.Logger.Printf("syncloop: reject inbound path: %v", err)
@@ -806,7 +834,7 @@ func (l *Loop) handleInboundUpsert(msg map[string]any) {
 		// The path is local-only by rule (temp files, conflict copies, build
 		// output). A cloud frame for it must be acknowledged and ignored, not
 		// written or recorded, or it can overwrite/delete local ignored files.
-		l.sendAck(stringField(msg, "msg_id"), msg)
+		l.sendAck(ctx, stringField(msg, "msg_id"), msg)
 		return
 	}
 	sha := strings.ToLower(stringField(msg, "sha256"))
@@ -893,25 +921,25 @@ func (l *Loop) handleInboundUpsert(msg map[string]any) {
 	l.markSuppressed(path, sha)
 	l.recordInbound(msg, path, sha)
 	if materialised {
-		l.sendConflict(effective, msg, conflictPath)
+		l.sendConflict(ctx, effective, msg, conflictPath)
 	}
 	if len(pendingACKs) > 0 {
 		for _, ackMsgID := range pendingACKs {
-			l.sendAck(ackMsgID, msg)
+			l.sendAck(ctx, ackMsgID, msg)
 		}
 	} else {
-		l.sendAck(stringField(msg, "msg_id"), msg)
+		l.sendAck(ctx, stringField(msg, "msg_id"), msg)
 	}
 }
 
-func (l *Loop) handleInboundDelete(msg map[string]any) {
+func (l *Loop) handleInboundDelete(ctx context.Context, msg map[string]any) {
 	path, err := validateRelPath(stringField(msg, "path"))
 	if err != nil {
 		l.cfg.Logger.Printf("syncloop: reject inbound delete path: %v", err)
 		return
 	}
 	if l.ignored(path) {
-		l.sendAck(stringField(msg, "msg_id"), msg)
+		l.sendAck(ctx, stringField(msg, "msg_id"), msg)
 		return
 	}
 	current, exists := l.currentHash(path)
@@ -959,9 +987,9 @@ func (l *Loop) handleInboundDelete(msg map[string]any) {
 	l.markSuppressed(path, "")
 	l.recordInbound(msg, path, "")
 	if materialised {
-		l.sendConflict(effective, msg, conflictPath)
+		l.sendConflict(ctx, effective, msg, conflictPath)
 	}
-	l.sendAck(stringField(msg, "msg_id"), msg)
+	l.sendAck(ctx, stringField(msg, "msg_id"), msg)
 }
 
 // preserveInboundConflict materialises whatever local version currently exists
@@ -1011,7 +1039,7 @@ func (l *Loop) preserveInboundConflict(
 	return effective, renamed, true, nil
 }
 
-func (l *Loop) sendConflict(c reconciler.Conflict, inbound map[string]any, conflictPath string) {
+func (l *Loop) sendConflict(ctx context.Context, c reconciler.Conflict, inbound map[string]any, conflictPath string) {
 	eventID := stringField(inbound, "event_id")
 	if eventID == "" {
 		eventID, _ = newUUID()
@@ -1033,7 +1061,7 @@ func (l *Loop) sendConflict(c reconciler.Conflict, inbound map[string]any, confl
 		"base_sha256":         c.BaseSHA,
 		"local_conflict_path": conflictPath,
 	}
-	l.sendTracked(msg, eventID, "", false)
+	l.sendTracked(ctx, msg, eventID, "", false)
 }
 
 func (l *Loop) recordInbound(msg map[string]any, path, sha string) {
@@ -1059,7 +1087,7 @@ func (l *Loop) recordInbound(msg map[string]any, path, sha string) {
 	}
 }
 
-func (l *Loop) sendAck(ackMsgID string, inbound map[string]any) {
+func (l *Loop) sendAck(ctx context.Context, ackMsgID string, inbound map[string]any) {
 	if ackMsgID == "" {
 		return
 	}
@@ -1078,7 +1106,7 @@ func (l *Loop) sendAck(ackMsgID string, inbound map[string]any) {
 		"applied_revision": revision,
 		"timestamp":        time.Now().UTC().Format(time.RFC3339),
 	}
-	if err := l.cfg.Transport.Send(msg); err != nil {
+	if err := l.cfg.Transport.Send(ctx, msg); err != nil {
 		l.cfg.Logger.Printf("syncloop: send ack %s: %v", ackMsgID, err)
 	}
 }

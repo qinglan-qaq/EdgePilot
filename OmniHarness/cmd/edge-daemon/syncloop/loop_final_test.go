@@ -25,7 +25,7 @@ func TestEmptyFileRoundTrip(t *testing.T) {
 	emptySHA := digest(nil)
 	inboundID := "00000000-0000-4000-8000-000000000b01"
 
-	loop.HandleMessage(upsertMessage(inboundID, "empty.txt", nil, ""))
+	loop.HandleMessage(context.Background(), upsertMessage(inboundID, "empty.txt", nil, ""))
 
 	if data := readFile(t, local, "empty.txt"); len(data) != 0 {
 		t.Fatalf("inbound empty file has %d bytes", len(data))
@@ -250,7 +250,7 @@ func TestOverflowRequestsReconcileAndClearsFlag(t *testing.T) {
 		t.Fatalf("HELLO missing manifest: %#v", hello[0])
 	}
 
-	loop.HandleMessage(map[string]any{
+	loop.HandleMessage(context.Background(), map[string]any{
 		"msg_id":       "00000000-0000-4000-8000-000000000b21",
 		"workspace_id": workspaceID,
 		"device_id":    "cloud-gateway",
@@ -285,7 +285,7 @@ func TestConflictUpsertPreservesNewerLocalEdit(t *testing.T) {
 	msg := upsertMessage("00000000-0000-4000-8000-000000000b31", "a.py", cloud, digest([]byte("older local\n")))
 	msg["conflict"] = conflictPush(digest([]byte("base\n")), digest([]byte("older local\n")), digest(cloud))
 
-	loop.HandleMessage(msg)
+	loop.HandleMessage(context.Background(), msg)
 
 	if got := readFile(t, local, "a.py"); !bytes.Equal(got, cloud) {
 		t.Fatalf("cloud version = %q", got)
@@ -323,7 +323,7 @@ func TestConflictDeletePreservesNewerLocalEdit(t *testing.T) {
 		"conflict":     conflictPush(digest([]byte("base\n")), digest([]byte("older local\n")), ""),
 	}
 
-	loop.HandleMessage(msg)
+	loop.HandleMessage(context.Background(), msg)
 
 	if _, err := os.Stat(filepath.Join(local, "a.py")); !os.IsNotExist(err) {
 		t.Fatalf("delete did not remove path: %v", err)
@@ -342,7 +342,7 @@ func TestCloudPushWithoutBaseOntoExistingLocalConflicts(t *testing.T) {
 	writeFile(t, local, "a.py", localData)
 	cloud := []byte("cloud\n")
 
-	loop.HandleMessage(upsertMessage("00000000-0000-4000-8000-000000000b51", "a.py", cloud, ""))
+	loop.HandleMessage(context.Background(), upsertMessage("00000000-0000-4000-8000-000000000b51", "a.py", cloud, ""))
 
 	if got := readFile(t, local, "a.py"); !bytes.Equal(got, cloud) {
 		t.Fatalf("cloud version = %q", got)
@@ -460,7 +460,7 @@ func TestPermanentSyncConflictForcesReconcileWithoutClearingBase(t *testing.T) {
 	case <-time.After(testTimeout):
 		t.Fatal("reconcile HELLO was not sent")
 	}
-	loop.HandleMessage(map[string]any{
+	loop.HandleMessage(context.Background(), map[string]any{
 		"msg_id":       "00000000-0000-4000-8000-000000000b63",
 		"workspace_id": workspaceID,
 		"device_id":    "cloud-gateway",
