@@ -1,0 +1,2 @@
+# Fixtures assert exact git blob hashes; force LF on every platform.
+OmniHarness/tests/fixtures/workspace-mini/** text eol=lf

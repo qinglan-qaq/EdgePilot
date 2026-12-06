@@ -1,0 +1,68 @@
+# Minimal, hardened workspace-engine deployment example (P1).
+#
+# - The engine reaches Docker only through docker-socket-proxy; the raw socket
+#   is mounted into the proxy (read-only), never into workspace-engine.
+# - `workspace_data` is the only volume mounted into sandboxes. Engine Git
+#   metadata lives in the private `harness_meta` volume, which is never exposed
+#   to a sandbox.
+# - Run the one-time ownership job on existing volumes:
+#     docker run --rm -v workspace_data:/data/workspaces \
+#       -v harness_meta:/data/harness_meta alpine:3.20 \
+#       sh -c 'chown -R 10001:10001 /data/workspaces /data/harness_meta'
+name: omniharness-engine
+
+services:
+  workspace-engine:
+    build:
+      context: ..
+      dockerfile: workspace/Dockerfile.engine
+    environment:
+      HARNESS_WORKSPACES_ROOT: /data/workspaces
+      HARNESS_META_ROOT: /data/harness_meta
+      HARNESS_ENGINE_TOKEN: ${HARNESS_ENGINE_TOKEN:-dev-token}
+      HARNESS_VOLUME_NAME: workspace_data
+      DOCKER_HOST: tcp://docker-proxy:2375
+    volumes:
+      - workspace_data:/data/workspaces
+      - harness_meta:/data/harness_meta
+    ports:
+      - "127.0.0.1:8101:8101"
+    depends_on:
+      docker-proxy:
+        condition: service_started
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import json, os, urllib.request
+          req = urllib.request.Request(
+              "http://127.0.0.1:8101/health",
+              headers={"Authorization": "Bearer " + os.environ.get("HARNESS_ENGINE_TOKEN", "dev-token")},
+          )
+          body = json.load(urllib.request.urlopen(req, timeout=2))
+          raise SystemExit(0 if body.get("docker") == "ok" else 1)
+      interval: 10s
+      timeout: 3s
+      retries: 6
+
+  docker-proxy:
+    image: tecnativa/docker-socket-proxy:0.2
+    environment:
+      CONTAINERS: "1"
+      EXEC: "1"
+      IMAGES: "1"
+      INFO: "1"
+      NETWORKS: "1"
+      VERSION: "1"
+      VOLUMES: "1"
+      POST: "1"
+      DELETE: "1"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
+volumes:
+  workspace_data:
+    name: workspace_data
+  harness_meta:

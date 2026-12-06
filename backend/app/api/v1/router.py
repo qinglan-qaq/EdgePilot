@@ -6,6 +6,7 @@ from app.api.v1.auth import router as auth_router
 from app.api.v1.dashboard import router as dashboard_router
 from app.api.v1.devices import router as devices_router
 from app.api.v1.events import router as events_router
+from app.api.v1.harness import router as harness_router
 from app.api.v1.knowledge import router as knowledge_router
 from app.api.v1.models import router as models_router
 from app.api.v1.nodes import router as nodes_router
@@ -34,6 +35,7 @@ api_router.include_router(workflows_router)
 api_router.include_router(runs_router)
 api_router.include_router(knowledge_router)
 api_router.include_router(vision_router)
+api_router.include_router(harness_router)
 api_router.include_router(observability_router)
 api_router.include_router(analytics_router)
 api_router.include_router(prompts_router)

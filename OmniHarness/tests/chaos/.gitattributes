@@ -1,0 +1,2 @@
+# Keep the container bind-mounted init script LF-only on every platform.
+*.sh text eol=lf

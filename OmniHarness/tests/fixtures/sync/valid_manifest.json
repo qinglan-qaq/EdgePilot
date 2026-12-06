@@ -1,0 +1,18 @@
+[
+  {
+    "path": "src/a.py",
+    "sha256": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+    "size": 6,
+    "mode": 420,
+    "deleted": false,
+    "last_synced_sha256": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+  },
+  {
+    "path": "src/gone.py",
+    "sha256": "9418871e2efab0a38163e0e6134883ca9c59c6ff934c29ef1de88595e0bf3ee0",
+    "size": 6,
+    "mode": 420,
+    "deleted": true,
+    "last_synced_sha256": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+  }
+]

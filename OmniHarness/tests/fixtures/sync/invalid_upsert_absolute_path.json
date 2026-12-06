@@ -1,0 +1,15 @@
+{
+  "msg_id": "00000000-0000-4000-8000-000000000501",
+  "event_id": "00000000-0000-4000-8000-000000000502",
+  "workspace_id": "ws1",
+  "device_id": "edge-1",
+  "revision": 0,
+  "operation": "UPSERT",
+  "path": "/etc/passwd",
+  "sha256": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+  "patch_or_content": {
+    "kind": "full",
+    "data_b64": "aGVsbG8K"
+  },
+  "timestamp": "2026-12-04T00:00:00Z"
+}

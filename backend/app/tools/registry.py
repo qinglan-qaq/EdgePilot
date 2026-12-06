@@ -44,6 +44,10 @@ class ToolContext:
         permission_scope: Agent 级权限上限；None 表示不额外收紧。
         trace_id: 关联的 trace；缺省时审计服务回退到 request_id。
         idempotency_key: 幂等键（工作流节点为 ``run:node``）；None 表示不声明。
+        tool_call_id: 本次工具调用的稳定 ID；Harness 门禁用它作为 checkpoint
+            的 ``step_id``，同一调用重试时复用同一 checkpoint。
+        workspace_id: Harness workspace；Harness 工具门禁用它获取租约并绑定
+            沙箱/快照。非 Harness 工具可忽略。
     """
 
     agent_id: int | None = None
@@ -54,6 +58,8 @@ class ToolContext:
     permission_scope: str | None = None
     trace_id: str | None = None
     idempotency_key: str | None = None
+    tool_call_id: str | None = None
+    workspace_id: str | None = None
 
 
 @dataclass
@@ -85,6 +91,7 @@ class ToolSpec:
     description: str | None = None
     source: str = "local"
     enabled: bool = True
+    audit_builder: Callable[..., dict] | None = None
     extra: dict = field(default_factory=dict)
 
     def public_dict(self) -> dict:
@@ -152,6 +159,7 @@ class ToolRegistry:
         description: str | None = None,
         source: str = "local",
         enabled: bool = True,
+        audit_builder: Callable[..., dict] | None = None,
     ) -> ToolSpec:
         """注册/覆盖一个工具。handler 可为同步或异步，签名 ``(args)`` 或 ``(args, ctx)``。"""
         if not tool_id:
@@ -175,6 +183,7 @@ class ToolRegistry:
             description=description or _docstring_summary(handler),
             source=source,
             enabled=enabled,
+            audit_builder=audit_builder,
         )
         self._specs[tool_id] = spec
         return spec
@@ -442,6 +451,25 @@ class ToolRegistry:
                 "attempts": result.attempts,
                 "ok": result.ok,
             }
+            if spec.audit_builder is not None:
+                try:
+                    custom = spec.audit_builder(
+                        spec, ctx, args, result
+                    )
+                except Exception as exc:  # noqa: BLE001 - 审计降级不阻断
+                    logger.warning(
+                        "tool audit builder failed (tool=%s): %s",
+                        spec.tool_id,
+                        exc,
+                    )
+                    custom = {
+                        "tool_id": spec.tool_id,
+                        "version": spec.version,
+                        "attempts": result.attempts,
+                        "ok": result.ok,
+                    }
+                if isinstance(custom, dict):
+                    detail = custom
             try:
                 if ctx.session is not None:
                     await AuditService.write(

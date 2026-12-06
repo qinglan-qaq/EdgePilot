@@ -1,0 +1,13 @@
+{
+  "msg_id": "00000000-0000-4000-8000-000000000201",
+  "workspace_id": "ws1",
+  "device_id": "cloud-gateway",
+  "revision": 3,
+  "operation": "ERROR",
+  "code": "sync_conflict",
+  "message": "create-only upsert would overwrite existing cloud content",
+  "retryable": false,
+  "ack_msg_id": "00000000-0000-4000-8000-000000000101",
+  "event_id": "00000000-0000-4000-8000-000000000102",
+  "timestamp": "2026-12-04T00:00:01Z"
+}

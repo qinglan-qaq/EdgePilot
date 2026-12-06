@@ -124,6 +124,8 @@ class WorkflowEngine:
         tracer: 观测 tracer；默认进程级 ``get_tracer()``。
         agent_runner: Agent 执行函数；默认 ``app.agents.base.run_agent``。
         tool_executor: 工具执行函数；默认默认注册表的 ``execute``。
+        harness_executor: Harness 任务执行函数；默认延迟导入
+            ``app.harness.workflow.get_harness_executor()``。
         sleep: 退避函数；默认 ``asyncio.sleep``（测试注入以避免真实等待）。
         now: 时钟；默认 UTC ``datetime.now``（测试注入固定时间）。
         stale_after_s: 节点租约过期秒数；默认取 ``workflow_stale_after_s``。
@@ -141,6 +143,7 @@ class WorkflowEngine:
         tracer: Any | None = None,
         agent_runner: Callable[..., Any] | None = None,
         tool_executor: Callable[..., Any] | None = None,
+        harness_executor: Callable[..., Any] | None = None,
         sleep: Callable[[float], Any] | None = None,
         now: Callable[[], datetime] | None = None,
         stale_after_s: int | None = None,
@@ -152,6 +155,7 @@ class WorkflowEngine:
         self.tracer = tracer if tracer is not None else get_tracer()
         self.agent_runner = agent_runner or run_agent
         self.tool_executor = tool_executor or get_default_registry().execute
+        self.harness_executor = harness_executor
         self.sleep = sleep or asyncio.sleep
         self.now = now or (lambda: datetime.now(timezone.utc))
         self.stale_after_s = (
@@ -593,6 +597,7 @@ class WorkflowEngine:
             tool: 走工具注册表，产生 tool span 与 tool_calls；
             condition: 表达式求值，后继边按 when 分流；
             approval: 暂停运行、释放 worker、保持 trace 开启；
+            harness_task: 通过注入的执行器启动 Harness run 并等待终态；
             end: 透传单前驱输出并结束。
 
         Args:
@@ -618,6 +623,8 @@ class WorkflowEngine:
             return await self._execute_condition(run, node, row)
         if node_type == "approval":
             return await self._execute_approval(run, node, row)
+        if node_type == "harness_task":
+            return await self._execute_harness_task(run, node, row)
         if node_type == "end":
             return await self._execute_end(run, node, row)
         return await self._fail_node(
@@ -855,6 +862,19 @@ class WorkflowEngine:
         # 关键节点 1：先抢占租约再写 waiting_approval，避免重复投递写两遍。
         if not await self._mark_running(row):
             return _NodeResult("busy")
+        # 关联 Harness run 时，挂起前必须先落 checkpoint；失败则不挂起。
+        try:
+            from app.harness.approval import (
+                checkpoint_harness_for_workflow_run,
+            )
+
+            await checkpoint_harness_for_workflow_run(
+                self.session, run, str(node.get("id"))
+            )
+        except Exception as exc:  # noqa: BLE001 - 统一收敛为节点失败
+            return await self._fail_node(
+                row, "harness_checkpoint_failed", str(exc)
+            )
         now = self._now()
         timeout_ms = _positive_int(
             node.get("timeout_ms"), DEFAULT_APPROVAL_TIMEOUT_MS
@@ -909,6 +929,120 @@ class WorkflowEngine:
         # span_id 必须随节点行落库：恢复执行时依赖它补关审批 span。
         await self.session.commit()
         return _NodeResult("waiting_approval")
+
+    # ------------------------------------------------------------ harness task
+    async def _execute_harness_task(
+        self, run: WorkflowRun, node: dict[str, Any], row: WorkflowNodeRun
+    ) -> _NodeResult:
+        """通过注入的 Harness 执行器启动一次独立 run，并映射其终态。
+
+        ``input_map`` 解析出的键覆盖节点 ``task`` 中的同名键；执行器返回
+        ``{run_id, status, output?, trace_id?, error?}``。只有 ``COMPLETED`` 成功；
+        其余状态（含 ``WAITING_APPROVAL``）都收敛为节点失败，避免产生没有
+        approvers/expires_at 的不可处理审批等待。
+        """
+        workspace_id = node.get("workspace_id")
+        if not isinstance(workspace_id, str) or not workspace_id.strip():
+            return await self._fail_node(
+                row, "harness_task_error", "harness_task 节点缺少 workspace_id"
+            )
+        base_task = node.get("task")
+        if not isinstance(base_task, dict) or not base_task:
+            return await self._fail_node(
+                row, "harness_task_error", "harness_task 节点缺少非空 task"
+            )
+        try:
+            resolved = self._resolve_input_map(node, run)
+        except ExpressionError as exc:
+            return await self._fail_node(row, "expression_error", exc.message)
+        except Exception as exc:  # noqa: BLE001
+            return await self._fail_node(
+                row, "expression_error", f"{type(exc).__name__}: {exc}"
+            )
+
+        task = {**base_task, **resolved}
+        tools = node.get("tools")
+        if not isinstance(tools, list):
+            tools = []
+        config = node.get("config")
+        if not isinstance(config, dict):
+            config = None
+
+        executor = self.harness_executor
+        if executor is None:
+            # 延迟导入：HARNESS_ENABLED=false 时引擎/测试完全不加载 harness 链路。
+            from app.harness.workflow import get_harness_executor
+
+            executor = get_harness_executor()
+            self.harness_executor = executor
+
+        async def attempt(span: Any) -> _NodeResult:
+            _safe(
+                span.set_input,
+                {
+                    "task": task,
+                    "workspace_id": workspace_id,
+                    "tools": tools,
+                },
+            )
+            try:
+                result = await executor(
+                    task=task,
+                    workspace_id=workspace_id,
+                    tools=tools,
+                    config=config,
+                    workflow_run=run,
+                    session=self.session,
+                )
+            except Exception as exc:  # noqa: BLE001 - 节点异常必须落库为失败
+                logger.exception(
+                    "Harness 任务执行异常（run_id=%s, node_id=%s）",
+                    run.id,
+                    row.node_id,
+                )
+                return _NodeResult(
+                    "failed",
+                    error=(
+                        "harness_task_error: "
+                        f"{type(exc).__name__}: {exc}"
+                    ),
+                    error_code="harness_task_error",
+                )
+            if not isinstance(result, dict):
+                return _NodeResult(
+                    "failed",
+                    error="harness_task_error: 执行器返回非对象",
+                    error_code="harness_task_error",
+                )
+
+            status = result.get("status")
+            if status != "COMPLETED":
+                # harness_task 不承担人工审批语义：WAITING_APPROVAL 若直接挂起
+                # 节点，会因为没有 approvers/expires_at 而无法被 decide/expire
+                # 处理，运行将永久卡住。按计划把所有非 COMPLETED 收敛为失败。
+                code = (
+                    "harness_task_failed"
+                    if status == "FAILED"
+                    else "harness_task_error"
+                )
+                detail = result.get("error") or f"harness run 状态为 {status}"
+                return _NodeResult(
+                    "failed",
+                    error=f"{code}: {detail}",
+                    error_code=code,
+                )
+
+            ok, safe_output = _json_safe(result)
+            if not ok:
+                return _NodeResult(
+                    "failed",
+                    error="output_not_json: 输出无法序列化为 JSON",
+                    error_code="output_not_json",
+                )
+            _safe(span.set_output, safe_output)
+            return _NodeResult("succeeded", output=safe_output)
+
+        return await self._run_with_retries(run, node, row, attempt)
 
     # ---------------------------------------------------------- 重试与收口
     async def _run_with_retries(
@@ -1003,6 +1137,15 @@ class WorkflowEngine:
                 await self._stop_heartbeat(heartbeat)
 
             # 关键节点 4：成功结果落库前再检查一次取消；取消优先于成功。
+            if outcome.status == "waiting_approval":
+                # 只有执行器显式声明等待审批才挂起；不能伪造等待状态。
+                row.status = "waiting_approval"
+                row.heartbeat_at = self._now()
+                run.status = "waiting_approval"
+                run.finished_at = None
+                await self.session.commit()
+                _safe(span.finish, "waiting_approval")
+                return outcome
             if outcome.status == "succeeded":
                 if await self._cancelled_after_execution(run):
                     return _NodeResult("cancelled")
