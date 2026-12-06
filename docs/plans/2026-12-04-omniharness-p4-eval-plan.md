@@ -574,6 +574,13 @@ git commit -m "docs(eval): Phase 4 收口与架构图同步"
 
 ---
 
+## 实际执行记录（2026-12-07 修复批次）
+
+- 分支 `fix/p1-p5-critical`，基线 HEAD `3eb5b56`。本批相关提交：`3eb5b56`（RunView 真实投影、列表分页、second rewind ledger 等）。
+- `cd OmniHarness && python -m pytest tests/eval -q` → `103 passed in 56.36s`（退出码 0）。
+- P4-R5 实际状态为 `PARTIAL`：`SANDBOX_LIVE` 在控制面返回 typed `not_implemented`，Inspector 已删除 Live 选项；`test_replayer_live.py` 与 replayer 代码仍在，但不是可交付/演示路径。
+- 原始 Task 1–6 复选框是初始计划模板，未逐项回填；本批以真实门禁输出与提交哈希为准。
+
 ## 自检
 
 - Spec 覆盖：P4-R1–R7 对应 Task 1–6；S8 对应 Task 3/4。

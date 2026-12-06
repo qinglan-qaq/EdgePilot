@@ -1001,6 +1001,13 @@ git commit -m "feat(runtime): 打断契约与 Phase 3 收口"
 
 ---
 
+## 实际执行记录（2026-12-07 修复批次）
+
+- 分支 `fix/p1-p5-critical`，基线 HEAD `3eb5b56`。本批修复提交：`effbf9a`（cancel 先标记/取消 child/强杀再短超时 await；LLM reservation_id 集合）、`80c5f3b`（崩溃中未完成工具停泊 `WAITING_APPROVAL`，声明 exec 同路径 last-writer-wins）。
+- `cd OmniHarness && python -m pytest tests/runtime -q` → `170 passed in 12.12s`（退出码 0）。
+- P3-R1 实际状态为 `PARTIAL`：崩溃 mid-tool 的未完成 `TOOL_REQUEST` 会被标记 blocked 并停在 `WAITING_APPROVAL`，要求人工显式 `skip` 或 `retry`（`retry` 仅放行一次）；不是全自动恢复。
+- 原始 Task 1–9 复选框是初始计划模板，未逐项回填；本批以真实门禁输出与提交哈希为准。
+
 ## 自检
 
 - Spec 覆盖：P3-R1–R13 对应 Task 1–9；S7 对应 Task 8。

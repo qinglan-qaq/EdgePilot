@@ -737,6 +737,18 @@ git commit -m "docs(chaos): Phase 5 四场景验收与文档收口"
 
 ---
 
+## 实际执行记录（2026-12-07 修复批次）
+
+- 分支 `fix/p1-p5-critical`，基线 HEAD `3eb5b56`。本批相关提交：`3eb5b56`（诚实 replay/status 投影、分页列表、Inspector 移除 Live option）。
+- `cd OmniHarness && python -m pytest tests/harness_control tests/chaos -q` → `98 passed in 11.62s`（退出码 0）。
+- `cd OmniHarness && python tests/chaos/e2e_showcase.py` → `4/4 PASS in 22.98s`（预算 180s，退出码 0），artifact `OmniHarness/tests/chaos/artifacts/20261207-022905`；脱敏汇总见 `OmniHarness/tests/chaos/artifacts/summary.json`。
+- `cd backend && HARNESS_ENABLED=true python -m pytest tests/integration/test_harness_tools.py tests/integration/test_harness_api.py -q` → `38 passed in 45.60s`（退出码 0）。
+- `cd backend && HARNESS_ENABLED=false python -m pytest -q` 在本机超过 580s；无包装运行超 13 分钟被终止。缓存全量结果记录 16 个失败（`test_workflows_api.py` 14 + `test_heartbeat.py` 1 + `rate_limit` 1），失败文件单跑为 `27 passed, 1 failed`（仅 rate_limit `DID NOT RAISE`）；另有 `test_redis_reachable` 因本机无 Redis 失败。均非本批 harness 路径，按环境/并发问题记录，未削弱测试。
+- `cd web && npm test -- --run` → 退出码 0（本机 npm 未输出摘要）；直接 `node node_modules/vitest/vitest.mjs run` → `26 passed` 文件 / `221 passed` 用例（退出码 0）。
+- `docker compose -f OmniHarness/tests/chaos/docker-compose.showcase.yml config -q` → 退出码 0。
+- P5-R1 保持 `PARTIAL`：`register_harness_tools` 没有生产调用者，默认 registry 不含 `harness.*`。P5-R2 保持 `PARTIAL`：Live 选项已删除，列表 `workspace_commit` 当前故意为空、等待 schema 工作。
+- 原始 Task 1–9 复选框是初始计划模板，未逐项回填；本批以真实门禁输出与提交哈希为准。
+
 ## 自检
 
 - **Spec 覆盖：** §10.1 集成策略 → Task 4/5/6；§10.2 API/模型 → Task 1/2/4；§10.3 Inspector → Task 7；§10.4 Compose → Task 8；§10.5 四场景 → Task 9；§10.6 测试表 → Task 4/5/6/7/9；§10.7 图 → Task 9。
