@@ -8,7 +8,9 @@ events and bounded polling; there are no fixed-duration sleeps.
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
+import time
 from datetime import datetime, timezone
 
 import pytest
@@ -98,6 +100,73 @@ class GatedTools(FakeTools):
         self.executions.append(name)
         self.started.set()
         await self.gate.wait()
+        return ToolResult(ok=True, data={"name": name})
+
+
+class ExecBlockingSandbox:
+    """Sandbox double whose exec can only stop when the child task is cancelled.
+
+    ``kill_process_group`` records the kill but does not unblock the exec, so
+    the child completes only after ``task.cancel()`` was sent *and* the kill was
+    recorded.
+    """
+
+    def __init__(self) -> None:
+        self.events: list[str] = []
+        self.kill_calls: list[tuple[str, int | None]] = []
+        self.exec_started = asyncio.Event()
+        self.never = asyncio.Event()
+
+    async def exec_command(self, sandbox_id: str, command: str):
+        self.exec_started.set()
+        try:
+            await self.never.wait()
+        finally:
+            self.events.append("child_done")
+
+    async def kill_process_group(
+        self, sandbox_id: str, pgid: int | None = None
+    ) -> None:
+        self.kill_calls.append((sandbox_id, pgid))
+        self.events.append("kill")
+
+
+class StubbornExecSandbox:
+    """Sandbox double whose exec ignores cancellation and never exits on its own."""
+
+    def __init__(self) -> None:
+        self.events: list[str] = []
+        self.kill_calls: list[tuple[str, int | None]] = []
+        self.exec_started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def exec_command(self, sandbox_id: str, command: str):
+        self.exec_started.set()
+        while True:
+            try:
+                await self.release.wait()
+                return {"exit_code": 0}
+            except asyncio.CancelledError:
+                # Simulate a child that suppresses cancellation.
+                continue
+
+    async def kill_process_group(
+        self, sandbox_id: str, pgid: int | None = None
+    ) -> None:
+        self.kill_calls.append((sandbox_id, pgid))
+        self.events.append("kill")
+
+
+class SandboxExecTools(FakeTools):
+    """Tool fake that blocks inside the sandbox's ``exec_command``."""
+
+    def __init__(self, sandbox) -> None:
+        super().__init__()
+        self.sandbox = sandbox
+
+    async def execute(self, name: str, args: dict, ctx) -> ToolResult:
+        self.executions.append(name)
+        await self.sandbox.exec_command("sb-exec", "sleep 60")
         return ToolResult(ok=True, data={"name": name})
 
 
@@ -465,6 +534,145 @@ async def test_cancel_marks_failed_and_releases_sandbox(
     assert len(events_of(store, run_id, "RUN_FINISHED")) == 1
     assert sandbox.killed == [("sb-cancel", None)]
     assert store.load_events(run_id)[-1]["type"] == "RUN_FINISHED"
+
+
+@pytest.mark.asyncio
+async def test_cancel_awaits_active_child_before_terminal(
+    store: SQLiteStateStore,
+) -> None:
+    """Cancel kills the process group before it awaits the in-flight child."""
+    run_id = "run-cancel-child"
+    sandbox = ExecBlockingSandbox()
+    tools = SandboxExecTools(sandbox)
+    runtime = make_runtime(
+        store,
+        ScriptedLLM([LLMResponse(tool_calls=[tool_call("c1")])]),
+        tools,
+        sandbox=sandbox,
+    )
+
+    task = asyncio.create_task(
+        runtime.start(
+            {"goal": "blocked in exec", "sandbox_id": "sb-exec"},
+            run_id=run_id,
+        )
+    )
+    await wait_for(sandbox.exec_started.is_set)
+
+    started = time.monotonic()
+    await asyncio.wait_for(runtime.cancel(run_id), timeout=1.0)
+    elapsed = time.monotonic() - started
+
+    # The kill must be recorded before the child finishes, and cancel must not
+    # return while the child is still running.
+    assert elapsed < 1.0
+    assert sandbox.events[:2] == ["kill", "child_done"], sandbox.events
+    assert sandbox.kill_calls == [("sb-exec", None)]
+    assert await runtime.status(run_id) == RunState.FAILED
+
+    result = await asyncio.wait_for(task, timeout=2.0)
+    assert result.status == RunState.FAILED
+    assert result.error_code == "cancelled"
+    assert events_of(store, run_id, "RUN_FINISHED")[-1]["payload"][
+        "error_code"
+    ] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_cancel_releases_run_lock_when_child_times_out(
+    store: SQLiteStateStore, caplog
+) -> None:
+    """A child that suppresses cancellation cannot keep the run lock hostage."""
+    run_id = "run-cancel-stubborn"
+    sandbox = StubbornExecSandbox()
+    runtime = make_runtime(
+        store,
+        ScriptedLLM([LLMResponse(tool_calls=[tool_call("c1")])]),
+        SandboxExecTools(sandbox),
+        sandbox=sandbox,
+    )
+
+    task = asyncio.create_task(
+        runtime.start(
+            {"goal": "stubborn child", "sandbox_id": "sb-stubborn"},
+            run_id=run_id,
+        )
+    )
+    await wait_for(sandbox.exec_started.is_set)
+
+    with caplog.at_level(logging.WARNING, logger="runtime.engine"):
+        started = time.monotonic()
+        await asyncio.wait_for(runtime.cancel(run_id), timeout=3.0)
+        elapsed = time.monotonic() - started
+
+    # The bounded await returns (it did not hang on the stubborn child) and the
+    # timeout is surfaced as a warning, not as a silent success.
+    assert elapsed < 3.0
+    assert any(
+        "did not stop" in record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+    )
+    assert await runtime.status(run_id) == RunState.FAILED
+
+    # The run lock is free: a subsequent operation can acquire it.
+    lock = runtime._lock_for(run_id)
+    assert await asyncio.wait_for(lock.acquire(), timeout=1.0)
+    lock.release()
+
+    # Let the stubborn child return late so the loop can unwind cleanly.
+    sandbox.release.set()
+    result = await asyncio.wait_for(task, timeout=3.0)
+    assert result.status == RunState.FAILED
+
+
+@pytest.mark.asyncio
+async def test_cancel_survives_child_exception(
+    store: SQLiteStateStore, caplog
+) -> None:
+    """A child that already failed must not abort the CANCEL/FAILED trail."""
+    run_id = "run-cancel-child-error"
+    tools = GatedTools()
+    runtime = make_runtime(
+        store,
+        ScriptedLLM([LLMResponse(tool_calls=[tool_call("c1")])]),
+        tools,
+        sandbox=FakeSandbox(),
+    )
+    task = asyncio.create_task(
+        runtime.start(
+            {"goal": "child error", "sandbox_id": "sb-err"}, run_id=run_id
+        )
+    )
+    await wait_for(tools.started.is_set)
+
+    async def explode() -> None:
+        raise RuntimeError("child exploded during cancel")
+
+    failed_child = asyncio.create_task(explode())
+    await wait_for(failed_child.done)
+    # Simulate a child that completed with an exception at the same moment the
+    # cancel path observes it.
+    runtime._current_tasks[run_id]["task"] = failed_child
+
+    with caplog.at_level(logging.WARNING, logger="runtime.engine"):
+        await asyncio.wait_for(runtime.cancel(run_id), timeout=3.0)
+
+    assert await runtime.status(run_id) == RunState.FAILED
+    finished = events_of(store, run_id, "RUN_FINISHED")
+    assert len(finished) == 1
+    assert finished[0]["payload"]["status"] == RunState.FAILED.value
+    assert finished[0]["payload"]["error_code"] == "cancelled"
+    assert any(
+        "failed while being cancelled" in record.getMessage()
+        for record in caplog.records
+    )
+
+    # Let the real (gated) child return so the loop can unwind.
+    tools.gate.set()
+    result = await asyncio.wait_for(task, timeout=3.0)
+    assert result.status == RunState.FAILED
+    assert result.error_code == "cancelled"
 
 
 @pytest.mark.asyncio

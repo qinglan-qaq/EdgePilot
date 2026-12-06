@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from contextlib import suppress
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -23,6 +24,7 @@ from runtime.barge_in import (
     InterruptRequest,
 )
 from runtime.engine import HarnessRuntime
+from runtime.governance import BudgetConfig, BudgetGuard
 from runtime.models import (
     HarnessError,
     LLMResponse,
@@ -236,6 +238,46 @@ class StubbornTools(FakeTools):
             except asyncio.CancelledError:
                 return ToolResult(ok=True, data={"late": "discard-me"})
         return await super().execute(name, args, ctx)
+
+
+class RecordingReleaseGuard(BudgetGuard):
+    """Real guard that also records which reservation ids were released."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.released_ids: list[str] = []
+
+    def release_llm(self, run_id: str, reservation_id: str | None = None) -> int:
+        released = super().release_llm(run_id, reservation_id)
+        if reservation_id is not None:
+            self.released_ids.append(reservation_id)
+        return released
+
+
+class BlockingBudgetGuard(BudgetGuard):
+    """Real guard whose first ``check_llm`` blocks in its worker thread."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.calls = 0
+        self._call_lock = threading.Lock()
+
+    def check_llm(
+        self,
+        run_id: str,
+        estimated_tokens: int = 0,
+        reservation_id: str | None = None,
+    ) -> str:
+        with self._call_lock:
+            self.calls += 1
+            block = self.calls == 1
+        if block:
+            self.entered.set()
+            if not self.release.wait(timeout=5):
+                raise AssertionError("budget gate was never released")
+        return super().check_llm(run_id, estimated_tokens, reservation_id)
 
 
 SIDE_EFFECT_SPECS = [
@@ -609,6 +651,128 @@ def assert_balanced_tool_history(messages: list[dict]) -> None:
     ]
     assert sorted(call_ids) == sorted(tool_id for tool_id in tool_ids if tool_id)
     assert len(call_ids) == len(set(call_ids)) == len(tool_ids)
+
+
+@pytest.mark.asyncio
+async def test_five_llm_interrupts_do_not_leak_reservations(
+    store: SQLiteStateStore,
+) -> None:
+    """Every LLM interrupt releases its own reservation id exactly once."""
+    guard = RecordingReleaseGuard(
+        BudgetConfig(reserve_tokens_per_llm=100), clock=lambda: 0.0
+    )
+    workspace = FakeWorkspace()
+    sandbox = FakeSandbox()
+    tools = FakeTools()
+    # Calls 1-5 are interrupted while gated; call 6 finishes the run.
+    llm = MultiGateLLM(
+        [LLMResponse(content="done", usage={"total_tokens": 7})],
+        gate_calls={1, 2, 3, 4, 5},
+    )
+    runtime = make_runtime(
+        store, llm, tools, workspace, sandbox, budget=guard
+    )
+    controller = DuplexInterruptController(runtime)
+    run_id = "run-five-interrupts"
+
+    task = asyncio.create_task(
+        runtime.start(
+            {"goal": "five interrupts", "sandbox_id": "sb-five"},
+            run_id=run_id,
+        )
+    )
+    for number in range(1, 6):
+        await wait_for(llm.entered[number].is_set)
+        await controller.interrupt(
+            run_id,
+            InterruptRequest(
+                instruction=f"interrupt-{number}",
+                mode=InterruptMode.APPEND_CONSTRAINT,
+            ),
+        )
+    result = await asyncio.wait_for(task, timeout=10)
+
+    assert result.status == RunState.COMPLETED
+    snapshot = guard.snapshot(run_id)
+    assert snapshot["reserved"] == 0
+    assert guard._runs[run_id].reservations == {}
+    # One release per interrupt; the final response consumed its own id.
+    assert len(guard.released_ids) == 5
+    assert guard.release_llm(run_id) == 0
+
+    # A delayed response carrying an already-released id must not consume or
+    # release anything else.
+    late_run_id = "run-late-reservation"
+    leaked_id = guard.check_llm(late_run_id, 10)
+    assert guard.release_llm(late_run_id, leaked_id) == 100
+    consumed_before = guard.snapshot(late_run_id)["consumed"]
+    late_run = {
+        "total_tokens": 0,
+        "llm_reservation_id": leaked_id,
+        "llm_reserved": False,
+        "messages": [],
+        "interrupt": None,
+    }
+    runtime._runs[late_run_id] = late_run
+    await runtime._record_llm_response(
+        late_run_id,
+        late_run,
+        "late-plan-0",
+        LLMResponse(content=None, usage={"total_tokens": 999}),
+    )
+
+    late_snapshot = guard.snapshot(late_run_id)
+    assert late_snapshot["reserved"] == 0
+    assert late_snapshot["consumed"] == consumed_before
+    assert guard._runs[late_run_id].reservations == {}
+
+
+@pytest.mark.asyncio
+async def test_interrupt_during_llm_reservation_does_not_leak(
+    store: SQLiteStateStore,
+) -> None:
+    """A barge-in landing inside ``check_llm`` must refund that reservation."""
+    guard = BlockingBudgetGuard(
+        BudgetConfig(reserve_tokens_per_llm=100), clock=lambda: 0.0
+    )
+    workspace = FakeWorkspace()
+    sandbox = FakeSandbox()
+    llm = GatedLLM([LLMResponse(content="done")], gate_on_call=99)
+    runtime = make_runtime(
+        store, llm, FakeTools(), workspace, sandbox, budget=guard
+    )
+    controller = DuplexInterruptController(runtime)
+    run_id = "run-reserve-interrupt"
+
+    task = asyncio.create_task(
+        runtime.start(
+            {"goal": "interrupt during reserve", "sandbox_id": "sb-ri"},
+            run_id=run_id,
+        )
+    )
+    await wait_for(guard.entered.is_set)
+    # ``check_llm`` is blocked in a worker thread and no child task exists
+    # yet, so the interrupt has nothing to cancel.
+    assert run_id not in runtime._current_tasks
+
+    interrupt_task = asyncio.create_task(
+        controller.interrupt(
+            run_id,
+            InterruptRequest(
+                instruction="new constraint",
+                mode=InterruptMode.APPEND_CONSTRAINT,
+            ),
+        )
+    )
+    await wait_for(lambda: bool(events_of(store, run_id, "INTERRUPT_REQUESTED")))
+    guard.release.set()
+    await interrupt_task
+
+    result = await asyncio.wait_for(task, timeout=10)
+
+    assert result.status == RunState.COMPLETED
+    assert guard.snapshot(run_id)["reserved"] == 0
+    assert guard._runs[run_id].reservations == {}
 
 
 @pytest.mark.asyncio

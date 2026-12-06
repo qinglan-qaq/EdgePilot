@@ -49,6 +49,11 @@ _SUSPENSION_CODES = frozenset({"budget_exceeded", "loop_detected"})
 
 logger = logging.getLogger(__name__)
 
+# Cancel marks the child and kills the process group before waiting for it.
+# The bounded await is short: a child that cannot be stopped must not keep a
+# control-plane cancel (or the run lock) hostage indefinitely.
+_CANCEL_CHILD_TIMEOUT = 1.0
+
 
 class _RunPaused(Exception):
     """Internal control-flow signal: the loop must stop and stay INTERRUPTED."""
@@ -381,6 +386,13 @@ class HarnessRuntime:
         must never fabricate a FAILED run that was never created.  Only the
         sandbox process group is killed; the runtime never stops or deletes the
         sandbox/workspace volume.
+
+        The order is fixed and must not regress to "await the child, then
+        kill": mark the control flag, mark and cancel the active child, *kill
+        the process group immediately*, then await the child with a short
+        timeout.  A child blocked in sandbox exec can therefore never deadlock
+        the cancel path, and a child that refuses to die only produces a
+        warning instead of keeping the run lock forever.
         """
         run = await self._load_run(run_id)
         if run["status"] in _TERMINAL_STATES:
@@ -389,10 +401,31 @@ class HarnessRuntime:
         control = self._controls.get(run_id)
         if control is not None:
             control.cancel = True
+
+        info = self._current_tasks.get(run_id)
+        child = info.get("task") if info is not None else None
+        if info is not None:
+            info["interrupt_cancelled"] = True
+            interrupt = run.get("interrupt")
+            if interrupt is not None:
+                interrupt["task_cancelled"] = True
+            if child is not None:
+                child.cancel()
+
+        # Kill before awaiting the child: a child blocked in a sandbox exec is
+        # only released by the process-group kill, not by cancellation alone.
+        # The sandbox is released exactly once on this path.
+        await self._release_sandbox(run_id, run)
+        if child is not None:
+            await self._wait_child_dead(run_id, child)
+
+        # Settle stale work only after the child is dead: the abandoned LLM
+        # reservation must never survive the cancel.
         await self._release_pending_llm(run_id)
 
         lock = self._lock_for(run_id)
-        async with lock:
+        await lock.acquire()
+        try:
             if run["status"] in _TERMINAL_STATES:
                 return
             await self._append_locked(run_id, "CANCEL", {"reason": reason})
@@ -403,7 +436,10 @@ class HarnessRuntime:
                 error_code="cancelled",
                 reason=reason,
             )
-        await self._release_sandbox(run_id, run)
+        finally:
+            # A timed-out/stubborn child must not keep this lock hostage; a
+            # later operation must always be able to acquire it.
+            lock.release()
 
     # -- barge-in / duplex interrupt (spec §8.4) ---------------------------
 
@@ -496,11 +532,11 @@ class HarnessRuntime:
     async def cancel_current_task(self, run_id: str) -> dict[str, Any]:
         """Cancel the current LLM/tool coroutine and clean up its side effects.
 
-        The child task is cancelled and awaited for at most five seconds; a
-        task that ignores cancellation and returns anyway is recorded as a
-        stale (discarded) tool result.  The sandbox process group is always
-        killed, and a tool that was executing is rolled back to its pre-call
-        checkpoint.
+        The child is marked, cancelled and then the sandbox process group is
+        killed *before* the bounded await.  A child that ignores cancellation
+        and returns anyway is recorded as a stale (discarded) tool result; a
+        child that refuses to stop only logs a warning.  A tool that was
+        executing is rolled back to its pre-call checkpoint.
         """
         run = self._runs.get(run_id) or {}
         interrupt = run.get("interrupt")
@@ -522,6 +558,9 @@ class HarnessRuntime:
             settlement = {}
             await self._settle_interrupted_tool(run_id, run, settlement)
             result["stale_count"] = int(settlement.get("stale_count") or 0)
+            # A reservation can exist between ``_check_llm`` and child
+            # registration; releasing an absent one is a no-op.
+            await self._release_pending_llm(run_id)
             await self._release_sandbox(run_id, run)
             return result
 
@@ -531,20 +570,19 @@ class HarnessRuntime:
             tool=info.get("tool"),
             step=int(info.get("step") or 0),
         )
+        if info.get("kind") == "llm":
+            # The cancelled child will never return a response: release its
+            # exact reservation id now so the interrupt cannot leak headroom.
+            await self._release_pending_llm(run_id)
         info["interrupt_cancelled"] = True
         if interrupt is not None:
             interrupt["task_cancelled"] = True
-        task: asyncio.Task = info["task"]
-        task.cancel()
-        returned = False
-        value: Any = None
-        try:
-            # Five-second bounded wait; a task that suppresses cancellation and
-            # returns is a late (stale) result rather than a live one.
-            value = await asyncio.wait_for(task, timeout=5)
-            returned = True
-        except (asyncio.CancelledError, asyncio.TimeoutError):
-            returned = False
+        task: asyncio.Task | None = info.get("task")
+        if task is not None:
+            task.cancel()
+        # Kill immediately after cancelling: never await the child first.
+        await self._release_sandbox(run_id, run)
+        returned, value = await self._wait_child_dead(run_id, task)
         result["cancelled"] = True
 
         await self._settle_interrupted_tool(
@@ -554,8 +592,6 @@ class HarnessRuntime:
             late_result=value if returned else None,
         )
         result["stale_count"] = int(info.get("stale_count") or 0)
-
-        await self._release_sandbox(run_id, run)
 
         if info.get("kind") == "tool" and info.get("step_id"):
             rollback = getattr(self.workspace, "rollback_to_step", None)
@@ -971,6 +1007,11 @@ class HarnessRuntime:
         except asyncio.CancelledError:
             if info.get("interrupt_cancelled"):
                 return _CALL_INTERRUPTED
+            # External cancellation (process shutdown, caller task.cancel()):
+            # the child is being torn down too, but the sandbox process group
+            # must be killed so no orphaned command keeps running.
+            if run is not None:
+                await self._release_sandbox(run_id, run)
             raise
         finally:
             if self._current_tasks.get(run_id) is info:
@@ -2819,31 +2860,58 @@ class HarnessRuntime:
             return
         run["budget_started_at"] = started_at
 
-    async def _release_pending_llm(self, run_id: str) -> None:
-        """Refund a reservation whose LLM response will never be recorded."""
-        run = self._runs.get(run_id)
-        if run is None or not run.get("llm_reserved"):
-            return
+    async def _release_reservation(
+        self, run_id: str, reservation_id: str
+    ) -> None:
+        """Refund one exact reservation id through the budget seam."""
         release = (
             getattr(self.budget, "release_llm", None)
             if self.budget is not None
             else None
         )
-        if callable(release):
-            try:
-                # Call a sync seam synchronously so this cleanup also works in
-                # a task that is unwinding from asyncio.CancelledError (the
-                # finally path must not depend on a new worker thread/future).
-                value = release(run_id)
+        if not callable(release):
+            return
+        try:
+            # Call a sync seam synchronously so this cleanup also works in
+            # a task that is unwinding from asyncio.CancelledError (the
+            # finally path must not depend on a new worker thread/future).
+            if inspect.iscoroutinefunction(release):
+                await release(run_id, reservation_id=reservation_id)
+            else:
+                try:
+                    value = release(run_id, reservation_id=reservation_id)
+                except TypeError:
+                    # Legacy sync budget whose release_llm only takes a
+                    # run id.
+                    value = release(run_id)
                 if inspect.isawaitable(value):
                     await value
-            except Exception as exc:
-                logger.warning(
-                    "budget reservation release failed for %s: %s",
-                    run_id,
-                    exc,
-                )
+        except Exception as exc:
+            logger.warning(
+                "budget reservation release failed for %s: %s",
+                run_id,
+                exc,
+            )
+
+    async def _release_pending_llm(self, run_id: str) -> None:
+        """Refund a reservation whose LLM response will never be recorded.
+
+        Releases the exact ``reservation_id`` stored by ``_check_llm``.  The
+        released id is remembered so a delayed ``_record_llm_response`` can be
+        matched against the guard: an already-released id is a no-op there
+        instead of consuming somebody else's reservation.
+        """
+        run = self._runs.get(run_id)
+        if run is None:
+            return
+        reservation_id = run.get("llm_reservation_id")
+        if not reservation_id:
+            run["llm_reserved"] = False
+            return
+        await self._release_reservation(run_id, reservation_id)
         run["llm_reserved"] = False
+        run["llm_released_reservation_id"] = reservation_id
+        run["llm_reservation_id"] = None
 
     async def _compact_context(
         self, run_id: str, trace_id: str, messages: list[dict]
@@ -2932,17 +3000,52 @@ class HarnessRuntime:
             )
 
     async def _check_llm(self, run_id: str, messages: list[dict]) -> None:
+        # A pause/cancel flipped its control flag before this boundary: never
+        # reserve new headroom for a call the loop is already abandoning.
+        self._raise_if_stopped(run_id)
         if self.budget is None:
             return
         estimate = _estimate_tokens(messages)
-        await self._call(
+        run = self._runs.get(run_id)
+        previous_id = (
+            run.get("llm_reservation_id") if run is not None else None
+        )
+        reservation_id = await self._call(
             self.budget.check_llm,
             run_id,
             estimate,
         )
         run = self._runs.get(run_id)
         if run is not None:
-            run["llm_reserved"] = True
+            # A guard that predates id-keyed reservations returns None; the
+            # legacy release path still works and no id is tracked.
+            new_id = (
+                reservation_id
+                if isinstance(reservation_id, str) and reservation_id
+                else None
+            )
+            # Defensive: never overwrite an outstanding reservation without
+            # releasing it first, or its headroom would leak forever.
+            if previous_id and previous_id != new_id:
+                await self._release_reservation(run_id, previous_id)
+            run["llm_reservation_id"] = new_id
+            run["llm_reserved"] = new_id is not None
+            # A new reservation supersedes any remembered released id.
+            run.pop("llm_released_reservation_id", None)
+        # ``check_llm`` may run in a worker thread.  A cancel or barge-in can
+        # land after the reservation was taken but before any child task was
+        # registered, so the interrupt path released nothing.  Re-check now
+        # and refund the exact id we just took.
+        control = self._controls.get(run_id)
+        stopped = control is not None and (control.cancel or control.pause)
+        interrupted = False
+        if not stopped:
+            interrupted = await self._interrupt_pending(run_id)
+        if stopped or interrupted:
+            await self._release_pending_llm(run_id)
+            if stopped:
+                self._raise_if_stopped(run_id)
+            return
         snapshot = await self._budget_snapshot(run_id)
         if snapshot is not None:
             payload = dict(snapshot)
@@ -3132,8 +3235,23 @@ class HarnessRuntime:
                 "model": response.model,
             },
         )
+        reservation_id = run.pop("llm_reservation_id", None)
+        released_id = run.pop("llm_released_reservation_id", None)
+        if not reservation_id:
+            # The reservation was released at interruption time.  Passing the
+            # released id lets the guard treat this delayed response as an
+            # idempotent no-op (no extra consumption, no other pops).
+            reservation_id = released_id
         if self.budget is not None:
-            await self._call(self.budget.record_llm_usage, run_id, usage)
+            if reservation_id:
+                await self._call(
+                    self.budget.record_llm_usage,
+                    run_id,
+                    usage,
+                    reservation_id=reservation_id,
+                )
+            else:
+                await self._call(self.budget.record_llm_usage, run_id, usage)
         # The response (and therefore the actual usage correction) is now
         # persisted; there is no outstanding reservation to release.
         run["llm_reserved"] = False
@@ -3153,6 +3271,43 @@ class HarnessRuntime:
         self._runs[run_id] = run
         self._statuses[run_id] = run["status"]
         return run
+
+    async def _wait_child_dead(
+        self, run_id: str, task: asyncio.Task | None
+    ) -> tuple[bool, Any]:
+        """Wait briefly for an already-cancelled child and return its result.
+
+        ``asyncio.wait`` (not ``wait_for``) is deliberate: ``wait_for`` waits
+        for the cancellation to complete, so a child that suppresses
+        cancellation would block the cancel path forever.  A timeout is
+        reported as a warning and the caller continues without the result.
+        """
+        if task is None:
+            return True, None
+        done, _pending = await asyncio.wait(
+            {task}, timeout=_CANCEL_CHILD_TIMEOUT
+        )
+        if not done:
+            logger.warning(
+                "active child for run %s did not stop within %.1fs after "
+                "cancellation",
+                run_id,
+                _CANCEL_CHILD_TIMEOUT,
+            )
+            return False, None
+        try:
+            return True, task.result()
+        except asyncio.CancelledError:
+            return True, None
+        except Exception as exc:
+            # A child that already failed must not abort the cancel path and
+            # leave the run without its CANCEL/FAILED/RUN_FINISHED trail.
+            logger.warning(
+                "active child for run %s failed while being cancelled: %s",
+                run_id,
+                exc,
+            )
+            return False, None
 
     async def _release_sandbox(
         self, run_id: str, run: dict[str, Any]
