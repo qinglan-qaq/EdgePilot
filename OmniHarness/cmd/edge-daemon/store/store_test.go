@@ -290,6 +290,43 @@ func TestOpenFailsWhileDatabaseIsLocked(t *testing.T) {
 	defer reopened.Close()
 }
 
+func TestBlockedTombstonesPersistAcrossRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sync.db")
+	s, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutBlocked("a.py"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutBlocked("nested/b.py"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClearBlocked("a.py"); err != nil {
+		t.Fatal(err)
+	}
+	// Clearing an absent block is a no-op, not an error.
+	if err := s.ClearBlocked("missing.py"); err != nil {
+		t.Fatalf("ClearBlocked(missing) = %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err = store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	blocked, err := s.BlockedTombstones()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(blocked) != 1 || !blocked["nested/b.py"] || blocked["a.py"] {
+		t.Fatalf("blocked tombstones after restart = %#v", blocked)
+	}
+}
+
 func TestReplayedOlderAckDoesNotRegressLastSynced(t *testing.T) {
 	s := openStore(t)
 	base := "1111111111111111111111111111111111111111111111111111111111111111"

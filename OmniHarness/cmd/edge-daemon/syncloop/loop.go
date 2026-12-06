@@ -33,12 +33,30 @@ import (
 const (
 	defaultAckTimeout     = 5 * time.Second
 	defaultSuppressWindow = 2 * time.Second
-	chunkSize             = 262144
-	chunksPerFrame        = 18
+	chunkSize = 262144
+	// chunksPerFrame keeps each outbound frame near 1 MiB after base64. Large
+	// 6+ MiB frames leave several megabytes queued behind the final frame, so
+	// the ACK deadline starts counting while our own transport backlog is still
+	// being written and the cloud has not seen the whole event yet. That
+	// premature expiry resends sibling frames.
+	chunksPerFrame = 3
+	// chunkRetryGrace is the number of extra ACK windows a chunked upload gets
+	// before its frames are resent. The cloud must receive and assemble every
+	// frame, which can outlast one ACK window even when nothing is wrong;
+	// resending siblings early creates duplicates at the cloud.
+	chunkRetryGrace = 2
 	// maxFullBytes keeps a full-content UPSERT under the 8 MiB JSON frame
 	// limit after base64 expansion (4/3) and envelope overhead.
 	maxFullBytes = 5 * 1024 * 1024
 	maxFileBytes = 100 * 1024 * 1024
+)
+
+// Filesystem seams. Production uses the os implementations; tests override
+// them to inject read and rename failures deterministically instead of relying
+// on platform-specific permission behaviour.
+var (
+	readFileFn   = os.ReadFile
+	atomicRename = os.Rename
 )
 
 // Store is the bbolt seam used by the loop.
@@ -51,6 +69,9 @@ type Store interface {
 	GetMeta() (store.Meta, error)
 	PutMeta(store.Meta) error
 	PutConflict(store.Conflict) error
+	PutBlocked(path string) error
+	ClearBlocked(path string) error
+	BlockedTombstones() (map[string]bool, error)
 	Snapshot() (store.StoreSnapshot, error)
 }
 
@@ -77,6 +98,8 @@ type tracked struct {
 	eventID     string
 	sha         string
 	storeBacked bool
+	chunked     bool
+	grace       int
 	deadline    time.Time
 	attempts    int
 }
@@ -102,6 +125,7 @@ type Loop struct {
 	mu               sync.Mutex
 	exact            map[string]time.Time // path + NUL + sha -> expiry
 	sent             map[string]*tracked
+	sending          map[string]int // event_id -> in-progress sendPath calls
 	reconcilePending bool
 
 	chunkMu sync.Mutex
@@ -140,11 +164,12 @@ func New(cfg Config) (*Loop, error) {
 	}
 	cfg.LocalDir = abs
 	return &Loop{
-		cfg:    cfg,
-		ctx:    context.Background(),
-		exact:  make(map[string]time.Time),
-		sent:   make(map[string]*tracked),
-		chunks: make(map[string]*chunkBuffer),
+		cfg:     cfg,
+		ctx:     context.Background(),
+		exact:   make(map[string]time.Time),
+		sent:    make(map[string]*tracked),
+		sending: make(map[string]int),
+		chunks:  make(map[string]*chunkBuffer),
 	}, nil
 }
 
@@ -260,6 +285,11 @@ func (l *Loop) Hello() (map[string]any, error) {
 // BuildManifest scans the local directory and merges store metadata. Paths the
 // store knows but the disk no longer has become Deleted tombstones; without
 // those a reconnect would silently resurrect them.
+//
+// Two classes of paths are never tombstoned: paths whose read failed for a
+// reason other than "not exist", and paths with a persisted blocked tombstone
+// from a failed inbound write. Both retain their confirmed last-synced hash so
+// reconciliation treats them as unchanged instead of deleting the cloud copy.
 func (l *Loop) ignored(path string) bool {
 	return l.cfg.Ignore != nil && l.cfg.Ignore(path)
 }
@@ -269,24 +299,30 @@ func (l *Loop) BuildManifest() (reconciler.Manifest, error) {
 	if err != nil {
 		return reconciler.Manifest{}, err
 	}
+	blocked, err := l.cfg.Store.BlockedTombstones()
+	if err != nil {
+		return reconciler.Manifest{}, err
+	}
 	entries := make(map[string]reconciler.Entry)
+	// unresolved paths must never be re-added as delete tombstones.
+	unresolved := make(map[string]struct{})
 	err = filepath.WalkDir(l.cfg.LocalDir, func(path string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
+		rel, ok := l.relPath(path)
+		if !ok || rel == "." {
+			return nil
+		}
+		if l.ignored(rel) {
 			if d != nil && d.IsDir() {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		rel, ok := l.relPath(path)
-		if !ok {
-			return nil
-		}
-		if rel == "." {
-			return nil
-		}
-		if l.ignored(rel) {
-			if d.IsDir() {
+		if walkErr != nil {
+			if d != nil && d.IsDir() {
 				return filepath.SkipDir
+			}
+			if !os.IsNotExist(walkErr) {
+				unresolved[rel] = struct{}{}
 			}
 			return nil
 		}
@@ -299,8 +335,21 @@ func (l *Loop) BuildManifest() (reconciler.Manifest, error) {
 		if d.IsDir() {
 			return nil
 		}
-		data, readErr := os.ReadFile(path)
+		if blocked[rel] {
+			// A blocked path has an unresolved inbound failure. Do not read,
+			// upload, or tombstone it; the store loop below keeps its confirmed
+			// last-synced hash and never emits a cloud DELETE.
+			unresolved[rel] = struct{}{}
+			return nil
+		}
+		data, readErr := readFileFn(path)
 		if readErr != nil {
+			// A path that vanished is a genuine delete. Any other read error
+			// (permissions, I/O) says nothing about deletion, so keep the
+			// last-synced hash and let reconciliation treat it as unchanged.
+			if !os.IsNotExist(readErr) {
+				unresolved[rel] = struct{}{}
+			}
 			return nil
 		}
 		sum := sha256.Sum256(data)
@@ -322,6 +371,15 @@ func (l *Loop) BuildManifest() (reconciler.Manifest, error) {
 			// Ignored paths (temp files, conflict copies, WAL files) must never
 			// become Deleted tombstones: doing so would make RECONCILE delete
 			// the cloud copy of an intentionally local-only file.
+			continue
+		}
+		if _, ok := unresolved[p]; ok {
+			if state.LastSyncedSHA256 != "" {
+				entries[p] = reconciler.Entry{
+					SHA256:           state.LastSyncedSHA256,
+					LastSyncedSHA256: state.LastSyncedSHA256,
+				}
+			}
 			continue
 		}
 		entries[p] = reconciler.Entry{Deleted: true, LastSyncedSHA256: state.LastSyncedSHA256}
@@ -388,12 +446,28 @@ func (l *Loop) handleError(msg map[string]any) {
 	retryable, _ := msg["retryable"].(bool)
 	ackID := stringField(msg, "ack_msg_id")
 	eventID := stringField(msg, "event_id")
+	path := stringField(msg, "path")
 	now := time.Now()
 
 	l.mu.Lock()
 	if ackID != "" {
-		if entry := l.sent[ackID]; entry != nil && eventID == "" {
-			eventID = entry.eventID
+		if entry := l.sent[ackID]; entry != nil {
+			if eventID == "" {
+				eventID = entry.eventID
+			}
+			if path == "" {
+				path = stringField(entry.msg, "path")
+			}
+		}
+	}
+	if path == "" && eventID != "" {
+		for _, entry := range l.sent {
+			if entry.eventID == eventID {
+				if value := stringField(entry.msg, "path"); value != "" {
+					path = value
+					break
+				}
+			}
 		}
 	}
 	storeBacked := false
@@ -432,26 +506,68 @@ func (l *Loop) handleError(msg map[string]any) {
 			delete(l.sent, ackID)
 		}
 	}
-	l.mu.Unlock()
-
-	if eventID != "" {
-		l.chunkMu.Lock()
-		delete(l.chunks, eventID)
-		l.chunkMu.Unlock()
-	}
-	if storeBacked && eventID != "" {
-		// Drop the pending event without touching last_synced_sha256: the
-		// event was not applied, and a reconcile must compare against the
-		// trusted base.  A sync_conflict explicitly requests that reconcile.
-		if err := l.cfg.Store.DropEvent(eventID); err != nil &&
-			!errors.Is(err, store.ErrUnknownEvent) {
-			l.cfg.Logger.Printf("syncloop: drop rejected event %s: %v", eventID, err)
+	if storeBacked && path != "" {
+		// A permanent rejection invalidates every upload queued for the same
+		// path, not just the rejected event: older frames can be chunk siblings
+		// or superseded versions that would only collide again.
+		for id, entry := range l.sent {
+			if stringField(entry.msg, "path") == path {
+				delete(l.sent, id)
+			}
 		}
 	}
+	l.mu.Unlock()
+
 	if code == "sync_conflict" {
+		// Request the reconcile before dropping pending events: observers that
+		// poll for an empty pending queue must not catch the wait between the
+		// drop and the flag update.
 		l.RequestReconcile()
 	}
+	if storeBacked {
+		// Drop the pending chain without touching last_synced_sha256: nothing
+		// was applied, and a reconcile must compare against the trusted base.
+		l.dropPendingForPath(path, eventID)
+	}
 	l.cfg.Logger.Printf("syncloop: cloud error %s: %s", code, message)
+}
+
+// dropPendingForPath removes every pending event for path (plus eventID when
+// the path is unknown) and its chunk assembly state. A permanent rejection
+// requires rebuilding the path from one clean reconcile instead of retrying a
+// stale chain.
+func (l *Loop) dropPendingForPath(path, eventID string) {
+	pending, err := l.cfg.Store.Pending()
+	if err != nil {
+		l.cfg.Logger.Printf("syncloop: list pending for dropped path %q: %v", path, err)
+		if eventID != "" {
+			if dropErr := l.cfg.Store.DropEvent(eventID); dropErr != nil &&
+				!errors.Is(dropErr, store.ErrUnknownEvent) {
+				l.cfg.Logger.Printf("syncloop: drop rejected event %s: %v", eventID, dropErr)
+			}
+		}
+		return
+	}
+	drop := make(map[string]bool)
+	if eventID != "" {
+		drop[eventID] = true
+	}
+	if path != "" {
+		for _, event := range pending {
+			if event.Path == path {
+				drop[event.EventID] = true
+			}
+		}
+	}
+	for id := range drop {
+		if err := l.cfg.Store.DropEvent(id); err != nil &&
+			!errors.Is(err, store.ErrUnknownEvent) {
+			l.cfg.Logger.Printf("syncloop: drop rejected event %s: %v", id, err)
+		}
+		l.chunkMu.Lock()
+		delete(l.chunks, id)
+		l.chunkMu.Unlock()
+	}
 }
 
 // RequestReconcile persists the full-reconcile flag and schedules a fresh HELLO
@@ -512,7 +628,19 @@ func (l *Loop) resendExpired(ctx context.Context) {
 		}
 	}
 	for _, entry := range l.sent {
+		if l.sending[entry.eventID] > 0 {
+			// A burst for this event is still being assembled; endSend will
+			// restart its deadline when all frames are queued.
+			continue
+		}
 		if now.Before(entry.deadline) {
+			continue
+		}
+		if entry.chunked && entry.grace < chunkRetryGrace {
+			// Give the cloud another window to assemble the frames before
+			// retrying any of them.
+			entry.grace++
+			entry.deadline = now.Add(l.cfg.AckTimeout)
 			continue
 		}
 		entry.deadline = now.Add(l.cfg.AckTimeout)
@@ -521,6 +649,12 @@ func (l *Loop) resendExpired(ctx context.Context) {
 	}
 	l.mu.Unlock()
 	for _, entry := range resend {
+		l.mu.Lock()
+		busy := l.sending[entry.eventID] > 0
+		l.mu.Unlock()
+		if busy {
+			continue
+		}
 		if err := l.cfg.Transport.Send(ctx, entry.msg); err != nil {
 			l.cfg.Logger.Printf("syncloop: resend %s: %v", entry.eventID, err)
 		}
@@ -530,38 +664,32 @@ func (l *Loop) resendExpired(ctx context.Context) {
 // --- outbound ---------------------------------------------------------------
 
 func (l *Loop) sendPath(ctx context.Context, path, eventID, sha string, forceFull bool) {
+	l.beginSend(eventID)
+	defer l.endSend(eventID)
+
 	file, found, err := l.cfg.Store.GetFile(path)
 	if err != nil {
 		l.cfg.Logger.Printf("syncloop: read file state %s: %v", path, err)
 		return
 	}
 	var base *string
-	// Prefer the most recent predecessor still in the pending queue: it may
-	// have reached the cloud even when its ACK was lost with the connection.
-	// Falling back to last_synced here would then produce a spurious conflict
-	// (or, worse, a base-less overwrite if last_synced is empty).
-	if pending, err := l.cfg.Store.Pending(); err == nil {
-		for i := len(pending) - 1; i >= 0; i-- {
-			event := pending[i]
-			if event.Path == path && event.EventID != eventID && event.SHA256 != "" {
-				value := event.SHA256
-				base = &value
-				break
-			}
-		}
-	}
-	if base == nil && found && file.LastSyncedSHA256 != "" {
+	// The base is only ever the confirmed version the cloud acknowledged. A
+	// pending predecessor may never have reached the cloud (or its ACK may
+	// have been lost), so using it as base fabricates a version the server
+	// does not have and turns a normal retry into a bogus conflict.
+	if found && file.LastSyncedSHA256 != "" {
 		value := file.LastSyncedSHA256
 		base = &value
 	}
 	meta, _ := l.cfg.Store.GetMeta()
 
 	if sha == "" {
+		l.dropOlderPending(path, eventID)
 		msg := l.envelope("DELETE", path, eventID, meta.LocalRevision)
 		if base != nil {
 			msg["base_sha256"] = *base
 		}
-		l.sendTracked(ctx, msg, eventID, "", true)
+		l.sendTracked(ctx, msg, eventID, "", true, false)
 		return
 	}
 
@@ -581,6 +709,7 @@ func (l *Loop) sendPath(ctx context.Context, path, eventID, sha string, forceFul
 		sha = digest
 	}
 	if !forceFull && len(data) <= maxFullBytes {
+		l.dropOlderPending(path, eventID)
 		msg := l.envelope("UPSERT", path, eventID, meta.LocalRevision)
 		msg["sha256"] = digest
 		if base != nil {
@@ -591,10 +720,11 @@ func (l *Loop) sendPath(ctx context.Context, path, eventID, sha string, forceFul
 			"sha256":   digest,
 			"data_b64": base64.StdEncoding.EncodeToString(data),
 		}
-		l.sendTracked(ctx, msg, eventID, digest, true)
+		l.sendTracked(ctx, msg, eventID, digest, true, false)
 		return
 	}
 
+	l.dropOlderPending(path, eventID)
 	chunks := splitChunks(data)
 	totalFrames := (len(chunks) + chunksPerFrame - 1) / chunksPerFrame
 	frameIndex := 0
@@ -619,7 +749,79 @@ func (l *Loop) sendPath(ctx context.Context, path, eventID, sha string, forceFul
 		msg["chunk_index"] = frameIndex
 		msg["chunk_count"] = totalFrames
 		frameIndex++
-		l.sendTracked(ctx, msg, eventID, digest, true)
+		l.sendTracked(ctx, msg, eventID, digest, true, true)
+	}
+}
+
+// beginSend/endSend bracket one sendPath burst. While a burst is in progress
+// the ACK-timeout loop must not resend its frames: assembling and queueing a
+// large chunked upload can take longer than AckTimeout, and resending frame
+// one while frame N is still being encoded produces duplicates at the cloud.
+// endSend restarts every frame's deadline once the whole event has been handed
+// to the transport.
+func (l *Loop) beginSend(eventID string) {
+	l.mu.Lock()
+	l.sending[eventID]++
+	l.mu.Unlock()
+}
+
+func (l *Loop) endSend(eventID string) {
+	deadline := time.Now().Add(l.cfg.AckTimeout)
+	l.mu.Lock()
+	if l.sending[eventID] > 0 {
+		l.sending[eventID]--
+		if l.sending[eventID] == 0 {
+			delete(l.sending, eventID)
+		}
+	}
+	for _, entry := range l.sent {
+		if entry.eventID == eventID {
+			entry.deadline = deadline
+		}
+	}
+	l.mu.Unlock()
+}
+
+// dropOlderPending merges same-path local edits before sending: only the newest
+// event for a path may remain queued. Older pending events are dropped together
+// with any tracked frames or chunk state so a superseded version is never
+// resent behind the newer one.
+func (l *Loop) dropOlderPending(path, eventID string) {
+	pending, err := l.cfg.Store.Pending()
+	if err != nil {
+		l.cfg.Logger.Printf("syncloop: list pending to merge %s: %v", path, err)
+		return
+	}
+	current := -1
+	for index, event := range pending {
+		if event.EventID == eventID {
+			current = index
+			break
+		}
+	}
+	if current <= 0 {
+		return
+	}
+	for _, event := range pending[:current] {
+		if event.Path != path {
+			continue
+		}
+		if err := l.cfg.Store.DropEvent(event.EventID); err != nil {
+			if !errors.Is(err, store.ErrUnknownEvent) {
+				l.cfg.Logger.Printf("syncloop: drop superseded event %s: %v", event.EventID, err)
+			}
+			continue
+		}
+		l.mu.Lock()
+		for id, entry := range l.sent {
+			if entry.eventID == event.EventID {
+				delete(l.sent, id)
+			}
+		}
+		l.mu.Unlock()
+		l.chunkMu.Lock()
+		delete(l.chunks, event.EventID)
+		l.chunkMu.Unlock()
 	}
 }
 
@@ -654,7 +856,9 @@ func (l *Loop) envelope(op, path, eventID string, revision uint64) map[string]an
 	}
 }
 
-func (l *Loop) sendTracked(ctx context.Context, msg map[string]any, eventID, sha string, storeBacked bool) {
+func (l *Loop) sendTracked(
+	ctx context.Context, msg map[string]any, eventID, sha string, storeBacked, chunked bool,
+) {
 	msgID, _ := msg["msg_id"].(string)
 	if msgID == "" {
 		return
@@ -665,6 +869,7 @@ func (l *Loop) sendTracked(ctx context.Context, msg map[string]any, eventID, sha
 		eventID:     eventID,
 		sha:         sha,
 		storeBacked: storeBacked,
+		chunked:     chunked,
 		deadline:    time.Now().Add(l.cfg.AckTimeout),
 	}
 	l.mu.Unlock()
@@ -766,7 +971,7 @@ func (l *Loop) applyConflict(ctx context.Context, c reconciler.Conflict) {
 		"base_sha256":         c.BaseSHA,
 		"local_conflict_path": conflictPath,
 	}
-	l.sendTracked(ctx, msg, eventID, "", false)
+	l.sendTracked(ctx, msg, eventID, "", false, false)
 }
 
 func (l *Loop) ensureConflictEvent(c reconciler.Conflict) string {
@@ -906,7 +1111,7 @@ func (l *Loop) handleInboundUpsert(ctx context.Context, msg map[string]any) {
 	materialised := false
 	if hasConflict {
 		effective, conflictPath, materialised, err = l.preserveInboundConflict(
-			path, current, sha, conflictInfo, stringField(msg, "event_id"),
+			path, current, sha, conflictInfo,
 		)
 		if err != nil {
 			l.cfg.Logger.Printf("syncloop: inbound conflict %s: %v", path, err)
@@ -916,11 +1121,29 @@ func (l *Loop) handleInboundUpsert(ctx context.Context, msg map[string]any) {
 
 	if err := l.writeAtomic(path, data); err != nil {
 		l.cfg.Logger.Printf("syncloop: write inbound %s: %v", path, err)
+		// preserveInboundConflict renamed the local file to its conflict name.
+		// The cloud write failed, so the local version must be restored instead
+		// of leaving the path missing, and the path is blocked until a later
+		// inbound write succeeds. No ACK is sent, so the cloud will retry.
+		if conflictPath != "" {
+			if restoreErr := l.restoreConflictBackup(conflictPath, path); restoreErr != nil {
+				l.cfg.Logger.Printf("syncloop: restore local version %s -> %s: %v", conflictPath, path, restoreErr)
+			} else {
+				l.markSuppressed(path, current)
+			}
+		}
+		if blockErr := l.cfg.Store.PutBlocked(path); blockErr != nil {
+			l.cfg.Logger.Printf("syncloop: persist blocked path %s: %v", path, blockErr)
+		}
 		return
+	}
+	if err := l.cfg.Store.ClearBlocked(path); err != nil {
+		l.cfg.Logger.Printf("syncloop: clear blocked path %s: %v", path, err)
 	}
 	l.markSuppressed(path, sha)
 	l.recordInbound(msg, path, sha)
 	if materialised {
+		l.persistConflict(msg, path, sha, effective, conflictPath)
 		l.sendConflict(ctx, effective, msg, conflictPath)
 	}
 	if len(pendingACKs) > 0 {
@@ -970,7 +1193,7 @@ func (l *Loop) handleInboundDelete(ctx context.Context, msg map[string]any) {
 	materialised := false
 	if hasConflict {
 		effective, conflictPath, materialised, err = l.preserveInboundConflict(
-			path, current, "", conflictInfo, stringField(msg, "event_id"),
+			path, current, "", conflictInfo,
 		)
 		if err != nil {
 			l.cfg.Logger.Printf("syncloop: delete conflict %s: %v", path, err)
@@ -981,12 +1204,16 @@ func (l *Loop) handleInboundDelete(ctx context.Context, msg map[string]any) {
 		target := filepath.Join(l.cfg.LocalDir, filepath.FromSlash(path))
 		if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
 			l.cfg.Logger.Printf("syncloop: remove inbound %s: %v", path, err)
+			if blockErr := l.cfg.Store.PutBlocked(path); blockErr != nil {
+				l.cfg.Logger.Printf("syncloop: persist blocked path %s: %v", path, blockErr)
+			}
 			return
 		}
 	}
 	l.markSuppressed(path, "")
 	l.recordInbound(msg, path, "")
 	if materialised {
+		l.persistConflict(msg, path, "", effective, conflictPath)
 		l.sendConflict(ctx, effective, msg, conflictPath)
 	}
 	l.sendAck(ctx, stringField(msg, "msg_id"), msg)
@@ -999,7 +1226,6 @@ func (l *Loop) handleInboundDelete(ctx context.Context, msg map[string]any) {
 func (l *Loop) preserveInboundConflict(
 	path, current, incomingSHA string,
 	declared reconciler.Conflict,
-	eventID string,
 ) (reconciler.Conflict, string, bool, error) {
 	if current == "" || (incomingSHA != "" && current == incomingSHA) {
 		return declared, "", false, nil
@@ -1022,6 +1248,42 @@ func (l *Loop) preserveInboundConflict(
 	}
 	l.markSuppressed(path, "")
 	l.markSuppressed(renamed, current)
+	return effective, renamed, true, nil
+}
+
+// restoreConflictBackup moves a renamed local conflict copy back to its
+// original path after the cloud write failed. Nothing else may occupy the
+// original path at that point: writeAtomic either failed before its rename or
+// left the target untouched.
+func (l *Loop) restoreConflictBackup(conflictPath, path string) error {
+	from, err := secureJoin(l.cfg.LocalDir, conflictPath)
+	if err != nil {
+		return err
+	}
+	to, err := secureJoin(l.cfg.LocalDir, path)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Lstat(to); err == nil {
+		return fmt.Errorf("syncloop: original path %s exists; refusing to overwrite", path)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
+		return err
+	}
+	return os.Rename(from, to)
+}
+
+// persistConflict records a materialised inbound conflict. It is written only
+// after the cloud version was applied successfully, so a failed write does not
+// leave a conflict record pointing at a backup that was restored.
+func (l *Loop) persistConflict(
+	msg map[string]any, path, incomingSHA string,
+	effective reconciler.Conflict,
+	conflictPath string,
+) {
+	eventID := stringField(msg, "event_id")
 	if eventID == "" {
 		eventID, _ = newUUID()
 	}
@@ -1031,12 +1293,11 @@ func (l *Loop) preserveInboundConflict(
 		LocalSHA256:       effective.LocalSHA,
 		RemoteSHA256:      incomingSHA,
 		BaseSHA256:        effective.BaseSHA,
-		LocalConflictPath: renamed,
+		LocalConflictPath: conflictPath,
 	}
 	if err := l.cfg.Store.PutConflict(record); err != nil {
 		l.cfg.Logger.Printf("syncloop: record inbound conflict %s: %v", path, err)
 	}
-	return effective, renamed, true, nil
 }
 
 func (l *Loop) sendConflict(ctx context.Context, c reconciler.Conflict, inbound map[string]any, conflictPath string) {
@@ -1061,7 +1322,7 @@ func (l *Loop) sendConflict(ctx context.Context, c reconciler.Conflict, inbound 
 		"base_sha256":         c.BaseSHA,
 		"local_conflict_path": conflictPath,
 	}
-	l.sendTracked(ctx, msg, eventID, "", false)
+	l.sendTracked(ctx, msg, eventID, "", false, false)
 }
 
 func (l *Loop) recordInbound(msg map[string]any, path, sha string) {
@@ -1304,7 +1565,7 @@ func (l *Loop) writeAtomic(rel string, data []byte) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	if err := os.Rename(tmpName, target); err != nil {
+	if err := atomicRename(tmpName, target); err != nil {
 		_ = os.Remove(tmpName)
 		return err
 	}

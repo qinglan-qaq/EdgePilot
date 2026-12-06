@@ -27,13 +27,16 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
-// Bucket names from spec §7.2.4.
+// Bucket names from spec §7.2.4. bucketBlocked persists path-keyed tombstone
+// blocks: paths whose local state could not be applied (read or inbound write
+// failure) and therefore must never be reconciled into a cloud DELETE.
 const (
 	bucketMeta      = "meta"
 	bucketEvents    = "events"
 	bucketFiles     = "files"
 	bucketAcks      = "acks"
 	bucketConflicts = "conflicts"
+	bucketBlocked   = "blocked"
 )
 
 // openTimeout bounds how long Open waits for the bbolt file lock. A second
@@ -57,6 +60,8 @@ var (
 	// ErrUnknownEvent is returned by MarkAck when neither a pending event nor a
 	// retained ACK exists for the event_id.
 	ErrUnknownEvent = errors.New("store: unknown event id")
+	// ErrEmptyBlockedPath is returned when a blocked tombstone has no path.
+	ErrEmptyBlockedPath = errors.New("store: empty blocked path")
 )
 
 // Event is one pending local change. EventID is the global idempotency key.
@@ -114,6 +119,12 @@ type ackRecord struct {
 	AppliedAt time.Time `json:"applied_at"`
 }
 
+// blockedRecord is the blocked bucket value. Paths are the bucket keys; the
+// value only records when the block was raised so operators can age them.
+type blockedRecord struct {
+	BlockedAt time.Time `json:"blocked_at"`
+}
+
 // Store is a bbolt-backed sync WAL.
 type Store struct {
 	db *bolt.DB
@@ -135,7 +146,7 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	err = db.Update(func(tx *bolt.Tx) error {
-		for _, name := range []string{bucketMeta, bucketEvents, bucketFiles, bucketAcks, bucketConflicts} {
+		for _, name := range []string{bucketMeta, bucketEvents, bucketFiles, bucketAcks, bucketConflicts, bucketBlocked} {
 			if _, err := tx.CreateBucketIfNotExists([]byte(name)); err != nil {
 				return err
 			}
@@ -315,6 +326,50 @@ func (s *Store) DropEvent(eventID string) error {
 		}
 		return events.Delete(seq)
 	})
+}
+
+// PutBlocked durably marks path as blocked. While a path is blocked it must not
+// be reconciled into a cloud DELETE: its local state is unknown because a read
+// or an inbound write failed. Repeated calls are idempotent.
+func (s *Store) PutBlocked(path string) error {
+	if strings.TrimSpace(path) == "" {
+		return ErrEmptyBlockedPath
+	}
+	raw, err := json.Marshal(blockedRecord{BlockedAt: time.Now().UTC()})
+	if err != nil {
+		return err
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket([]byte(bucketBlocked)).Put([]byte(path), raw)
+	})
+}
+
+// ClearBlocked removes the block for path. Clearing a path that is not blocked
+// is a no-op. It is called after a successful inbound write restores the
+// path's local and cloud state to a known agreement.
+func (s *Store) ClearBlocked(path string) error {
+	if strings.TrimSpace(path) == "" {
+		return ErrEmptyBlockedPath
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket([]byte(bucketBlocked)).Delete([]byte(path))
+	})
+}
+
+// BlockedTombstones returns the set of blocked paths. The returned map is a
+// copy and safe to retain after the call.
+func (s *Store) BlockedTombstones() (map[string]bool, error) {
+	out := make(map[string]bool)
+	err := s.db.View(func(tx *bolt.Tx) error {
+		return tx.Bucket([]byte(bucketBlocked)).ForEach(func(k, _ []byte) error {
+			out[string(k)] = true
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // PutMeta replaces the sync metadata in one transaction.

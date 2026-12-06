@@ -638,7 +638,7 @@ func TestInboundChunkedConflictWithStaleBasePreservesLocalVersion(t *testing.T) 
 	}
 }
 
-func TestPendingPredecessorHashProvidesBaseAfterLostAck(t *testing.T) {
+func TestPendingPredecessorNeverUsedAsBase(t *testing.T) {
 	loop, st, local, ft := newTestLoop(t, 100*time.Millisecond)
 	base := []byte("base\n")
 	if err := st.Append(store.Event{EventID: "00000000-0000-4000-8000-000000000501", Path: "a.py", Op: "WRITE", SHA256: digest(base)}); err != nil {
@@ -648,7 +648,8 @@ func TestPendingPredecessorHashProvidesBaseAfterLostAck(t *testing.T) {
 		t.Fatal(err)
 	}
 	// E1 was sent but its ACK was lost, so it remains pending. E2 is a second
-	// offline edit; its base must be E1's hash, not the older last_synced hash.
+	// offline edit. The contract is base only on the confirmed LastSyncedSHA256:
+	// never on the unconfirmed pending predecessor E1.
 	firstEdit := []byte("first\n")
 	if err := st.Append(store.Event{EventID: "00000000-0000-4000-8000-000000000502", Path: "a.py", Op: "WRITE", SHA256: digest(firstEdit)}); err != nil {
 		t.Fatal(err)
@@ -662,8 +663,129 @@ func TestPendingPredecessorHashProvidesBaseAfterLostAck(t *testing.T) {
 	if len(frames) != 1 {
 		t.Fatalf("UPSERT frames = %d, want 1", len(frames))
 	}
-	if frames[0]["base_sha256"] != digest(firstEdit) {
-		t.Fatalf("base = %#v, want the pending predecessor %s", frames[0]["base_sha256"], digest(firstEdit))
+	if frames[0]["base_sha256"] != digest(base) {
+		t.Fatalf("base = %#v, want the confirmed last-synced hash %s", frames[0]["base_sha256"], digest(base))
+	}
+	if frames[0]["base_sha256"] == digest(firstEdit) {
+		t.Fatalf("base used the unconfirmed pending predecessor %s", digest(firstEdit))
+	}
+	pending, err := st.Pending()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || pending[0].SHA256 != digest(secondEdit) {
+		t.Fatalf("pending = %#v, want only the newest version", pending)
+	}
+}
+
+func TestSamePathPendingEventsMergeBeforeSend(t *testing.T) {
+	loop, st, local, ft := newTestLoop(t, 100*time.Millisecond)
+	base := []byte("base\n")
+	if err := st.Append(store.Event{EventID: "00000000-0000-4000-8000-000000000511", Path: "a.py", Op: "WRITE", SHA256: digest(base)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkAck("00000000-0000-4000-8000-000000000511", 1, digest(base)); err != nil {
+		t.Fatal(err)
+	}
+
+	// First local edit is sent but never ACKed, so it stays pending.
+	firstEdit := []byte("first\n")
+	writeFile(t, local, "a.py", firstEdit)
+	loop.HandleEvent(watcher.Event{Path: "a.py", Op: "WRITE", SHA256: digest(firstEdit)})
+	if pending, _ := st.Pending(); len(pending) != 1 {
+		t.Fatalf("pending after first edit = %#v", pending)
+	}
+
+	// A newer edit for the same path must replace the unsent predecessor rather
+	// than queue behind it; the second upload must not carry the first as base.
+	secondEdit := []byte("second\n")
+	writeFile(t, local, "a.py", secondEdit)
+	loop.HandleEvent(watcher.Event{Path: "a.py", Op: "WRITE", SHA256: digest(secondEdit)})
+
+	pending, err := st.Pending()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 {
+		t.Fatalf("pending after merge = %#v, want only the newest event", pending)
+	}
+	if pending[0].SHA256 != digest(secondEdit) {
+		t.Fatalf("pending sha = %s, want newest %s", pending[0].SHA256, digest(secondEdit))
+	}
+	frames := ft.find("UPSERT", "a.py")
+	if len(frames) < 2 {
+		t.Fatalf("UPSERT frames = %d, want the first edit plus the merged second", len(frames))
+	}
+	newest := frames[len(frames)-1]
+	if newest["sha256"] != digest(secondEdit) {
+		t.Fatalf("newest frame sha = %#v", newest["sha256"])
+	}
+	if newest["base_sha256"] != digest(base) {
+		t.Fatalf("newest frame base = %#v, want last-synced %s", newest["base_sha256"], digest(base))
+	}
+	if newest["base_sha256"] == digest(firstEdit) {
+		t.Fatalf("newest frame used the superseded pending event as base")
+	}
+}
+
+func TestPermanentConflictDropsSupersededPending(t *testing.T) {
+	loop, st, local, ft := newTestLoop(t, 100*time.Millisecond)
+	base := []byte("base\n")
+	if err := st.Append(store.Event{EventID: "00000000-0000-4000-8000-000000000521", Path: "a.py", Op: "WRITE", SHA256: digest(base)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkAck("00000000-0000-4000-8000-000000000521", 1, digest(base)); err != nil {
+		t.Fatal(err)
+	}
+
+	firstEdit := []byte("first\n")
+	writeFile(t, local, "a.py", firstEdit)
+	loop.HandleEvent(watcher.Event{Path: "a.py", Op: "WRITE", SHA256: digest(firstEdit)})
+	frames := ft.find("UPSERT", "a.py")
+	if len(frames) != 1 {
+		t.Fatalf("UPSERT frames = %d, want 1", len(frames))
+	}
+	pending, err := st.Pending()
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("pending = %#v err=%v", pending, err)
+	}
+	rejectedID := pending[0].EventID
+
+	// A second, newer event is queued but not sent yet (simulating an offline
+	// edit racing the rejection). A permanent conflict on the first event must
+	// drop every pending event for the path, or the stale chain survives.
+	secondEdit := []byte("second\n")
+	writeFile(t, local, "a.py", secondEdit)
+	if err := st.Append(store.Event{EventID: "00000000-0000-4000-8000-000000000522", Path: "a.py", Op: "WRITE", SHA256: digest(secondEdit)}); err != nil {
+		t.Fatal(err)
+	}
+
+	loop.HandleMessage(context.Background(), map[string]any{
+		"msg_id":       "00000000-0000-4000-8000-000000000523",
+		"workspace_id": workspaceID,
+		"device_id":    "cloud-gateway",
+		"revision":     float64(1),
+		"operation":    "ERROR",
+		"code":         "sync_conflict",
+		"message":      "stale base",
+		"ack_msg_id":   frames[0]["msg_id"],
+		"event_id":     rejectedID,
+	})
+
+	pending, err = st.Pending()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 0 {
+		t.Fatalf("superseded pending events survived a permanent conflict: %#v", pending)
+	}
+	state, found, err := st.GetFile("a.py")
+	if err != nil || !found || state.LastSyncedSHA256 != digest(base) {
+		t.Fatalf("trusted base changed on conflict: %#v found=%v err=%v", state, found, err)
+	}
+	meta, _ := st.GetMeta()
+	if !meta.NeedsFullReconcile {
+		t.Fatal("permanent conflict did not request a reconcile")
 	}
 }
 
