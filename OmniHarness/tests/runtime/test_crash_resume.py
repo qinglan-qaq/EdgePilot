@@ -24,6 +24,7 @@ from runtime.models import (
 )
 from runtime.state_store import SQLiteStateStore
 from tests.runtime.support import FakeTools, FakeWorkspace, ScriptedLLM
+from tests.runtime.test_barge_in import assert_balanced_tool_history
 
 
 @pytest.fixture
@@ -112,6 +113,55 @@ class ErrorResultTools(FakeTools):
             error={"message": "boom"},
             error_code="tool_failed",
         )
+
+
+class BlockingTools(FakeTools):
+    """Tool fake that starts executing and never settles, like a crash."""
+
+    async def execute(self, name: str, args: dict, ctx):
+        self.executions.append(name)
+        await asyncio.Event().wait()
+
+
+def seed_mid_tool_crash(
+    store: SQLiteStateStore, run_id: str, call_id: str = "s1"
+) -> None:
+    """Inject a run whose TOOL_REQUEST has no TOOL_RESULT (crash mid-tool)."""
+    cfg = config_dict()
+    store.append_event(
+        run_id,
+        "RUN_CREATED",
+        {"task": {"goal": "crash"}, "config": cfg, "status": "INIT"},
+    )
+    store.append_event(
+        run_id, "STATE_CHANGED", {"from": "INIT", "to": "PLANNING"}
+    )
+    store.append_event(
+        run_id,
+        "LLM_REQUEST",
+        {"step_id": f"{run_id}:plan-0", "message_count": 1},
+    )
+    store.append_event(
+        run_id,
+        "LLM_RESPONSE",
+        {
+            "step_id": f"{run_id}:plan-0",
+            "usage": {"total_tokens": 1},
+            "content": None,
+            "tool_calls": [tool_call(call_id)],
+            "model": "",
+        },
+    )
+    store.append_event(
+        run_id,
+        "STATE_CHANGED",
+        {"from": "PLANNING", "to": "EXECUTING_TOOL"},
+    )
+    store.append_event(
+        run_id,
+        "TOOL_REQUEST",
+        {"step_id": call_id, "name": "notify", "arguments": {}},
+    )
 
 
 def config_dict(**overrides) -> dict:
@@ -934,20 +984,27 @@ async def test_resume_synthesizes_interrupted_tool_result(
     runtime = make_runtime(store, llm, tools)
     result = await runtime.resume(run_id)
 
-    assert result.status == RunState.COMPLETED
+    # The ambiguous mid-tool crash parks for human approval instead of
+    # silently reissuing a possibly non-idempotent side effect.
+    assert result.status == RunState.WAITING_APPROVAL
+    assert result.error_code == "approval_required"
     assert tools.executions == []  # never re-executed
+    assert llm.messages is None  # no planning happened before approval
     interrupted = events_of(store, run_id, "TOOL_RESULT")
     assert len(interrupted) == 1
     payload = interrupted[0]["payload"]
     assert payload["step_id"] == "s1"
     assert payload["ok"] is False
-    assert payload["error_code"] == "interrupted"
+    assert payload["error_code"] == "interrupted_unknown"
+    assert payload["stale"] is True
     assert payload["result"] is None
     assert "data" not in payload
 
     snapshot = store.load_latest_snapshot(run_id)
+    assert snapshot["state"] == "WAITING_APPROVAL"
     assert snapshot["tool_calls"] == 1
     assert snapshot["step_ids"] == ["s1"]
+    assert snapshot["unresolved_tool_ids"] == ["s1"]
     assert [message["role"] for message in snapshot["messages"]] == [
         "user",
         "assistant",
@@ -956,13 +1013,228 @@ async def test_resume_synthesizes_interrupted_tool_result(
     assert_valid_tool_history(snapshot["messages"])
     tool_message = snapshot["messages"][-1]
     assert tool_message["tool_call_id"] == "s1"
-    assert tool_message["content"] == "interrupted"
-    assert llm.messages is not None
-    assert llm.messages[-1] == {
+    assert tool_message["content"] == "interrupted_unknown"
+
+    resumed_tools = FakeTools()
+    skip_llm = CapturingLLM()
+    resumed = make_runtime(store, skip_llm, resumed_tools)
+    skipped = await resumed.resume(run_id, approval="skip")
+
+    assert skipped.status == RunState.COMPLETED
+    assert resumed_tools.executions == []  # skip never re-executes
+    # The synthetic result is recorded once, not re-appended on every resume.
+    assert len(events_of(store, run_id, "TOOL_RESULT")) == 1
+    assert skip_llm.messages is not None
+    assert skip_llm.messages[-1] == {
         "role": "tool",
         "tool_call_id": "s1",
-        "content": "interrupted",
+        "content": "interrupted_unknown",
     }
+    assert events_of(store, run_id, "RUN_FINISHED")[-1]["payload"]["status"] == (
+        "COMPLETED"
+    )
+
+
+@pytest.mark.asyncio
+async def test_crash_mid_tool_parks_unknown_instead_of_reissuing(
+    store: SQLiteStateStore,
+) -> None:
+    run_id = "run-mid-tool-park"
+    seed_mid_tool_crash(store, run_id)
+
+    tools = FakeTools()
+    first = make_runtime(store, ScriptedLLM([]), tools)
+    parked = await first.resume(run_id)
+
+    assert parked.status == RunState.WAITING_APPROVAL
+    assert parked.error_code == "approval_required"
+    assert tools.executions == []
+    results = events_of(store, run_id, "TOOL_RESULT")
+    assert len(results) == 1
+    payload = results[0]["payload"]
+    assert payload["step_id"] == "s1"
+    assert payload["ok"] is False
+    assert payload["stale"] is True
+    assert payload["error_code"] == "interrupted_unknown"
+    assert payload["result"] is None
+    snapshot = store.load_latest_snapshot(run_id)
+    assert snapshot["state"] == "WAITING_APPROVAL"
+    assert snapshot["unresolved_tool_ids"] == ["s1"]
+
+    skip_tools = FakeTools()
+    second = make_runtime(
+        store, ScriptedLLM([LLMResponse(content="done")]), skip_tools
+    )
+    skipped = await second.resume(run_id, approval="skip")
+
+    assert skipped.status == RunState.COMPLETED
+    assert skipped.final_output == "done"
+    assert skip_tools.executions == []
+    assert len(events_of(store, run_id, "TOOL_RESULT")) == 1
+    assert len(events_of(store, run_id, "TOOL_REQUEST")) == 1
+
+
+@pytest.mark.asyncio
+async def test_retry_consumption_survives_second_crash(
+    store: SQLiteStateStore,
+) -> None:
+    run_id = "run-retry-crash"
+    seed_mid_tool_crash(store, run_id)
+
+    parking = make_runtime(store, ScriptedLLM([]), FakeTools())
+    assert (await parking.resume(run_id)).status == RunState.WAITING_APPROVAL
+
+    # Approve exactly one retry, then crash while that retry executes.
+    blocking_tools = BlockingTools()
+    retrying = make_runtime(
+        store,
+        ScriptedLLM([LLMResponse(tool_calls=[tool_call("s1")])]),
+        blocking_tools,
+    )
+    task = asyncio.create_task(retrying.resume(run_id, approval="retry"))
+    await wait_for(
+        lambda: blocking_tools.executions == ["notify"]
+        and len(events_of(store, run_id, "TOOL_REQUEST")) == 2
+    )
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    consumed = events_of(store, run_id, "TOOL_RETRY_CONSUMED")
+    assert len(consumed) == 1
+    assert consumed[0]["payload"]["step_id"] == "s1"
+    assert blocking_tools.executions == ["notify"]
+
+    # The second crash must not hand out another retry, even when asked.
+    final_tools = FakeTools()
+    final = make_runtime(
+        store, ScriptedLLM([LLMResponse(content="done")]), final_tools
+    )
+    parked_again = await final.resume(run_id, approval="retry")
+
+    assert parked_again.status == RunState.WAITING_APPROVAL
+    assert parked_again.error_code == "approval_required"
+    assert final_tools.executions == []
+    assert len(events_of(store, run_id, "TOOL_RETRY_CONSUMED")) == 1
+    snapshot = store.load_latest_snapshot(run_id)
+    assert snapshot is not None
+    assert_balanced_tool_history(snapshot["messages"])
+
+    # Skip is the only exit left after the consumed retry.
+    skipped = await final.resume(run_id, approval="skip")
+    assert skipped.status == RunState.COMPLETED
+    assert final_tools.executions == []
+
+
+@pytest.mark.asyncio
+async def test_crash_after_tool_request_snapshot_parks_unknown(
+    store: SQLiteStateStore,
+) -> None:
+    """The realistic crash path: snapshot at EXECUTING_TOOL, empty tail."""
+    run_id = "run-snapshot-crash"
+    tools = BlockingTools()
+    first = make_runtime(
+        store,
+        ScriptedLLM([LLMResponse(tool_calls=[tool_call("s1")])]),
+        tools,
+    )
+    task = asyncio.create_task(
+        first.start({"goal": "snapshot-crash"}, run_id=run_id)
+    )
+    await wait_for(lambda: tools.executions == ["notify"])
+    await wait_for(
+        lambda: (
+            store.load_latest_snapshot(run_id) or {}
+        ).get("unresolved_tool_ids")
+        == ["s1"]
+    )
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert not events_of(store, run_id, "RUN_FINISHED")
+    snapshot = store.load_latest_snapshot(run_id)
+    assert snapshot["state"] == "EXECUTING_TOOL"
+    assert snapshot["unresolved_tool_ids"] == ["s1"]
+    # The crash tail is empty: the request is only known from the snapshot.
+    assert store.load_events(run_id)[-1]["seq"] == snapshot["snapshot_seq"]
+
+    resumed_tools = FakeTools()
+    second = make_runtime(store, ScriptedLLM([]), resumed_tools)
+    result = await second.resume(run_id)
+
+    assert result.status == RunState.WAITING_APPROVAL
+    assert result.error_code == "approval_required"
+    assert resumed_tools.executions == []
+    results = events_of(store, run_id, "TOOL_RESULT")
+    assert len(results) == 1
+    payload = results[0]["payload"]
+    assert payload["step_id"] == "s1"
+    assert payload["stale"] is True
+    assert payload["ok"] is False
+    assert payload["error_code"] == "interrupted_unknown"
+    assert payload["result"] is None
+
+
+@pytest.mark.asyncio
+async def test_skipped_id_reissued_by_llm_keeps_history_balanced(
+    store: SQLiteStateStore,
+) -> None:
+    run_id = "run-skip-reissue"
+    seed_mid_tool_crash(store, run_id)
+
+    parking = make_runtime(store, ScriptedLLM([]), FakeTools())
+    assert (await parking.resume(run_id)).status == RunState.WAITING_APPROVAL
+
+    tools = FakeTools()
+    runtime = make_runtime(
+        store,
+        ScriptedLLM(
+            [
+                LLMResponse(tool_calls=[tool_call("s1")]),
+                LLMResponse(content="done"),
+            ]
+        ),
+        tools,
+    )
+    result = await runtime.resume(run_id, approval="skip")
+
+    assert result.status == RunState.COMPLETED
+    assert tools.executions == []
+    snapshot = store.load_latest_snapshot(run_id)
+    assert snapshot is not None
+    assert_balanced_tool_history(snapshot["messages"])
+
+
+@pytest.mark.asyncio
+async def test_pause_after_crash_park_keeps_approval(
+    store: SQLiteStateStore,
+) -> None:
+    """Pausing a WAITING_APPROVAL park must not erase the crash block."""
+    run_id = "run-pause-parked"
+    seed_mid_tool_crash(store, run_id)
+
+    tools = FakeTools()
+    parking = make_runtime(store, ScriptedLLM([]), tools)
+    parked = await parking.resume(run_id)
+    assert parked.status == RunState.WAITING_APPROVAL
+    assert tools.executions == []
+
+    await parking.pause(run_id)
+    assert await parking.status(run_id) == RunState.INTERRUPTED
+    pause = events_of(store, run_id, "PAUSE")[-1]["payload"]
+    assert pause["previous_state"] == RunState.WAITING_APPROVAL.value
+
+    resumed_tools = FakeTools()
+    fresh = make_runtime(store, ScriptedLLM([]), resumed_tools)
+    result = await fresh.resume(run_id)
+
+    assert result.status == RunState.WAITING_APPROVAL
+    assert result.error_code == "approval_required"
+    assert resumed_tools.executions == []
+    snapshot = store.load_latest_snapshot(run_id)
+    assert snapshot["state"] == "WAITING_APPROVAL"
+    assert snapshot["unresolved_tool_ids"] == ["s1"]
 
 
 @pytest.mark.asyncio

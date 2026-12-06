@@ -37,6 +37,21 @@ def _headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {TOKEN}"}
 
 
+def test_engine_documents_exec_write_semantics() -> None:
+    """Exec and files/batch same-path writes are last-writer-wins.
+
+    The engine intentionally does not implement a cross-process per-path CAS
+    and does not promise a ``.local.conflict`` sidecar.  The module docstring
+    is the contract users read, so assert it instead of inventing a guarantee.
+    """
+    source = (
+        Path(__file__).resolve().parents[2] / "workspace" / "engine.py"
+    ).read_text(encoding="utf-8")
+    assert "last-writer-wins" in source
+    assert "cross-process per-path CAS" in source
+    assert ".local.conflict" in source
+
+
 def _b64(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
 

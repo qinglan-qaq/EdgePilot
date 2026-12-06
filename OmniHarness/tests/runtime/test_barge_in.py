@@ -638,7 +638,11 @@ async def test_interrupt_while_planning_skips_tool_rollback(
 
 
 def assert_balanced_tool_history(messages: list[dict]) -> None:
-    """Every assistant tool_call id has exactly one matching tool message."""
+    """Every assistant tool_call occurrence has exactly one matching reply.
+
+    Duplicate ids are legal after a D5 retry: the same step may be reissued
+    once and needs one reply per assistant occurrence.
+    """
     call_ids: list[str] = []
     for message in messages:
         if message.get("role") == "assistant":
@@ -650,7 +654,7 @@ def assert_balanced_tool_history(messages: list[dict]) -> None:
         if message.get("role") == "tool"
     ]
     assert sorted(call_ids) == sorted(tool_id for tool_id in tool_ids if tool_id)
-    assert len(call_ids) == len(set(call_ids)) == len(tool_ids)
+    assert len(call_ids) == len(tool_ids)
 
 
 @pytest.mark.asyncio
@@ -1192,7 +1196,14 @@ async def test_live_rewind_after_resume_reexecutes_target(
         store, fresh_llm, fresh_tools, workspace, FakeSandbox()
     )
     controller = DuplexInterruptController(fresh)
-    resume_task = asyncio.create_task(fresh.resume(run_id))
+    # D5: the crash mid-step-3 is ambiguous, so the first resume parks.  Skip
+    # is the explicit exit that lets the live-rewind scenario proceed.
+    parked = await fresh.resume(run_id)
+    assert parked.status == RunState.WAITING_APPROVAL
+    assert fresh_tools.executions == []
+    resume_task = asyncio.create_task(
+        fresh.resume(run_id, approval="skip")
+    )
     await wait_for(fresh_llm.entered.is_set)
     await controller.interrupt(
         run_id,
@@ -1436,24 +1447,51 @@ async def test_cross_rewind_resolved_requests_are_segmented(
         {"step_id": "step-1", "name": "write", "arguments": {}},
     )
 
+    tools = FakeTools()
     runtime = make_runtime(
         store,
         ScriptedLLM([LLMResponse(content="done")]),
-        FakeTools(),
+        tools,
         FakeWorkspace(),
         FakeSandbox(),
     )
     result = await runtime.resume(run_id)
 
-    assert result.status == RunState.COMPLETED
-    interrupted = [
+    # D5: the post-REWIND same-id TOOL_REQUEST has no result and is an
+    # ambiguous crash-mid-tool, so it must park instead of being reissued.
+    assert result.status == RunState.WAITING_APPROVAL
+    assert tools.executions == []
+    payloads = [
         event["payload"]
         for event in events_of(store, run_id, "TOOL_RESULT")
         if event["payload"].get("step_id") == "step-1"
-        and not event["payload"].get("stale")
-        and event["payload"].get("error_code") == "interrupted"
     ]
-    assert len(interrupted) == 1
+    # The pre-REWIND stale result is not allowed to settle the post-REWIND
+    # request: exactly one new synthetic interrupted_unknown result exists.
+    synthetic = [
+        payload
+        for payload in payloads
+        if payload.get("stale")
+        and payload.get("error_code") == "interrupted_unknown"
+    ]
+    assert len(synthetic) == 1
+    assert synthetic[0]["ok"] is False
+    assert synthetic[0]["result"] is None
+    assert not [
+        payload
+        for payload in payloads
+        if not payload.get("stale")
+        and payload.get("error_code") == "interrupted"
+    ]
+    snapshot = store.load_latest_snapshot(run_id)
+    assert snapshot is not None
+    assert snapshot["state"] == "WAITING_APPROVAL"
+    assert_balanced_tool_history(snapshot["messages"])
+
+    skipped = await runtime.resume(run_id, approval="skip")
+
+    assert skipped.status == RunState.COMPLETED
+    assert tools.executions == []
     snapshot = store.load_latest_snapshot(run_id)
     assert snapshot is not None
     assert_balanced_tool_history(snapshot["messages"])
