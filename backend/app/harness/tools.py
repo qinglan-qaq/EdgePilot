@@ -545,6 +545,9 @@ def register_harness_tools(
 
     写操作 ``max_retries=0``（副作用不可自动重放），读操作允许 1 次重试。
     注册本身不创建任何 sandbox / checkpoint，真实依赖由 ``gate`` 注入。
+
+    P5-R1 (PARTIAL): 此函数当前没有生产调用者，默认工具注册表也不包含任何
+    ``harness.*`` 工具；本函数不会自动注册，接线是后续独立任务。
     """
     specs: list[ToolSpec] = []
     for tool_id, definition in _DEFINITIONS.items():

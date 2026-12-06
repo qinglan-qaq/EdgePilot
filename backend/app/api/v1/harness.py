@@ -76,11 +76,12 @@ async def create_run(
 
 @router.get("/runs")
 async def list_runs(
+    limit: int = Query(20, ge=1, le=100),
     _=Depends(get_current_user),
     session: AsyncSession = Depends(get_db),
     client=Depends(get_harness_client),
 ) -> dict:
-    statuses = await HarnessService(session, client).list()
+    statuses = await HarnessService(session, client).list(limit=limit)
     return ok([_dump(item) for item in statuses])
 
 

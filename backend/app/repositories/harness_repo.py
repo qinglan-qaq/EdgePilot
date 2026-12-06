@@ -61,10 +61,12 @@ class HarnessRepo(BaseRepository[HarnessRun]):
         )
         return row is not None
 
-    async def list(self) -> list[HarnessRun]:
+    async def list(self, limit: int) -> list[HarnessRun]:
         rows = await self.session.scalars(
-            self.select().order_by(
+            self.select()
+            .order_by(
                 self.model.created_at.desc(), self.model.id.desc()
             )
+            .limit(limit)
         )
         return list(rows.all())

@@ -369,7 +369,7 @@ class WorkspaceSnapshotter:
 
     def rollback_to_step(self, step_id: str) -> None:
         with self.lock:
-            record = self._ledger_first().get(step_id)
+            record = self._ledger_last().get(step_id)
             if record is not None:
                 self._rollback_locked(str(record["commit_hash"]))
                 return

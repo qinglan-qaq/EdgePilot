@@ -217,10 +217,10 @@ describe('Harness Inspector', () => {
     confirm.mockRestore()
   })
 
-  it('回放选择 SANDBOX_LIVE 后按选择模式调用并展示最终状态', async () => {
+  it('回放按选择模式调用并展示最终状态', async () => {
     const result: ReplayResult = {
       trace_id: 'tr-1',
-      mode: 'SANDBOX_LIVE',
+      mode: 'DETERMINISTIC_MOCK',
       status: 'ok',
       final_state: 'COMPLETED',
       tool_calls: 3,
@@ -233,14 +233,27 @@ describe('Harness Inspector', () => {
     const wrapper = mountPage()
     await flushPromises()
 
-    await wrapper.find('[data-test="replay-mode"]').setValue('SANDBOX_LIVE')
+    await wrapper.find('[data-test="replay-mode"]').setValue('DETERMINISTIC_MOCK')
     await wrapper.find('[data-test="replay-run"]').trigger('click')
     await flushPromises()
 
-    expect(replayHarnessRun).toHaveBeenCalledWith('hr-1', 'SANDBOX_LIVE', 'recorded')
+    expect(replayHarnessRun).toHaveBeenCalledWith('hr-1', 'DETERMINISTIC_MOCK', 'recorded')
     expect(wrapper.find('[data-test="replay-result"]').exists()).toBe(true)
     expect(wrapper.find('[data-test="replay-status"]').text()).toContain('ok')
     expect(wrapper.find('[data-test="replay-final-state"]').text()).toContain('COMPLETED')
+  })
+
+  it('test_live_replay_option_is_hidden', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+
+    const options = wrapper
+      .find('[data-test="replay-mode"]')
+      .findAll('option')
+    expect(options.map((option) => option.attributes('value'))).toEqual([
+      'DETERMINISTIC_MOCK',
+    ])
+    expect(wrapper.html()).not.toContain('SANDBOX_LIVE')
   })
 
   it('类型筛选隐藏不匹配的 Span', async () => {

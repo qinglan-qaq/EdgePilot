@@ -713,13 +713,12 @@ onBeforeUnmount(() => {
             />
           </Panel>
 
-          <Panel title="回放" note="Mock 回放使用录制结果；Live 在沙箱中重新执行。">
+          <Panel title="回放" note="Mock 回放使用录制结果；Live 回放暂未实现。">
             <div class="harness__replay">
               <label class="harness__filter">
                 <span>模式</span>
                 <select v-model="replayMode" data-test="replay-mode">
                   <option value="DETERMINISTIC_MOCK">DETERMINISTIC_MOCK（Mock）</option>
-                  <option value="SANDBOX_LIVE">SANDBOX_LIVE（Live）</option>
                 </select>
               </label>
               <el-button

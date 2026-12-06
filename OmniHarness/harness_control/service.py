@@ -263,6 +263,13 @@ class HarnessControlService:
             raise HarnessError(
                 "invalid_argument", f"invalid replay llm_mode: {llm_mode!r}"
             )
+        if replay_mode == ReplayMode.SANDBOX_LIVE:
+            # Live replay re-executes tools against a real sandbox and is not
+            # implemented; reject before touching the replayer.
+            raise HarnessError(
+                "not_implemented",
+                "SANDBOX_LIVE replay is not implemented",
+            )
         replayer = self._replayer()
         result = await self._resolve(
             replayer.replay(
@@ -657,6 +664,19 @@ class HarnessControlService:
             logger.exception("failed to close trace %s", trace_id)
 
     async def _view(self, handle: _RunHandle) -> RunView:
+        current_step_id: str | None = None
+        budget: dict[str, Any] = {}
+        workspace_commit: str | None = None
+        view_method = getattr(handle.runtime, "view", None)
+        if callable(view_method):
+            try:
+                projection = await self._resolve(view_method(handle.run_id))
+            except Exception:  # noqa: BLE001 - projection is best effort
+                projection = None
+            if isinstance(projection, dict):
+                current_step_id = projection.get("current_step_id")
+                budget = projection.get("budget") or {}
+                workspace_commit = projection.get("workspace_commit")
         status = handle.terminal_state
         if status is None:
             status = await handle.runtime.status(handle.run_id)
@@ -665,9 +685,9 @@ class HarnessControlService:
             run_id=handle.run_id,
             trace_id=handle.trace_id,
             status=status,
-            current_step_id=None,
-            budget={},
-            workspace_commit=None,
+            current_step_id=current_step_id,
+            budget=budget,
+            workspace_commit=workspace_commit,
             updated_at=handle.updated_at,
         )
 

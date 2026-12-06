@@ -257,7 +257,7 @@ async def test_create_rejects_unmounted_custom_volume(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_allowlist_proxy_injects_proxy_environment(tmp_path: Path) -> None:
+async def test_allowlist_proxy_is_not_implemented(tmp_path: Path) -> None:
     manager, docker = _manager(tmp_path)
     spec = SandboxSpec(
         workspace_id="ws1",
@@ -266,11 +266,16 @@ async def test_allowlist_proxy_injects_proxy_environment(tmp_path: Path) -> None
         network={"mode": "allowlist_proxy", "proxy_url": "http://egress:8888"},
     )
 
-    await manager.create(spec)
+    with pytest.raises(HarnessError) as exc:
+        await manager.create(spec)
 
-    environment = docker.containers.last_create_kwargs["environment"]
-    assert environment["HTTP_PROXY"] == "http://egress:8888"
-    assert environment["HTTPS_PROXY"] == "http://egress:8888"
+    assert exc.value.code == "not_implemented"
+    assert (
+        exc.value.message
+        == "allowlist_proxy is not implemented; use network=none"
+    )
+    # The rejection happens before any Docker interaction.
+    assert docker.containers.create_calls == []
 
 
 def test_allowlist_proxy_requires_proxy_url(tmp_path: Path) -> None:

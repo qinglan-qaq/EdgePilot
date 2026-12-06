@@ -330,6 +330,31 @@ class HarnessRuntime:
         """
         return await self._run_exists(run_id)
 
+    async def view(self, run_id: str) -> dict[str, Any]:
+        """Read-only projection of ``run_id`` for the control plane.
+
+        Returns the latest LLM/tool boundary step, the budget snapshot and the
+        workspace commit.  Nothing is appended to the event stream and the
+        runtime registry is not mutated: an unloaded run is replayed from its
+        persisted events/snapshot purely to project it.
+        """
+        run = self._runs.get(run_id)
+        if run is None:
+            replay = await self._replay_state(run_id)
+            run = replay["run"]
+            budget = replay.get("budget")
+            if not isinstance(budget, dict):
+                budget = {}
+        else:
+            budget = await self._budget_snapshot(run_id)
+            if not isinstance(budget, dict):
+                budget = {}
+        return {
+            "current_step_id": run.get("current_step_id"),
+            "budget": budget,
+            "workspace_commit": run.get("workspace_commit"),
+        }
+
     async def pause(self, run_id: str) -> None:
         """Pause an active run and leave it ``INTERRUPTED``.
 
@@ -1202,6 +1227,7 @@ class HarnessRuntime:
             "config": cfg.model_dump(mode="json"),
             "task": task_payload,
             "step": 0,
+            "current_step_id": None,
             "workspace_id": self._resolve_workspace_id(task_payload, cfg, run_id),
             "workspace_commit": None,
             "used_step_ids": set(),
@@ -1526,6 +1552,7 @@ class HarnessRuntime:
                 continue
 
             llm_step_id = f"{run_id}:plan-{step_index}"
+            run["current_step_id"] = llm_step_id
             await self._append(
                 run_id,
                 "LLM_REQUEST",
@@ -1809,6 +1836,7 @@ class HarnessRuntime:
                     break
                 # Persist TOOL_REQUEST before the EXECUTING_TOOL snapshot so a
                 # pause/crash in between never leaves a dangling assistant call.
+                run["current_step_id"] = call["id"]
                 await self._transition(run_id, RunState.EXECUTING_TOOL)
                 async with self._span(
                     trace_id,
@@ -2146,6 +2174,7 @@ class HarnessRuntime:
             "config": run["config"],
             "task": run["task"],
             "step": run["step"],
+            "current_step_id": run.get("current_step_id"),
             "workspace_id": run["workspace_id"],
             "workspace_commit": commit,
             "step_ids": sorted(run["used_step_ids"]),
@@ -2501,6 +2530,9 @@ class HarnessRuntime:
             )
             task = _json_safe(snapshot.get("task") or created.get("task") or {})
             step = int(snapshot.get("step") or 0)
+            current_step_id = snapshot.get("current_step_id")
+            if not isinstance(current_step_id, str) or not current_step_id:
+                current_step_id = None
             workspace_id = snapshot.get("workspace_id")
             workspace_commit = snapshot.get("workspace_commit")
             used_step_ids = {
@@ -2544,6 +2576,7 @@ class HarnessRuntime:
             tool_calls = 0
             total_tokens = 0
             step = 0
+            current_step_id = None
             workspace_id = None
             workspace_commit = None
             used_step_ids = set()
@@ -2583,6 +2616,10 @@ class HarnessRuntime:
                 step_id = payload.get("step_id")
                 if isinstance(step_id, str) and step_id:
                     used_step_ids.add(step_id)
+            if event_type in {"LLM_REQUEST", "TOOL_REQUEST"}:
+                step_id = payload.get("step_id")
+                if isinstance(step_id, str) and step_id:
+                    current_step_id = step_id
             if event_type == "TOOL_RESULT" and payload.get("stale"):
                 # A stale/interrupted result never executed; the id must stay
                 # available for a reissued call (and never count as completed).
@@ -2963,6 +3000,7 @@ class HarnessRuntime:
             "config": config,
             "task": task,
             "step": max(int(next_step) - 1, 0),
+            "current_step_id": current_step_id,
             "workspace_id": workspace_id,
             "workspace_commit": workspace_commit,
             "used_step_ids": used_step_ids,

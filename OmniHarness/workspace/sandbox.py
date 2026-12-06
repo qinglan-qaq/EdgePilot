@@ -215,6 +215,11 @@ class SandboxManager:
 
     # ------------------------------------------------------------------ lifecycle
     async def create(self, spec: SandboxSpec) -> SandboxInfo:
+        if spec.network.mode == "allowlist_proxy":
+            raise HarnessError(
+                "not_implemented",
+                "allowlist_proxy is not implemented; use network=none",
+            )
         root = self._validate_workdir(spec)
         for key in spec.env:
             if key in _RESERVED_EXEC_ENV:

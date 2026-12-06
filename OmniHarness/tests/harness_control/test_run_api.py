@@ -37,6 +37,16 @@ class FakeRuntime:
         self.status_entered = asyncio.Event()
         self.aclose_calls = 0
         self.aclose_fail = aclose_fail
+        # Default projection for runtimes that expose ``view``.
+        self.view_projection: dict = {
+            "current_step_id": None,
+            "budget": {},
+            "workspace_commit": None,
+        }
+
+    async def view(self, run_id):
+        self.calls.append(("view", run_id))
+        return dict(self.view_projection)
 
     async def aclose(self):
         self.aclose_calls += 1
@@ -296,7 +306,7 @@ async def test_create_returns_init_then_completes(control: Control) -> None:
         done = await client.get(f"/api/v1/runs/{run_id}", headers=AUTH)
         assert done.json()["status"] == RunState.COMPLETED.value
 
-    assert control.runtime.calls[0] == ("start", run_id, "trace-1")
+    assert ("start", run_id, "trace-1") in control.runtime.calls
     assert control.trace.closed == [("trace-1", RunState.COMPLETED.value)]
 
 
@@ -971,3 +981,26 @@ async def test_active_trace_for_workspace_selects_newest_open_run() -> None:
     await asyncio.wait_for(service.wait(second.run_id), 1)
     assert service.active_trace_for_workspace("ws-a") == "trace-1"
 
+
+
+@pytest.mark.asyncio
+async def test_run_view_projects_step_budget_and_commit(control: Control) -> None:
+    async with control.client() as client:
+        run_id = (await control.create_run(client))["run_id"]
+
+    control.runtime.view_projection = {
+        "current_step_id": "step-7",
+        "budget": {"used_tokens": 42, "remaining_tokens": 958},
+        "workspace_commit": "c0ffee",
+    }
+
+    view = await control.service.get(run_id)
+
+    assert view.current_step_id == "step-7"
+    assert view.budget == {"used_tokens": 42, "remaining_tokens": 958}
+    assert view.workspace_commit == "c0ffee"
+    assert ("view", run_id) in control.runtime.calls
+
+    control.runtime.release.set()
+    await asyncio.wait_for(control.runtime.started.wait(), 1)
+    await asyncio.wait_for(control.service.wait(run_id), 1)

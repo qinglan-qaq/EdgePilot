@@ -483,10 +483,12 @@ async def test_replay_forwards_mode_and_llm_mode(tmp_path: Path) -> None:
     assert body["final_state"] == "COMPLETED"
     assert body["final_workspace_commit"] == "def"
 
-    assert live.status_code == 200
+    assert live.status_code == 409
+    live_body = live.json()
+    assert live_body["code"] == "not_implemented"
+    assert live_body["message"] == "SANDBOX_LIVE replay is not implemented"
     assert replayer.calls == [
         ("trace-1", ReplayMode.DETERMINISTIC_MOCK, "recorded"),
-        ("trace-1", ReplayMode.SANDBOX_LIVE, "live"),
     ]
 
     assert bad_mode.status_code == 422
