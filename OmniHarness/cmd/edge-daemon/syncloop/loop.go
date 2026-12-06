@@ -33,18 +33,8 @@ import (
 const (
 	defaultAckTimeout     = 5 * time.Second
 	defaultSuppressWindow = 2 * time.Second
-	chunkSize = 262144
-	// chunksPerFrame keeps each outbound frame near 1 MiB after base64. Large
-	// 6+ MiB frames leave several megabytes queued behind the final frame, so
-	// the ACK deadline starts counting while our own transport backlog is still
-	// being written and the cloud has not seen the whole event yet. That
-	// premature expiry resends sibling frames.
-	chunksPerFrame = 3
-	// chunkRetryGrace is the number of extra ACK windows a chunked upload gets
-	// before its frames are resent. The cloud must receive and assemble every
-	// frame, which can outlast one ACK window even when nothing is wrong;
-	// resending siblings early creates duplicates at the cloud.
-	chunkRetryGrace = 2
+	chunkSize             = 262144
+	chunksPerFrame        = 18
 	// maxFullBytes keeps a full-content UPSERT under the 8 MiB JSON frame
 	// limit after base64 expansion (4/3) and envelope overhead.
 	maxFullBytes = 5 * 1024 * 1024
@@ -57,6 +47,7 @@ const (
 var (
 	readFileFn   = os.ReadFile
 	atomicRename = os.Rename
+	removeFileFn = os.Remove
 )
 
 // Store is the bbolt seam used by the loop.
@@ -98,8 +89,6 @@ type tracked struct {
 	eventID     string
 	sha         string
 	storeBacked bool
-	chunked     bool
-	grace       int
 	deadline    time.Time
 	attempts    int
 }
@@ -373,6 +362,18 @@ func (l *Loop) BuildManifest() (reconciler.Manifest, error) {
 			// the cloud copy of an intentionally local-only file.
 			continue
 		}
+		if blocked[p] {
+			// A block outlives the file on disk (restore failed, or an inbound
+			// delete removed it). The path must still never become a DELETE:
+			// keep the confirmed hash, or omit the path when none exists yet.
+			if state.LastSyncedSHA256 != "" {
+				entries[p] = reconciler.Entry{
+					SHA256:           state.LastSyncedSHA256,
+					LastSyncedSHA256: state.LastSyncedSHA256,
+				}
+			}
+			continue
+		}
 		if _, ok := unresolved[p]; ok {
 			if state.LastSyncedSHA256 != "" {
 				entries[p] = reconciler.Entry{
@@ -636,13 +637,6 @@ func (l *Loop) resendExpired(ctx context.Context) {
 		if now.Before(entry.deadline) {
 			continue
 		}
-		if entry.chunked && entry.grace < chunkRetryGrace {
-			// Give the cloud another window to assemble the frames before
-			// retrying any of them.
-			entry.grace++
-			entry.deadline = now.Add(l.cfg.AckTimeout)
-			continue
-		}
 		entry.deadline = now.Add(l.cfg.AckTimeout)
 		entry.attempts++
 		resend = append(resend, entry)
@@ -664,6 +658,16 @@ func (l *Loop) resendExpired(ctx context.Context) {
 // --- outbound ---------------------------------------------------------------
 
 func (l *Loop) sendPath(ctx context.Context, path, eventID, sha string, forceFull bool) {
+	blocked, err := l.cfg.Store.BlockedTombstones()
+	if err != nil {
+		l.cfg.Logger.Printf("syncloop: read blocked paths before send %s: %v", path, err)
+	} else if blocked[path] {
+		// A blocked path has no trustworthy local state. Sending either an
+		// UPSERT or a DELETE would clobber the cloud copy before the block is
+		// resolved by a successful inbound write.
+		l.cfg.Logger.Printf("syncloop: skip outbound change for blocked path %s", path)
+		return
+	}
 	l.beginSend(eventID)
 	defer l.endSend(eventID)
 
@@ -689,7 +693,7 @@ func (l *Loop) sendPath(ctx context.Context, path, eventID, sha string, forceFul
 		if base != nil {
 			msg["base_sha256"] = *base
 		}
-		l.sendTracked(ctx, msg, eventID, "", true, false)
+		l.sendTracked(ctx, msg, eventID, "", true)
 		return
 	}
 
@@ -720,7 +724,7 @@ func (l *Loop) sendPath(ctx context.Context, path, eventID, sha string, forceFul
 			"sha256":   digest,
 			"data_b64": base64.StdEncoding.EncodeToString(data),
 		}
-		l.sendTracked(ctx, msg, eventID, digest, true, false)
+		l.sendTracked(ctx, msg, eventID, digest, true)
 		return
 	}
 
@@ -749,7 +753,7 @@ func (l *Loop) sendPath(ctx context.Context, path, eventID, sha string, forceFul
 		msg["chunk_index"] = frameIndex
 		msg["chunk_count"] = totalFrames
 		frameIndex++
-		l.sendTracked(ctx, msg, eventID, digest, true, true)
+		l.sendTracked(ctx, msg, eventID, digest, true)
 	}
 }
 
@@ -856,9 +860,7 @@ func (l *Loop) envelope(op, path, eventID string, revision uint64) map[string]an
 	}
 }
 
-func (l *Loop) sendTracked(
-	ctx context.Context, msg map[string]any, eventID, sha string, storeBacked, chunked bool,
-) {
+func (l *Loop) sendTracked(ctx context.Context, msg map[string]any, eventID, sha string, storeBacked bool) {
 	msgID, _ := msg["msg_id"].(string)
 	if msgID == "" {
 		return
@@ -869,7 +871,6 @@ func (l *Loop) sendTracked(
 		eventID:     eventID,
 		sha:         sha,
 		storeBacked: storeBacked,
-		chunked:     chunked,
 		deadline:    time.Now().Add(l.cfg.AckTimeout),
 	}
 	l.mu.Unlock()
@@ -971,7 +972,7 @@ func (l *Loop) applyConflict(ctx context.Context, c reconciler.Conflict) {
 		"base_sha256":         c.BaseSHA,
 		"local_conflict_path": conflictPath,
 	}
-	l.sendTracked(ctx, msg, eventID, "", false, false)
+	l.sendTracked(ctx, msg, eventID, "", false)
 }
 
 func (l *Loop) ensureConflictEvent(c reconciler.Conflict) string {
@@ -1202,8 +1203,17 @@ func (l *Loop) handleInboundDelete(ctx context.Context, msg map[string]any) {
 	}
 	if exists {
 		target := filepath.Join(l.cfg.LocalDir, filepath.FromSlash(path))
-		if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+		if err := removeFileFn(target); err != nil && !os.IsNotExist(err) {
 			l.cfg.Logger.Printf("syncloop: remove inbound %s: %v", path, err)
+			// preserveInboundConflict may have renamed the local file away.
+			// A failed remove must not strand it under the conflict name.
+			if conflictPath != "" {
+				if restoreErr := l.restoreConflictBackup(conflictPath, path); restoreErr != nil {
+					l.cfg.Logger.Printf("syncloop: restore local version %s -> %s: %v", conflictPath, path, restoreErr)
+				} else {
+					l.markSuppressed(path, current)
+				}
+			}
 			if blockErr := l.cfg.Store.PutBlocked(path); blockErr != nil {
 				l.cfg.Logger.Printf("syncloop: persist blocked path %s: %v", path, blockErr)
 			}
@@ -1322,7 +1332,7 @@ func (l *Loop) sendConflict(ctx context.Context, c reconciler.Conflict, inbound 
 		"base_sha256":         c.BaseSHA,
 		"local_conflict_path": conflictPath,
 	}
-	l.sendTracked(ctx, msg, eventID, "", false, false)
+	l.sendTracked(ctx, msg, eventID, "", false)
 }
 
 func (l *Loop) recordInbound(msg map[string]any, path, sha string) {

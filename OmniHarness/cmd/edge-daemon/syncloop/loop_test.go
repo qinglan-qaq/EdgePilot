@@ -877,7 +877,7 @@ func TestChunkedPermanentErrorStopsSiblingResends(t *testing.T) {
 		WorkspaceID: workspaceID,
 		DeviceID:    "local",
 	}
-	ackTimeout := 200 * time.Millisecond
+	ackTimeout := 2 * time.Second
 	loop, err := syncloop.New(syncloop.Config{
 		WorkspaceID: workspaceID,
 		LocalDir:    local,

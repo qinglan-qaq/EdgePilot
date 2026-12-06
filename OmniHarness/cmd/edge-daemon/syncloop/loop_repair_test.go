@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/edgepilot/omniharness/edge-daemon/store"
+	"github.com/edgepilot/omniharness/edge-daemon/watcher"
 )
 
 // repairTransport records outbound frames so the tests can assert that no
@@ -318,4 +319,120 @@ func TestBlockedTombstoneSurvivesRestart(t *testing.T) {
 
 	reconcileWithRemote(t, h.loop, "a.py", repairDigest(base))
 	assertNoDelete(t, h.tr)
+}
+
+func repairDelete(eventID, path, base string) map[string]any {
+	msg := map[string]any{
+		"msg_id":       "msg-" + eventID,
+		"event_id":     eventID,
+		"workspace_id": "ws1",
+		"device_id":    "cloud-gateway",
+		"revision":     float64(4),
+		"operation":    "DELETE",
+		"path":         path,
+	}
+	if base != "" {
+		msg["base_sha256"] = base
+	}
+	return msg
+}
+
+func TestBlockedMissingPathDoesNotDelete(t *testing.T) {
+	h := newRepairHarness(t)
+	defer h.close()
+
+	lastSynced := []byte("gone\n")
+	h.seedSynced("gone.py", lastSynced)
+	// The file does not exist on disk (restore failed or a delete removed it)
+	// but the persisted block must still suppress the cloud DELETE.
+	if err := h.st.PutBlocked("gone.py"); err != nil {
+		t.Fatal(err)
+	}
+
+	manifest, err := h.loop.BuildManifest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, ok := manifest.Entries["gone.py"]
+	if !ok {
+		t.Fatal("blocked missing path was omitted instead of retaining its hash")
+	}
+	if entry.Deleted {
+		t.Fatalf("blocked missing path became a delete tombstone: %#v", entry)
+	}
+	if entry.SHA256 != repairDigest(lastSynced) || entry.LastSyncedSHA256 != repairDigest(lastSynced) {
+		t.Fatalf("blocked missing path did not retain the last-synced hash: %#v", entry)
+	}
+
+	reconcileWithRemote(t, h.loop, "gone.py", repairDigest(lastSynced))
+	assertNoDelete(t, h.tr)
+}
+
+func TestBlockedPathSkipsOutboundDelete(t *testing.T) {
+	h := newRepairHarness(t)
+	defer h.close()
+
+	data := []byte("blocked\n")
+	h.seedSynced("a.py", data)
+	if err := h.st.PutBlocked("a.py"); err != nil {
+		t.Fatal(err)
+	}
+
+	// A local removal for a blocked path must not reach the cloud as a DELETE.
+	h.loop.HandleEvent(watcher.Event{Path: "a.py", Op: "REMOVE"})
+
+	assertNoDelete(t, h.tr)
+	if upserts := h.tr.find("UPSERT", "a.py"); len(upserts) != 0 {
+		t.Fatalf("blocked path emitted an UPSERT: %#v", upserts)
+	}
+}
+
+func TestInboundDeleteFailureRestoresBackup(t *testing.T) {
+	h := newRepairHarness(t)
+	defer h.close()
+
+	base := []byte("base\n")
+	localData := []byte("local\n")
+	h.seedSynced("a.py", base)
+	h.write("a.py", localData)
+
+	originalRemove := removeFileFn
+	removeFileFn = func(path string) error {
+		if path == filepath.Join(h.local, "a.py") {
+			return errors.New("injected remove failure")
+		}
+		return os.Remove(path)
+	}
+	defer func() { removeFileFn = originalRemove }()
+
+	h.loop.HandleMessage(context.Background(), repairDelete("inbound-delete-1", "a.py", repairDigest(base)))
+
+	if got := h.read("a.py"); !bytes.Equal(got, localData) {
+		t.Fatalf("local file was not restored after a failed inbound delete: %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(h.local, "a.py.local.conflict")); !os.IsNotExist(err) {
+		t.Fatalf("conflict backup was left behind instead of restored: %v", err)
+	}
+	blocked, err := h.st.BlockedTombstones()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !blocked["a.py"] {
+		t.Fatalf("failed inbound delete did not persist a blocked tombstone: %#v", blocked)
+	}
+	if acks := h.tr.find("SYNC_ACK", ""); len(acks) != 0 {
+		t.Fatalf("failed inbound delete was ACKed: %#v", acks)
+	}
+
+	manifest, err := h.loop.BuildManifest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, ok := manifest.Entries["a.py"]
+	if !ok || entry.Deleted {
+		t.Fatalf("blocked path became a delete tombstone after failed inbound delete: %#v ok=%v", entry, ok)
+	}
+	if entry.SHA256 != repairDigest(base) {
+		t.Fatalf("blocked path lost its last-synced hash after failed inbound delete: %#v", entry)
+	}
 }
