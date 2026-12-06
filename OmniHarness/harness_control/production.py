@@ -313,19 +313,14 @@ def _build_replayer(
         replay_workspace, replay_sandbox, workspace_id="replay"
     )
 
-    def snapshotter_factory(workspace_id: str) -> EngineWorkspace:
-        return EngineWorkspace(engine_url, engine_token, workspace_id)
-
-    # Live replay only.  Mock replay uses _ReadOnlyReplayWorkspace and must
-    # never construct or call a real workspace snapshotter.
-    snapshotter_factory.live_only = True  # type: ignore[attr-defined]
-
     return TrajectoryReplayer(
         trace_root=Path(trace_root),
         runtime_factory=runtime_factory,
         tool_registry=tool_registry,
         sandbox_manager=replay_sandbox,
-        snapshotter_factory=snapshotter_factory,
+        snapshotter_factory=lambda workspace_id: EngineWorkspace(
+            engine_url, engine_token, workspace_id
+        ),
         llm_factory=lambda: HttpLLM(
             _required_env("HARNESS_LLM_URL"),
             os.environ.get("HARNESS_LLM_TOKEN", ""),

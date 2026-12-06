@@ -6,7 +6,9 @@
   ``(tool_call_seq, tool_name, args_hash)``; a miss raises
   ``HarnessError("replay_tool_output_missing")`` and never fabricates output;
 * mock replay uses an in-memory :class:`_ReadOnlyReplayWorkspace` and never
-  touches a real snapshotter or the live workspace;
+  calls the live ``snapshotter_factory``.  An optional explicit
+  ``mock_snapshotter_factory`` is audited once for ``mutates_workspace=True``
+  (refused with ``replay_workspace_not_isolated``) and otherwise discarded;
 * LLM calls are replayed from the recorded ``LLM_CALL`` spans in order
   (``llm_mode="recorded"``) or delegated to ``llm_factory`` (``"live"``);
 * the final state, final output, tool sequence and token total are compared
@@ -755,6 +757,7 @@ class TrajectoryReplayer:
         llm_factory: Callable[[], Any],
         worktree_root: Path | None = None,
         live_tool_registry_factory: Callable[[Path], Any] | None = None,
+        mock_snapshotter_factory: Callable[[str], Any] | None = None,
     ) -> None:
         self.trace_root = Path(trace_root).resolve()
         self.runtime_factory = runtime_factory
@@ -771,6 +774,10 @@ class TrajectoryReplayer:
         # actual worktree path.  Otherwise ``tool_registry`` must already be
         # bound to that target by the caller.
         self.live_tool_registry_factory = live_tool_registry_factory
+        # Mock replay never calls ``snapshotter_factory``.  This optional seam
+        # exists only so a caller can declare (and be refused for) a mock
+        # workspace that would mutate real state.
+        self.mock_snapshotter_factory = mock_snapshotter_factory
         self._live_locks: dict[str, asyncio.Lock] = {}
 
     async def replay(
@@ -827,16 +834,12 @@ class TrajectoryReplayer:
             llm = RecordedLLM(_recorded_llm_responses(replay_spans))
             total_cost = _recorded_cost(replay_spans)
 
-        # recovery_ms is the replay preparation time: building the read-only
-        # workspace adapter, excluding task execution.  Mock replay never
-        # restores, resets or cleans the live workspace.
+        # recovery_ms is the replay preparation time: auditing any explicit
+        # mock factory and building the read-only workspace adapter, excluding
+        # task execution.  The live snapshotter_factory is never called here.
         restore_started = time.monotonic()
-        factory = self.snapshotter_factory
-        if factory is not None and not getattr(factory, "live_only", False):
-            # An explicitly supplied mock factory may declare that it would
-            # mutate a real workspace.  Refuse it; the probe object is never
-            # used as the runtime workspace.
-            candidate = factory(manifest.workspace_id)
+        if self.mock_snapshotter_factory is not None:
+            candidate = self.mock_snapshotter_factory(manifest.workspace_id)
             if getattr(candidate, "mutates_workspace", False):
                 raise HarnessError(
                     "replay_workspace_not_isolated",
