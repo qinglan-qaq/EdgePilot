@@ -5,8 +5,8 @@
 * tool calls are served from a recorded index keyed by
   ``(tool_call_seq, tool_name, args_hash)``; a miss raises
   ``HarnessError("replay_tool_output_missing")`` and never fabricates output;
-* the workspace is restored to ``manifest.initial_commit`` through the real
-  ``snapshotter_factory`` before the run;
+* mock replay uses an in-memory :class:`_ReadOnlyReplayWorkspace` and never
+  touches a real snapshotter or the live workspace;
 * LLM calls are replayed from the recorded ``LLM_CALL`` spans in order
   (``llm_mode="recorded"``) or delegated to ``llm_factory`` (``"live"``);
 * the final state, final output, tool sequence and token total are compared
@@ -30,13 +30,13 @@ Runtime factory contract::
 
     runtime_factory(*, tools, llm, workspace=None) -> HarnessRuntime
 
-The replayer always passes keyword arguments.  In mock mode ``workspace`` is
-the restored real snapshotter so the runtime's ``current_head`` /
-checkpoint seam keeps working; a factory that ignores it must still accept the
-keyword.  In live mode ``workspace`` is the isolated worktree adapter.  When
-``live_tool_registry_factory`` is supplied it receives the actual worktree path
-and is used for live tools; otherwise ``tool_registry`` must already be bound to
-that target by the caller.
+The replayer always passes keyword arguments.  In mock mode ``workspace`` is a
+read-only in-memory adapter so the runtime's ``current_head`` / checkpoint seam
+keeps working without touching the live workspace; a factory that ignores it
+must still accept the keyword.  In live mode ``workspace`` is the isolated
+worktree adapter.  When ``live_tool_registry_factory`` is supplied it receives
+the actual worktree path and is used for live tools; otherwise
+``tool_registry`` must already be bound to that target by the caller.
 """
 
 from __future__ import annotations
@@ -685,6 +685,64 @@ class _LiveWorktreeWorkspace:
         ).stdout.strip()
 
 
+class _ReadOnlyReplayWorkspace:
+    """In-memory workspace seam for mock replay.
+
+    Mock replay must never restore, reset, clean or commit the live workspace,
+    so this adapter implements the runtime's workspace protocol as no-ops and
+    holds no real snapshotter.  ``rollback_to`` is accepted once for replay
+    initialization at ``initial_commit``; every later call is refused, even
+    with the same commit, so a runtime rewind cannot silently mutate anything.
+    """
+
+    mutates_workspace = False
+
+    def __init__(self, initial_commit: str) -> None:
+        self.initial_commit = initial_commit
+        self._initialized = False
+
+    def init(self) -> None:
+        return None
+
+    def current_head(self) -> str:
+        return self.initial_commit
+
+    def create_checkpoint(self, step_id: str, metadata: dict | None = None):
+        return SimpleNamespace(
+            step_id=step_id,
+            commit_hash=self.initial_commit,
+            metadata=metadata or {},
+            noop=True,
+        )
+
+    def rollback_to_step(self, step_id: str) -> None:
+        return None
+
+    def rollback_to(self, target: str) -> None:
+        if target != self.initial_commit:
+            raise HarnessError(
+                "replay_workspace_not_isolated",
+                f"mock replay cannot roll back to {target!r}",
+                detail={
+                    "target": target,
+                    "initial_commit": self.initial_commit,
+                },
+            )
+        if self._initialized:
+            raise HarnessError(
+                "replay_workspace_not_isolated",
+                "mock replay rollback is only allowed during initialization",
+                detail={"target": target},
+            )
+        self._initialized = True
+
+    def create_branch(self, name: str, commit: str) -> str:
+        return commit
+
+    def has_checkpoint(self, step_id: str) -> bool:
+        return True
+
+
 class TrajectoryReplayer:
     def __init__(
         self,
@@ -769,26 +827,30 @@ class TrajectoryReplayer:
             llm = RecordedLLM(_recorded_llm_responses(replay_spans))
             total_cost = _recorded_cost(replay_spans)
 
-        # recovery_ms is the replay preparation time: the snapshot restore
-        # from initial_commit, excluding task execution.
+        # recovery_ms is the replay preparation time: building the read-only
+        # workspace adapter, excluding task execution.  Mock replay never
+        # restores, resets or cleans the live workspace.
         restore_started = time.monotonic()
-        snapshotter = self.snapshotter_factory(manifest.workspace_id)
-        init = getattr(snapshotter, "init", None)
-        if callable(init):
-            await _invoke(init)
-        rollback = getattr(snapshotter, "rollback_to", None)
-        if not callable(rollback):
-            raise HarnessError(
-                "replay_snapshotter_invalid",
-                "snapshotter_factory result has no rollback_to()",
-            )
-        await _invoke(rollback, manifest.initial_commit)
+        factory = self.snapshotter_factory
+        if factory is not None and not getattr(factory, "live_only", False):
+            # An explicitly supplied mock factory may declare that it would
+            # mutate a real workspace.  Refuse it; the probe object is never
+            # used as the runtime workspace.
+            candidate = factory(manifest.workspace_id)
+            if getattr(candidate, "mutates_workspace", False):
+                raise HarnessError(
+                    "replay_workspace_not_isolated",
+                    "mock replay factory mutates the live workspace",
+                )
+        workspace = _ReadOnlyReplayWorkspace(manifest.initial_commit)
+        await _invoke(workspace.init)
+        await _invoke(workspace.rollback_to, manifest.initial_commit)
         recovery_ms = max(
             0, int((time.monotonic() - restore_started) * 1000)
         )
 
         runtime = self.runtime_factory(
-            tools=tools, llm=llm, workspace=snapshotter
+            tools=tools, llm=llm, workspace=workspace
         )
         run_result = await runtime.start(
             {
@@ -861,7 +923,7 @@ class TrajectoryReplayer:
             )
 
         final_commit = None
-        head = getattr(snapshotter, "current_head", None)
+        head = getattr(workspace, "current_head", None)
         if callable(head):
             try:
                 value = await _invoke(head)

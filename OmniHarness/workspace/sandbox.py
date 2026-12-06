@@ -454,20 +454,31 @@ class SandboxManager:
         return total
 
     def _validate_exec_cwd(self, info: SandboxInfo, cwd: str) -> str:
-        root = self._root
+        raw_cwd = str(cwd)
+        # Reject parent traversal before any normalization; resolving it would
+        # otherwise hide the escape behind a path that starts with the root.
+        if ".." in re.split(r"[\\/]", raw_cwd):
+            raise HarnessError(
+                "path_escape", f"cwd {cwd} contains a parent segment"
+            )
+        root = self._root.resolve(strict=False)
         allowed = (
-            (root / info.workspace_id).as_posix(),
-            (root / ".harness_worktrees" / info.workspace_id).as_posix(),
+            (root / info.workspace_id).resolve(strict=False),
+            (root / ".harness_worktrees" / info.workspace_id).resolve(
+                strict=False
+            ),
         )
-        normalized = cwd.replace("\\", "/").rstrip("/") or "/"
-        if not any(normalized == root_path or normalized.startswith(root_path + "/") for root_path in allowed):
-            raise HarnessError("path_escape", f"cwd {cwd} is outside workspace roots")
-        candidate = Path(os.path.abspath(normalized))
-        if os.path.lexists(candidate):
+        candidate = Path(raw_cwd).resolve(strict=False)
+        if not any(candidate.is_relative_to(path) for path in allowed):
+            raise HarnessError(
+                "path_escape", f"cwd {cwd} is outside workspace roots"
+            )
+        absolute = Path(os.path.abspath(raw_cwd))
+        if os.path.lexists(absolute):
             from .paths import assert_no_symlink_components
 
-            assert_no_symlink_components(Path(os.path.abspath(root)), candidate)
-        return normalized
+            assert_no_symlink_components(Path(os.path.abspath(root)), absolute)
+        return raw_cwd.replace("\\", "/").rstrip("/") or "/"
 
     # ---------------------------------------------------------------- processes
     def active_pgids(self, sandbox_id: str) -> list[int]:

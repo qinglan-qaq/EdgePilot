@@ -298,6 +298,28 @@ async def test_exec_rejects_reserved_exec_id_environment(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("relative_cwd", ["ws1/../ws2", "ws10"])
+async def test_rejects_dotdot_and_prefix_sibling_cwd(
+    tmp_path: Path, relative_cwd: str
+) -> None:
+    manager, _docker = _manager(tmp_path)
+    info = await manager.create(
+        SandboxSpec(workspace_id="ws1", workspaces_root=str(tmp_path))
+    )
+    await manager.start(info.sandbox_id)
+
+    with pytest.raises(HarnessError) as exc:
+        await manager.exec_command(
+            info.sandbox_id,
+            ["true"],
+            timeout_sec=1,
+            cwd=(tmp_path / relative_cwd).as_posix(),
+        )
+
+    assert exc.value.code == "path_escape"
+
+
+@pytest.mark.asyncio
 async def test_docker_create_retries_flaky_api_errors(tmp_path: Path) -> None:
     manager, docker = _manager(tmp_path)
     docker.create_errors = [api_error(500), api_error(503)]
