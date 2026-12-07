@@ -2677,7 +2677,7 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4 → Phase 5
 
 > **P3 实施状态说明（v1.6）**：
 > - P3-R1：崩溃时未完成的 `TOOL_REQUEST` 记录为 `unresolved_tool_ids`，写入 `stale=true` 的 synthetic `TOOL_RESULT` 并令调用 blocked；runtime 停在 `WAITING_APPROVAL`。`skip`/`retry`（`retry` 只放行一次）仅是**进程内运行时**的 `resume(..., approval=...)` 出口；控制面 `POST /runs/{id}/resume` 当前只转发 `human_input`，不暴露 `approval`，外部恢复只能 `cancel`，把审批出口接入 API 是后续工作。不会自动改 step_id 重发非幂等工具。这是可控停泊，不是全自动恢复，故记 `PARTIAL`。
-> - P3-R5：Task 8 的异步单测验证了 `asyncio.Task` 取消、`task.cancel()` 后最多 5s 等待以及 `SandboxPort.kill_process_group` 边界调用；真实 Docker 容器内进程组检查（§8.8 的 S7 真实 Docker 部分）未在本次门禁运行，故记 `PARTIAL`。
+> - P3-R5：Task 8 的异步单测验证了 `asyncio.Task` 取消、`task.cancel()` 后 1s 等待以及 `SandboxPort.kill_process_group` 边界调用；真实 Docker 容器内进程组检查（§8.8 的 S7 真实 Docker 部分）未在本次门禁运行，故记 `PARTIAL`。
 > - P3-R7：checkpoint 回滚、`rewind/<run_id>/<n>` 分支、checkpoint 缺失拒绝与 REWIND 事件重放均有测试；`CHECKPOINT_CREATED` 现在持久化 pre-call messages，进程重启后实时 resume 再 REWIND 可恢复旧对话内容（`test_live_rewind_after_resume_reexecutes_target` 断言消息截断与再次执行目标工具）。
 > - P3-R10：确定性截断、system + 最近 K 轮保留、原始日志落盘及可选 summarizer 路径均有测试；summarizer 的 LLM 用量尚未接入 `BudgetGuard`/Trace（`ContextCompactor` 无预算依赖），故记 `PARTIAL`。
 > - P3-R11：LLM/Tool/Workspace/Sandbox 均按 Protocol 形状鸭子类型注入并有边界替身测试；仓库内尚未提供独立的 `LLMProtocol`/`ToolRegistryProtocol` 声明或 MCP 适配器，故记 `PARTIAL`。
