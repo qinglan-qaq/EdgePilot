@@ -106,8 +106,9 @@ type Client struct {
 	WorkspaceID string
 	DeviceID    string
 	// OnMessage receives decoded inbound object frames. It is called from the
-	// reader goroutine and may block that connection; keep it fast or hand off.
-	OnMessage func(map[string]any)
+	// reader goroutine with the ctx passed to Run and may block that connection;
+	// keep it fast or hand off.
+	OnMessage func(context.Context, map[string]any)
 	// Hello returns the HELLO payload sent as the first frame of every
 	// connection. It may return the real local revision and manifest; the
 	// client fills in msg_id/workspace_id/device_id/timestamp.
@@ -127,10 +128,14 @@ func (c *Client) init() {
 }
 
 // Send encodes msg and enqueues it for delivery, blocking while the bounded
-// queue is full. The queue survives reconnects, so a message queued during a
+// queue is full. Blocking ends when the queue has room, ctx is canceled, or the
+// client is closed. The queue survives reconnects, so a message queued during a
 // disconnect is written after the next successful connection. Send returns
-// ErrClosed once Run has stopped.
-func (c *Client) Send(msg map[string]any) error {
+// ctx.Err() when ctx is canceled and ErrClosed once Run has stopped.
+func (c *Client) Send(ctx context.Context, msg map[string]any) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	raw, err := Encode(msg)
 	if err != nil {
 		return err
@@ -139,6 +144,8 @@ func (c *Client) Send(msg map[string]any) error {
 	select {
 	case <-c.done:
 		return ErrClosed
+	case <-ctx.Done():
+		return ctx.Err()
 	default:
 	}
 	select {
@@ -146,6 +153,8 @@ func (c *Client) Send(msg map[string]any) error {
 		return nil
 	case <-c.done:
 		return ErrClosed
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -231,7 +240,7 @@ func (c *Client) serve(ctx context.Context, conn *websocket.Conn, inflight []byt
 	readDone := make(chan struct{})
 	var readErr error
 	go func() {
-		readErr = c.readPump(conn)
+		readErr = c.readPump(ctx, conn)
 		close(readDone)
 	}()
 	// Joining the reader before returning means no OnMessage callback can still
@@ -284,7 +293,7 @@ func (c *Client) serve(ctx context.Context, conn *websocket.Conn, inflight []byt
 	}
 }
 
-func (c *Client) readPump(conn *websocket.Conn) error {
+func (c *Client) readPump(ctx context.Context, conn *websocket.Conn) error {
 	for {
 		_, raw, err := conn.ReadMessage()
 		if err != nil {
@@ -297,7 +306,7 @@ func (c *Client) readPump(conn *websocket.Conn) error {
 			continue
 		}
 		if c.OnMessage != nil {
-			c.OnMessage(msg)
+			c.OnMessage(ctx, msg)
 		}
 	}
 }

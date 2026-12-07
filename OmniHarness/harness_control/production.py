@@ -312,6 +312,7 @@ def _build_replayer(
     tool_registry = SandboxToolRegistry(
         replay_workspace, replay_sandbox, workspace_id="replay"
     )
+
     return TrajectoryReplayer(
         trace_root=Path(trace_root),
         runtime_factory=runtime_factory,

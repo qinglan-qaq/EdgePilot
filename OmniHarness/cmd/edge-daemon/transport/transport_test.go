@@ -2,6 +2,7 @@ package transport_test
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -260,7 +261,7 @@ func TestClientReconnectsAndFlushesQueuedMessages(t *testing.T) {
 	// while its first connection is already reset). They must survive into the
 	// next connection instead of being dropped.
 	for _, id := range []string{"queued-1", "queued-2"} {
-		if err := client.Send(map[string]any{"msg_id": id, "operation": "UPSERT"}); err != nil {
+		if err := client.Send(context.Background(), map[string]any{"msg_id": id, "operation": "UPSERT"}); err != nil {
 			t.Fatalf("Send(%s): %v", id, err)
 		}
 	}
@@ -313,14 +314,14 @@ func TestSendBlocksWhenQueueFull(t *testing.T) {
 	}
 
 	for i := 0; i < transport.SendQueueSize; i++ {
-		if err := client.Send(map[string]any{"seq": i}); err != nil {
+		if err := client.Send(context.Background(), map[string]any{"seq": i}); err != nil {
 			t.Fatalf("Send(%d): %v", i, err)
 		}
 	}
 
 	sendDone := make(chan error, 1)
 	go func() {
-		sendDone <- client.Send(map[string]any{"seq": transport.SendQueueSize})
+		sendDone <- client.Send(context.Background(), map[string]any{"seq": transport.SendQueueSize})
 	}()
 
 	select {
@@ -355,4 +356,40 @@ func TestSendBlocksWhenQueueFull(t *testing.T) {
 		defer mu.Unlock()
 		return got[float64(transport.SendQueueSize)]
 	})
+}
+
+func TestSendUnblocksOnContextCancelWhenQueueFull(t *testing.T) {
+	client := &transport.Client{
+		URL:         "ws://unused.invalid",
+		Token:       "test-token",
+		WorkspaceID: "ws-1",
+		DeviceID:    "dev-1",
+	}
+
+	// Fill the bounded queue without a running client so the next Send has to
+	// block waiting for capacity.
+	for i := 0; i < transport.SendQueueSize; i++ {
+		if err := client.Send(context.Background(), map[string]any{"seq": i}); err != nil {
+			t.Fatalf("Send(%d): %v", i, err)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	sendDone := make(chan error, 1)
+	go func() {
+		sendDone <- client.Send(ctx, map[string]any{"seq": transport.SendQueueSize})
+	}()
+
+	// Give the blocked Send a moment to reach the queue-full select, then cancel.
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-sendDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Send after cancel = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Send did not unblock within 1s after context cancellation")
+	}
 }

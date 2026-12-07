@@ -257,7 +257,7 @@ async def test_create_rejects_unmounted_custom_volume(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_allowlist_proxy_injects_proxy_environment(tmp_path: Path) -> None:
+async def test_allowlist_proxy_is_not_implemented(tmp_path: Path) -> None:
     manager, docker = _manager(tmp_path)
     spec = SandboxSpec(
         workspace_id="ws1",
@@ -266,11 +266,16 @@ async def test_allowlist_proxy_injects_proxy_environment(tmp_path: Path) -> None
         network={"mode": "allowlist_proxy", "proxy_url": "http://egress:8888"},
     )
 
-    await manager.create(spec)
+    with pytest.raises(HarnessError) as exc:
+        await manager.create(spec)
 
-    environment = docker.containers.last_create_kwargs["environment"]
-    assert environment["HTTP_PROXY"] == "http://egress:8888"
-    assert environment["HTTPS_PROXY"] == "http://egress:8888"
+    assert exc.value.code == "not_implemented"
+    assert (
+        exc.value.message
+        == "allowlist_proxy is not implemented; use network=none"
+    )
+    # The rejection happens before any Docker interaction.
+    assert docker.containers.create_calls == []
 
 
 def test_allowlist_proxy_requires_proxy_url(tmp_path: Path) -> None:
@@ -295,6 +300,28 @@ async def test_exec_rejects_reserved_exec_id_environment(tmp_path: Path) -> None
         )
 
     assert exc.value.code == "invalid_argument"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("relative_cwd", ["ws1/../ws2", "ws10"])
+async def test_rejects_dotdot_and_prefix_sibling_cwd(
+    tmp_path: Path, relative_cwd: str
+) -> None:
+    manager, _docker = _manager(tmp_path)
+    info = await manager.create(
+        SandboxSpec(workspace_id="ws1", workspaces_root=str(tmp_path))
+    )
+    await manager.start(info.sandbox_id)
+
+    with pytest.raises(HarnessError) as exc:
+        await manager.exec_command(
+            info.sandbox_id,
+            ["true"],
+            timeout_sec=1,
+            cwd=(tmp_path / relative_cwd).as_posix(),
+        )
+
+    assert exc.value.code == "path_escape"
 
 
 @pytest.mark.asyncio

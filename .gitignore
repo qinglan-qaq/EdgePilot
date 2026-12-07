@@ -42,7 +42,8 @@ htmlcov/
 .ruff_cache/
 
 # OmniHarness chaos showcase artifacts (traces, conflict files, replay reports)
-OmniHarness/tests/chaos/artifacts/
+OmniHarness/tests/chaos/artifacts/*
+!OmniHarness/tests/chaos/artifacts/summary.json
 
 # OS / editor
 .DS_Store

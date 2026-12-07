@@ -1193,6 +1193,13 @@ git commit -m "feat(sync): 断网对账 E2E 与 Phase 2 收口"
 
 ---
 
+## 实际执行记录（2026-12-07 修复批次）
+
+- 分支 `fix/p1-p5-critical`，基线 HEAD `3eb5b56`。本批修复提交：`9691375`（Transport Send/OnMessage 改为 context-aware）、`671c62f`（持久化 tombstone blocks、发送前合并同路径 pending）、`19d3269`（读失败/入站写失败不误删、恢复 backup）。
+- Go 不在本机 PATH，使用 Docker：`MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd)/cmd/edge-daemon:/app" -w /app golang:1.22-alpine sh -c 'apk add --no-cache gcc musl-dev >/dev/null 2>&1 && CGO_ENABLED=1 go test -race ./...'` → 退出码 0；`edge-daemon`、`reconciler`、`store`、`syncloop`、`transport`、`watcher` 全部 `ok`（`syncloop` 14.564s）。
+- P2-R3 保持 `PARTIAL`：Python 网关已实现并测试 `unified_diff` 应用与回退 `full`；Go daemon 仍不生成、也不应用 unified diff（只发/收 `full` 或 `chunks`），缺口为端侧 diff。
+- 原始 Task 1–9 复选框是初始计划模板，未逐项回填；本批以真实门禁输出与提交哈希为准。
+
 ## 自检
 
 - Spec 覆盖：P2-R1–R10 对应 Task 1–9；S6 对应 Task 5/9。

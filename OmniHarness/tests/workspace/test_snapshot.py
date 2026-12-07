@@ -169,6 +169,24 @@ def test_recheckpoint_after_rewind_captures_new_tree(tmp_path: Path) -> None:
     assert (tmp_path / "a.py").read_text(encoding="utf-8") == "plan-b\n"
 
 
+def test_second_rewind_uses_latest_generation(tmp_path: Path) -> None:
+    snapshotter = WorkspaceSnapshotter(tmp_path)
+    snapshotter.init()
+    (tmp_path / "a.py").write_text("one\n", encoding="utf-8")
+    snapshotter.create_checkpoint("step-1")
+    (tmp_path / "a.py").write_text("plan-a\n", encoding="utf-8")
+    snapshotter.create_checkpoint("step-2")
+
+    snapshotter.rollback_to_step("step-1")
+    (tmp_path / "a.py").write_text("plan-b\n", encoding="utf-8")
+    latest = snapshotter.create_checkpoint("step-2")
+
+    snapshotter.rollback_to_step("step-2")
+
+    assert (tmp_path / "a.py").read_text(encoding="utf-8") == "plan-b\n"
+    assert snapshotter.current_head() == latest.commit_hash
+
+
 def test_duplicate_step_survives_restart(tmp_path: Path) -> None:
     root = tmp_path / "workspace"
     root.mkdir()

@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "source": {
+    "kind": "fresh_local_run",
+    "command": "cd OmniHarness && python tests/chaos/e2e_showcase.py",
+    "artifact": "OmniHarness/tests/chaos/artifacts/20261207-022905",
+    "timestamp_local": "2026-12-07T02:29:05",
+    "branch": "fix/p1-p5-critical",
+    "head": "3eb5b56"
+  },
+  "result": "4/4 PASS",
+  "budget_seconds": 180,
+  "total_duration_ms": 22980,
+  "scenarios": [
+    {
+      "scenario": "sync",
+      "result": "PASS",
+      "duration_ms": 3859,
+      "key_assertions": [
+        "cloud content visible within 500ms (latency=218ms)",
+        "SYNC_EVENT span for app/main.py present"
+      ]
+    },
+    {
+      "scenario": "offline_conflict",
+      "result": "PASS",
+      "duration_ms": 5250,
+      "key_assertions": [
+        "cloud file is CLOUD",
+        "local file is CLOUD",
+        "app/main.py.local.conflict is LOCAL",
+        "unresolved conflict record present",
+        "edge-daemon remains up"
+      ]
+    },
+    {
+      "scenario": "swarm_gate",
+      "result": "PASS",
+      "duration_ms": 3718,
+      "key_assertions": [
+        "agent A status=merged",
+        "agent B status=verification_failed",
+        "agent C status=conflict on module.py",
+        "target HEAD unchanged at 49b9285a24f4"
+      ]
+    },
+    {
+      "scenario": "interrupt_replay",
+      "result": "PASS",
+      "duration_ms": 10061,
+      "key_assertions": [
+        "interrupted old process gone by PID+starttime identity",
+        "rewind branch points at step-2 checkpoint 6578f1f82a9e",
+        "run final status COMPLETED",
+        "DETERMINISTIC_MOCK replay status=ok, final_state=COMPLETED, 0 tool errors"
+      ]
+    }
+  ],
+  "replay": {
+    "mode": "DETERMINISTIC_MOCK",
+    "status": "ok",
+    "final_state": "COMPLETED",
+    "duration_ms": 40,
+    "engine_head_before": "b47546709a3bd13923e7c73c5d20203eadb5b8d0",
+    "engine_head_after": null,
+    "readonly_replay_head": "49b9285a24f425b3d48c238b4325186b6410d602",
+    "checkpoint_commit": "6578f1f82a9ee754bc5e9d60c494861b8efac0d9",
+    "tool_calls": 4,
+    "tool_errors": 0
+  },
+  "notes": [
+    "Raw logs, traces and conflict files under artifacts/<timestamp>/ remain gitignored; this summary is the only tracked artifact.",
+    "Values were read from the local run's results.json, interrupt.json and trace manifest; repository-relative paths only.",
+    "engine_head_before is the live engine run's final commit from the trace manifest. DETERMINISTIC_MOCK replay used a read-only replay adapter whose head is readonly_replay_head (the recorded initial commit); it does not mutate EngineWorkspace, so engine_head_after was not measured and is null.",
+    "No usernames, absolute paths or tokens are stored in this summary."
+  ]
+}

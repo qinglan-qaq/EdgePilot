@@ -287,17 +287,16 @@ class HarnessService:
         return row, data
 
     # ------------------------------------------------------------------- read
-    async def list(self) -> list[RunStatusResponse]:
+    async def list(self, limit: int = 20) -> list[RunStatusResponse]:
+        """Return a local, paginated projection of this tenant's runs.
+
+        The list deliberately does not query the control plane: it reports the
+        last locally stored status/step/budget and leaves ``workspace_commit``
+        empty.  Only ``GET /runs/{id}`` refreshes the control-plane RunView.
+        """
         self._enabled()
-        rows = await self.repo.list()
-        statuses: list[RunStatusResponse] = []
-        for row in rows:
-            data = await self._call(self.client.get_run(row.harness_run_id))
-            if not isinstance(data, dict):
-                data = {}
-            await self._apply_status(row, data)
-            statuses.append(self._status_response(row, data))
-        return statuses
+        rows = await self.repo.list(limit)
+        return [self._status_response(row) for row in rows]
 
     async def get(self, run_id: str) -> RunStatusResponse:
         self._enabled()

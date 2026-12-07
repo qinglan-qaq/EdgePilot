@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import hmac
 import importlib
 import os
 import shutil
@@ -34,6 +35,21 @@ def _install_fake(monkeypatch, engine_mod, fake: FakeDocker) -> FakeDocker:
 
 def _headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {TOKEN}"}
+
+
+def test_engine_documents_exec_write_semantics() -> None:
+    """Exec and files/batch same-path writes are last-writer-wins.
+
+    The engine intentionally does not implement a cross-process per-path CAS
+    and does not promise a ``.local.conflict`` sidecar.  The module docstring
+    is the contract users read, so assert it instead of inventing a guarantee.
+    """
+    source = (
+        Path(__file__).resolve().parents[2] / "workspace" / "engine.py"
+    ).read_text(encoding="utf-8")
+    assert "last-writer-wins" in source
+    assert "cross-process per-path CAS" in source
+    assert ".local.conflict" in source
 
 
 def _b64(data: bytes) -> str:
@@ -92,6 +108,51 @@ def test_engine_requires_bearer(tmp_path, monkeypatch) -> None:
     response = client.post("/internal/v1/sandboxes", json={})
     assert response.status_code == 401
     assert response.json()["code"] == "auth_failed"
+
+
+def test_engine_requires_token_and_uses_constant_time_compare(
+    tmp_path, monkeypatch
+) -> None:
+    # 显式 token 先就位，保证模块可导入；随后删除并 reload 验证 fail closed。
+    monkeypatch.setenv("HARNESS_ENGINE_TOKEN", TOKEN)
+    monkeypatch.setenv("HARNESS_WORKSPACES_ROOT", str(tmp_path))
+    monkeypatch.setenv(
+        "HARNESS_META_ROOT", str(tmp_path.parent / f".{tmp_path.name}.harness_meta")
+    )
+    import workspace.engine as engine_mod
+
+    engine_mod = importlib.reload(engine_mod)
+
+    monkeypatch.delenv("HARNESS_ENGINE_TOKEN")
+    monkeypatch.delenv("HARNESS_DEV_MODE", raising=False)
+    try:
+        with pytest.raises(RuntimeError, match="HARNESS_ENGINE_TOKEN"):
+            importlib.reload(engine_mod)
+    finally:
+        # 无论断言是否通过都恢复 token 并重载，避免污染后续测试。
+        monkeypatch.setenv("HARNESS_ENGINE_TOKEN", TOKEN)
+        monkeypatch.delenv("HARNESS_DEV_MODE", raising=False)
+        engine_mod = importlib.reload(engine_mod)
+
+    _install_fake(monkeypatch, engine_mod, FakeDocker())
+    client = TestClient(engine_mod.app)
+
+    compare_calls: list[tuple[object, object]] = []
+    real_compare_digest = hmac.compare_digest
+
+    def recording_compare_digest(left, right):
+        compare_calls.append((left, right))
+        return real_compare_digest(left, right)
+
+    monkeypatch.setattr(engine_mod.hmac, "compare_digest", recording_compare_digest)
+
+    wrong = client.get("/health", headers={"Authorization": "Bearer wrong-token"})
+    assert wrong.status_code == 401
+    assert wrong.json()["code"] == "auth_failed"
+
+    ok = client.get("/health", headers=_headers())
+    assert ok.status_code == 200
+    assert compare_calls
 
 
 def test_branch_route_creates_refs_and_rejects_bad_input(

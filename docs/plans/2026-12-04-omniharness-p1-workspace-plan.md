@@ -1746,6 +1746,13 @@ git commit -m "feat(engine): workspace-engine HTTP 契约与 Phase 1 收口"
 
 ---
 
+## 实际执行记录（2026-12-07 修复批次）
+
+- 分支 `fix/p1-p5-critical`，基线 HEAD `3eb5b56`。本批修复提交：`ae7bcfa`（mock 回放只读隔离、拒绝 cwd 逃逸）、`aca2709`（engine token fail-closed、工具门禁 tenant key）。
+- `cd OmniHarness && python -m pytest tests/workspace -q` → `116 passed, 4 skipped, 4 deselected in 97.19s`（退出码 0）。默认 `addopts = "-m 'not docker'"`，Docker 用例由独立门禁运行。
+- P1-R2 实际状态为 `PARTIAL`：`allowlist_proxy` 在创建沙箱时返回 typed `not_implemented`（`allowlist_proxy is not implemented; use network=none`），MVP 只支持 `network=none`；未实现真正的网络白名单代理。
+- 原始 Task 1–9 复选框是初始计划模板，未逐项回填；本批以真实命令、提交哈希与 §12 矩阵为准，不把未实现能力标为 `DONE`。
+
 ## 自检
 
 - Spec 覆盖：P1-R1–R17 对应 Task 1–9；S3/S4/S5 对应 Task 4/6/7。

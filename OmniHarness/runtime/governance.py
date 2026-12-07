@@ -25,6 +25,7 @@ import logging
 import re
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -57,15 +58,23 @@ class BudgetConfig(BaseModel):
 
 @dataclass
 class _RunBudget:
-    """Mutable per-run accounting; guarded by ``BudgetGuard._lock``."""
+    """Mutable per-run accounting; guarded by ``BudgetGuard._lock``.
+
+    ``reservations`` is the single source of truth for outstanding LLM
+    headroom: ``reservation_id -> reserved tokens``.  ``reserved_tokens`` is
+    derived from it so the counter and the id set can never diverge.
+    """
 
     consumed_tokens: int = 0
-    reserved_tokens: int = 0
-    reservations: list[int] = field(default_factory=list)
+    reservations: dict[str, int] = field(default_factory=dict)
     tool_calls: int = 0
     history: list[tuple[str, str]] = field(default_factory=list)
     # Clock-domain timestamp for this run's wall-clock start.
     started_at: float | None = None
+
+    @property
+    def reserved_tokens(self) -> int:
+        return sum(self.reservations.values())
 
 
 def _canonical_args(args: object) -> str:
@@ -152,7 +161,6 @@ class BudgetGuard:
             state = self._state(run_id)
             state.consumed_tokens = max(0, int(consumed_tokens))
             state.tool_calls = max(0, int(tool_calls))
-            state.reserved_tokens = 0
             state.reservations.clear()
             state.history.clear()
             if started_at is not None:
@@ -160,29 +168,41 @@ class BudgetGuard:
             elif state.started_at is None:
                 state.started_at = float(self.started)
 
-    def release_llm(self, run_id: str) -> int:
-        """Release one outstanding LLM reservation.
+    def release_llm(
+        self, run_id: str, reservation_id: str | None = None
+    ) -> int:
+        """Release one outstanding LLM reservation and return its token count.
 
         Used when an LLM call is abandoned (pause/cancel/error) after
         ``check_llm`` reserved headroom but before ``record_llm_usage``.
-        Returns the number of tokens released; a no-op returns 0.
+        Releasing a specific id is idempotent: a delayed duplicate returns 0
+        and never touches another reservation.  Without an id the oldest
+        outstanding reservation is released (backward-compatible callers).
         """
         with self._lock:
             state = self._state(run_id)
+            if reservation_id is not None:
+                return int(state.reservations.pop(reservation_id, 0))
             if not state.reservations:
                 return 0
-            released = state.reservations.pop(0)
-            state.reserved_tokens = max(0, state.reserved_tokens - released)
-            return released
+            oldest = next(iter(state.reservations))
+            return int(state.reservations.pop(oldest))
 
     # -- LLM budget --------------------------------------------------------
 
-    def check_llm(self, run_id: str, estimated_tokens: int = 0) -> None:
-        """Reserve one LLM slot before calling the model.
+    def check_llm(
+        self,
+        run_id: str,
+        estimated_tokens: int = 0,
+        reservation_id: str | None = None,
+    ) -> str:
+        """Reserve one LLM slot before calling the model and return its id.
 
         ``estimated_tokens`` is advisory: the spec's admission unit is
         ``reserve_tokens_per_llm``.  The reservation is atomically added so the
-        next check cannot double-spend the same headroom.
+        next check cannot double-spend the same headroom.  The returned
+        reservation id is the only handle ``release_llm`` /
+        ``record_llm_usage`` need; callers that ignore it keep working.
         """
         with self._lock:
             state = self._state(run_id)
@@ -204,26 +224,37 @@ class BudgetGuard:
                         "max_tokens": int(self.config.max_tokens),
                     },
                 )
-            state.reserved_tokens += reserve
-            state.reservations.append(reserve)
+            rid = str(reservation_id) if reservation_id else uuid.uuid4().hex
+            while rid in state.reservations:
+                rid = uuid.uuid4().hex
+            state.reservations[rid] = reserve
+            return rid
 
-    def record_llm_usage(self, run_id: str, usage: dict) -> None:
+    def record_llm_usage(
+        self,
+        run_id: str,
+        usage: dict,
+        reservation_id: str | None = None,
+    ) -> None:
         """Correct a reservation with the model's actual usage.
 
-        The oldest outstanding reservation is released; the actual token count
-        is then consumed.  Actual < reservation refunds headroom, actual >
-        reservation supplements it.  A call without an outstanding reservation
-        is treated as a pure supplement, so a late/duplicate usage report can
-        never corrupt the accounting.
+        With a ``reservation_id`` the matching reservation is released and the
+        actual token count consumed.  An id that is already gone (a delayed or
+        duplicate response after an interrupt released it) is a no-op: it
+        neither consumes tokens nor pops somebody else's reservation.  Without
+        an id the oldest outstanding reservation is released (legacy callers),
+        and usage without any reservation is a pure supplement.
         """
         actual = _usage_tokens(usage)
         with self._lock:
             state = self._state(run_id)
-            if state.reservations:
-                released = state.reservations.pop(0)
-                state.reserved_tokens = max(
-                    0, state.reserved_tokens - released
-                )
+            if reservation_id is not None:
+                if reservation_id not in state.reservations:
+                    return
+                state.reservations.pop(reservation_id, None)
+            elif state.reservations:
+                oldest = next(iter(state.reservations))
+                state.reservations.pop(oldest)
             state.consumed_tokens += actual
 
     # -- tool budget and loop guard ---------------------------------------

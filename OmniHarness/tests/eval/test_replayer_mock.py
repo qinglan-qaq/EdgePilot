@@ -13,6 +13,7 @@ import json
 import shutil
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
@@ -121,8 +122,10 @@ async def test_mock_replay_reuses_recorded_tool_outputs(tmp_path: Path) -> None:
         first = await replayer.replay(
             "trace-mini", ReplayMode.DETERMINISTIC_MOCK, llm_mode="recorded"
         )
+        # Mock replay must not restore the live workspace, so the uncommitted
+        # bytes survive the replay untouched.
         assert (workspace_dir / "state.txt").read_text(encoding="utf-8") == (
-            "initial\n"
+            "dirty\n"
         )
 
         (workspace_dir / "state.txt").write_text("dirty-again\n", encoding="utf-8")
@@ -149,8 +152,138 @@ async def test_mock_replay_reuses_recorded_tool_outputs(tmp_path: Path) -> None:
     # Boundary proof: replay never reached the base registry's execute.
     assert registry.executions == []
     assert (workspace_dir / "state.txt").read_text(encoding="utf-8") == (
+        "dirty-again\n"
+    )
+
+
+async def test_mock_replay_does_not_mutate_live_workspace(
+    tmp_path: Path,
+) -> None:
+    trace_root, snapshotter, workspace_dir = _copy_fixture(
+        tmp_path, drop_tool_call_seq=None
+    )
+    dirty = workspace_dir / "dirty.txt"
+    dirty.write_bytes(b"uncommitted\n")
+    head_before = snapshotter.current_head()
+
+    registry = FakeTools()
+    store = SQLiteStateStore(tmp_path / "state.db")
+    try:
+        replayer = _build_replayer(trace_root, snapshotter, store, registry)
+        result = await replayer.replay(
+            "trace-mini", ReplayMode.DETERMINISTIC_MOCK, llm_mode="recorded"
+        )
+    finally:
+        store.close()
+
+    assert result.status == "ok", result.mismatches
+    assert registry.executions == []
+    # The real workspace is byte-for-byte unchanged: no reset, no clean.
+    assert snapshotter.current_head() == head_before
+    assert dirty.read_bytes() == b"uncommitted\n"
+    assert (workspace_dir / "state.txt").read_text(encoding="utf-8") == (
         "initial\n"
     )
+
+    # The first initialization rollback is the only one allowed.
+    from eval.replayer import _ReadOnlyReplayWorkspace
+
+    workspace = _ReadOnlyReplayWorkspace(head_before)
+    workspace.rollback_to(head_before)
+    for target in ("other-commit", head_before):
+        with pytest.raises(HarnessError) as excinfo:
+            workspace.rollback_to(target)
+        assert excinfo.value.code == "replay_workspace_not_isolated"
+
+
+async def test_mock_replay_never_calls_live_snapshotter_factory(
+    tmp_path: Path,
+) -> None:
+    trace_root, _snapshotter, _workspace_dir = _copy_fixture(
+        tmp_path, drop_tool_call_seq=None
+    )
+    calls: list[str] = []
+
+    def snapshotter_factory(workspace_id: str):
+        calls.append(workspace_id)
+        raise AssertionError("mock replay must not call snapshotter_factory")
+
+    registry = FakeTools()
+    store = SQLiteStateStore(tmp_path / "state.db")
+
+    def runtime_factory(*, tools, llm, workspace=None):
+        return HarnessRuntime(
+            store=store,
+            llm=llm,
+            tools=tools,
+            workspace=workspace,
+            sandbox=object(),
+        )
+
+    try:
+        replayer = TrajectoryReplayer(
+            trace_root=trace_root,
+            runtime_factory=runtime_factory,
+            tool_registry=registry,
+            sandbox_manager=object(),
+            snapshotter_factory=snapshotter_factory,
+            llm_factory=lambda: ScriptedLLM([]),
+        )
+        result = await replayer.replay(
+            "trace-mini", ReplayMode.DETERMINISTIC_MOCK, llm_mode="recorded"
+        )
+    finally:
+        store.close()
+
+    assert result.status == "ok", result.mismatches
+    assert calls == []
+
+
+async def test_mock_replay_refuses_mutating_mock_factory(
+    tmp_path: Path,
+) -> None:
+    trace_root, _snapshotter, _workspace_dir = _copy_fixture(
+        tmp_path, drop_tool_call_seq=None
+    )
+    live_calls: list[str] = []
+    mock_calls: list[str] = []
+
+    def live_factory(workspace_id: str):
+        live_calls.append(workspace_id)
+        raise AssertionError("mock replay must not call snapshotter_factory")
+
+    def mock_factory(workspace_id: str):
+        mock_calls.append(workspace_id)
+        return SimpleNamespace(mutates_workspace=True)
+
+    registry = FakeTools()
+    store = SQLiteStateStore(tmp_path / "state.db")
+
+    def runtime_factory(*, tools, llm, workspace=None):
+        raise AssertionError("mutating mock factory must fail before runtime")
+
+    try:
+        replayer = TrajectoryReplayer(
+            trace_root=trace_root,
+            runtime_factory=runtime_factory,
+            tool_registry=registry,
+            sandbox_manager=object(),
+            snapshotter_factory=live_factory,
+            llm_factory=lambda: ScriptedLLM([]),
+            mock_snapshotter_factory=mock_factory,
+        )
+        with pytest.raises(HarnessError) as excinfo:
+            await replayer.replay(
+                "trace-mini",
+                ReplayMode.DETERMINISTIC_MOCK,
+                llm_mode="recorded",
+            )
+    finally:
+        store.close()
+
+    assert excinfo.value.code == "replay_workspace_not_isolated"
+    assert mock_calls == ["replay-workspace"]
+    assert live_calls == []
 
 
 async def test_mock_live_llm_uses_live_cost_and_skips_output_comparison(

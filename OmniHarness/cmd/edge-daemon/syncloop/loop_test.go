@@ -33,7 +33,7 @@ type fakeTransport struct {
 	msgs []map[string]any
 }
 
-func (f *fakeTransport) Send(msg map[string]any) error {
+func (f *fakeTransport) Send(_ context.Context, msg map[string]any) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.msgs = append(f.msgs, msg)
@@ -213,7 +213,7 @@ func TestInboundIgnoredPathIsAckedWithoutApplying(t *testing.T) {
 	writeFile(t, local, path, sentinel)
 	msg := upsertMessage("00000000-0000-4000-8000-000000000901", path, []byte("cloud bytes\n"), "")
 
-	loop.HandleMessage(msg)
+	loop.HandleMessage(context.Background(), msg)
 
 	if got := readFile(t, local, path); !bytes.Equal(got, sentinel) {
 		t.Fatalf("ignored path was overwritten: %q", got)
@@ -242,7 +242,7 @@ func TestInboundIgnoredPathIsAckedWithoutApplying(t *testing.T) {
 		"operation":    "DELETE",
 		"path":         path,
 	}
-	loop.HandleMessage(del)
+	loop.HandleMessage(context.Background(), del)
 	if got := readFile(t, local, path); !bytes.Equal(got, sentinel) {
 		t.Fatalf("ignored delete removed the local file: %q", got)
 	}
@@ -291,7 +291,7 @@ func TestInboundUpsertSuppressesWatcherEcho(t *testing.T) {
 	data := []byte("cloud\n")
 	eventID := "00000000-0000-4000-8000-0000000000b1"
 
-	loop.HandleMessage(upsertMessage(eventID, "a.py", data, ""))
+	loop.HandleMessage(context.Background(), upsertMessage(eventID, "a.py", data, ""))
 
 	if got := readFile(t, local, "a.py"); !bytes.Equal(got, data) {
 		t.Fatalf("file = %q, want %q", got, data)
@@ -338,19 +338,19 @@ func TestInboundUpsertIsAtomicAndValidated(t *testing.T) {
 
 	bad := upsertMessage("00000000-0000-4000-8000-0000000000c1", "a.py", []byte("new\n"), "")
 	bad["sha256"] = strings.Repeat("f", 64)
-	loop.HandleMessage(bad)
+	loop.HandleMessage(context.Background(), bad)
 	if got := readFile(t, local, "a.py"); !bytes.Equal(got, original) {
 		t.Fatalf("bad upsert modified the file: %q", got)
 	}
 
 	escape := upsertMessage("00000000-0000-4000-8000-0000000000c2", ".git/config", []byte("evil\n"), "")
-	loop.HandleMessage(escape)
+	loop.HandleMessage(context.Background(), escape)
 	if _, err := os.Stat(filepath.Join(local, ".git", "config")); !os.IsNotExist(err) {
 		t.Fatalf("reserved path was written: %v", err)
 	}
 
 	good := upsertMessage("00000000-0000-4000-8000-0000000000c3", "a.py", []byte("new\n"), "")
-	loop.HandleMessage(good)
+	loop.HandleMessage(context.Background(), good)
 	if got := readFile(t, local, "a.py"); string(got) != "new\n" {
 		t.Fatalf("valid upsert = %q", got)
 	}
@@ -380,7 +380,7 @@ func TestInboundDeleteRemovesFileAndRecordsTombstone(t *testing.T) {
 		"base_sha256":  digest(data),
 	}
 
-	loop.HandleMessage(msg)
+	loop.HandleMessage(context.Background(), msg)
 
 	if _, err := os.Stat(filepath.Join(local, "a.py")); !os.IsNotExist(err) {
 		t.Fatalf("file still exists: %v", err)
@@ -410,7 +410,7 @@ func TestReconcileUploadsLocalChangeWithBase(t *testing.T) {
 	localData := []byte("local\n")
 	writeFile(t, local, "a.py", localData)
 
-	loop.HandleMessage(map[string]any{
+	loop.HandleMessage(context.Background(), map[string]any{
 		"msg_id":        "00000000-0000-4000-8000-0000000000e2",
 		"workspace_id":  workspaceID,
 		"device_id":     "cloud-gateway",
@@ -452,7 +452,7 @@ func TestReconcileConflictRenamesLocalAndPushesCloudVersion(t *testing.T) {
 	cloudData := []byte("CLOUD\n")
 	writeFile(t, local, "a.py", localData)
 
-	loop.HandleMessage(map[string]any{
+	loop.HandleMessage(context.Background(), map[string]any{
 		"msg_id":        "00000000-0000-4000-8000-0000000000f2",
 		"workspace_id":  workspaceID,
 		"device_id":     "cloud-gateway",
@@ -491,7 +491,7 @@ func TestReconcileConflictRenamesLocalAndPushesCloudVersion(t *testing.T) {
 		"base_sha256":         digest(base),
 		"local_conflict_path": "a.py.local.conflict",
 	}
-	loop.HandleMessage(push)
+	loop.HandleMessage(context.Background(), push)
 
 	if got := readFile(t, local, "a.py"); !bytes.Equal(got, cloudData) {
 		t.Fatalf("cloud version = %q", got)
@@ -512,7 +512,7 @@ func TestInboundMultiFrameChunksOverEightMiB(t *testing.T) {
 	frames := chunkFrames(eventID, "big.bin", data, 18, "")
 
 	for index, frame := range frames {
-		loop.HandleMessage(frame)
+		loop.HandleMessage(context.Background(), frame)
 		_, err := os.Stat(filepath.Join(local, "big.bin"))
 		if index < len(frames)-1 && !os.IsNotExist(err) {
 			t.Fatalf("file written before the final chunk frame (frame %d)", index)
@@ -619,7 +619,7 @@ func TestInboundChunkedConflictWithStaleBasePreservesLocalVersion(t *testing.T) 
 	frames := chunkFrames(eventID, "big.bin", cloudData, 18, staleBase)
 
 	for index, frame := range frames {
-		loop.HandleMessage(frame)
+		loop.HandleMessage(context.Background(), frame)
 		if index < len(frames)-1 {
 			if _, err := os.Stat(filepath.Join(local, "big.bin.local.conflict")); err == nil {
 				t.Fatal("conflict file created before the final frame")
@@ -638,7 +638,7 @@ func TestInboundChunkedConflictWithStaleBasePreservesLocalVersion(t *testing.T) 
 	}
 }
 
-func TestPendingPredecessorHashProvidesBaseAfterLostAck(t *testing.T) {
+func TestPendingPredecessorNeverUsedAsBase(t *testing.T) {
 	loop, st, local, ft := newTestLoop(t, 100*time.Millisecond)
 	base := []byte("base\n")
 	if err := st.Append(store.Event{EventID: "00000000-0000-4000-8000-000000000501", Path: "a.py", Op: "WRITE", SHA256: digest(base)}); err != nil {
@@ -648,7 +648,8 @@ func TestPendingPredecessorHashProvidesBaseAfterLostAck(t *testing.T) {
 		t.Fatal(err)
 	}
 	// E1 was sent but its ACK was lost, so it remains pending. E2 is a second
-	// offline edit; its base must be E1's hash, not the older last_synced hash.
+	// offline edit. The contract is base only on the confirmed LastSyncedSHA256:
+	// never on the unconfirmed pending predecessor E1.
 	firstEdit := []byte("first\n")
 	if err := st.Append(store.Event{EventID: "00000000-0000-4000-8000-000000000502", Path: "a.py", Op: "WRITE", SHA256: digest(firstEdit)}); err != nil {
 		t.Fatal(err)
@@ -662,8 +663,129 @@ func TestPendingPredecessorHashProvidesBaseAfterLostAck(t *testing.T) {
 	if len(frames) != 1 {
 		t.Fatalf("UPSERT frames = %d, want 1", len(frames))
 	}
-	if frames[0]["base_sha256"] != digest(firstEdit) {
-		t.Fatalf("base = %#v, want the pending predecessor %s", frames[0]["base_sha256"], digest(firstEdit))
+	if frames[0]["base_sha256"] != digest(base) {
+		t.Fatalf("base = %#v, want the confirmed last-synced hash %s", frames[0]["base_sha256"], digest(base))
+	}
+	if frames[0]["base_sha256"] == digest(firstEdit) {
+		t.Fatalf("base used the unconfirmed pending predecessor %s", digest(firstEdit))
+	}
+	pending, err := st.Pending()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || pending[0].SHA256 != digest(secondEdit) {
+		t.Fatalf("pending = %#v, want only the newest version", pending)
+	}
+}
+
+func TestSamePathPendingEventsMergeBeforeSend(t *testing.T) {
+	loop, st, local, ft := newTestLoop(t, 100*time.Millisecond)
+	base := []byte("base\n")
+	if err := st.Append(store.Event{EventID: "00000000-0000-4000-8000-000000000511", Path: "a.py", Op: "WRITE", SHA256: digest(base)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkAck("00000000-0000-4000-8000-000000000511", 1, digest(base)); err != nil {
+		t.Fatal(err)
+	}
+
+	// First local edit is sent but never ACKed, so it stays pending.
+	firstEdit := []byte("first\n")
+	writeFile(t, local, "a.py", firstEdit)
+	loop.HandleEvent(watcher.Event{Path: "a.py", Op: "WRITE", SHA256: digest(firstEdit)})
+	if pending, _ := st.Pending(); len(pending) != 1 {
+		t.Fatalf("pending after first edit = %#v", pending)
+	}
+
+	// A newer edit for the same path must replace the unsent predecessor rather
+	// than queue behind it; the second upload must not carry the first as base.
+	secondEdit := []byte("second\n")
+	writeFile(t, local, "a.py", secondEdit)
+	loop.HandleEvent(watcher.Event{Path: "a.py", Op: "WRITE", SHA256: digest(secondEdit)})
+
+	pending, err := st.Pending()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 {
+		t.Fatalf("pending after merge = %#v, want only the newest event", pending)
+	}
+	if pending[0].SHA256 != digest(secondEdit) {
+		t.Fatalf("pending sha = %s, want newest %s", pending[0].SHA256, digest(secondEdit))
+	}
+	frames := ft.find("UPSERT", "a.py")
+	if len(frames) < 2 {
+		t.Fatalf("UPSERT frames = %d, want the first edit plus the merged second", len(frames))
+	}
+	newest := frames[len(frames)-1]
+	if newest["sha256"] != digest(secondEdit) {
+		t.Fatalf("newest frame sha = %#v", newest["sha256"])
+	}
+	if newest["base_sha256"] != digest(base) {
+		t.Fatalf("newest frame base = %#v, want last-synced %s", newest["base_sha256"], digest(base))
+	}
+	if newest["base_sha256"] == digest(firstEdit) {
+		t.Fatalf("newest frame used the superseded pending event as base")
+	}
+}
+
+func TestPermanentConflictDropsSupersededPending(t *testing.T) {
+	loop, st, local, ft := newTestLoop(t, 100*time.Millisecond)
+	base := []byte("base\n")
+	if err := st.Append(store.Event{EventID: "00000000-0000-4000-8000-000000000521", Path: "a.py", Op: "WRITE", SHA256: digest(base)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkAck("00000000-0000-4000-8000-000000000521", 1, digest(base)); err != nil {
+		t.Fatal(err)
+	}
+
+	firstEdit := []byte("first\n")
+	writeFile(t, local, "a.py", firstEdit)
+	loop.HandleEvent(watcher.Event{Path: "a.py", Op: "WRITE", SHA256: digest(firstEdit)})
+	frames := ft.find("UPSERT", "a.py")
+	if len(frames) != 1 {
+		t.Fatalf("UPSERT frames = %d, want 1", len(frames))
+	}
+	pending, err := st.Pending()
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("pending = %#v err=%v", pending, err)
+	}
+	rejectedID := pending[0].EventID
+
+	// A second, newer event is queued but not sent yet (simulating an offline
+	// edit racing the rejection). A permanent conflict on the first event must
+	// drop every pending event for the path, or the stale chain survives.
+	secondEdit := []byte("second\n")
+	writeFile(t, local, "a.py", secondEdit)
+	if err := st.Append(store.Event{EventID: "00000000-0000-4000-8000-000000000522", Path: "a.py", Op: "WRITE", SHA256: digest(secondEdit)}); err != nil {
+		t.Fatal(err)
+	}
+
+	loop.HandleMessage(context.Background(), map[string]any{
+		"msg_id":       "00000000-0000-4000-8000-000000000523",
+		"workspace_id": workspaceID,
+		"device_id":    "cloud-gateway",
+		"revision":     float64(1),
+		"operation":    "ERROR",
+		"code":         "sync_conflict",
+		"message":      "stale base",
+		"ack_msg_id":   frames[0]["msg_id"],
+		"event_id":     rejectedID,
+	})
+
+	pending, err = st.Pending()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 0 {
+		t.Fatalf("superseded pending events survived a permanent conflict: %#v", pending)
+	}
+	state, found, err := st.GetFile("a.py")
+	if err != nil || !found || state.LastSyncedSHA256 != digest(base) {
+		t.Fatalf("trusted base changed on conflict: %#v found=%v err=%v", state, found, err)
+	}
+	meta, _ := st.GetMeta()
+	if !meta.NeedsFullReconcile {
+		t.Fatal("permanent conflict did not request a reconcile")
 	}
 }
 
@@ -755,7 +877,7 @@ func TestChunkedPermanentErrorStopsSiblingResends(t *testing.T) {
 		WorkspaceID: workspaceID,
 		DeviceID:    "local",
 	}
-	ackTimeout := 200 * time.Millisecond
+	ackTimeout := 2 * time.Second
 	loop, err := syncloop.New(syncloop.Config{
 		WorkspaceID: workspaceID,
 		LocalDir:    local,

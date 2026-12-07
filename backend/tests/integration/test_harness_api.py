@@ -254,6 +254,37 @@ async def test_tenant_cannot_read_other_run_and_list_is_tenant_scoped(
     assert [item["run_id"] for item in list_b] == ["hr-2"]
 
 
+async def test_list_runs_is_paginated_without_control_n_plus_one(
+    client, admin_token, fake_client, session
+):
+    session.add_all(
+        HarnessRun(
+            tenant_id=TENANT,
+            harness_run_id=f"seed-{index}",
+            workspace_id=f"ws-{index}",
+            trace_id=f"tr-{index}",
+            status="COMPLETED",
+        )
+        for index in range(25)
+    )
+    await session.flush()
+
+    listed = await client.get(
+        "/api/v1/harness/runs", headers=auth_headers(admin_token)
+    )
+    assert listed.status_code == 200, listed.text
+    rows = listed.json()["data"]
+    assert len(rows) == 20
+    # The list is a local projection: no per-row control-plane GET/commit.
+    assert fake_client.calls == []
+    assert all(row["workspace_commit"] is None for row in rows)
+
+    too_large = await client.get(
+        "/api/v1/harness/runs?limit=101", headers=auth_headers(admin_token)
+    )
+    assert too_large.status_code == 422
+
+
 # --------------------------------------------------------------------- enabled
 
 

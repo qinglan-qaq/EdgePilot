@@ -15,9 +15,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import re
+import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
+from app.core.tenancy import current_tenant_id_or_none
 from app.tools.executor import ToolExecutionError
 from app.tools.registry import ToolContext, ToolRegistry, ToolSpec
 from app.tools.schema import validate as validate_schema
@@ -246,9 +248,9 @@ class HarnessToolGate:
         workspace_timeout_s: 获取进程内 workspace 租约的最长等待秒数；超时
             返回 ``workspace_busy``。
 
-    门禁持有进程内 ``asyncio.Lock``（按 workspace 维度）与 pre-call
-    checkpoint 缓存。同一 ``(workspace_id, step_id)`` 的重试会复用同一
-    checkpoint；成功或终态失败后清理缓存。
+    门禁持有进程内 ``asyncio.Lock``（按 tenant + workspace 维度）与 pre-call
+    checkpoint 缓存。同一 ``(tenant_id, workspace_id, step_id)`` 的重试会复用
+    同一 checkpoint；成功或终态失败后清理缓存。
     """
 
     def __init__(
@@ -261,8 +263,8 @@ class HarnessToolGate:
         self.sandbox = sandbox
         self.snapshots = snapshots
         self.workspace_timeout_s = workspace_timeout_s
-        self._locks: dict[str, asyncio.Lock] = {}
-        self._checkpoints: dict[tuple[str, str], Any] = {}
+        self._locks: dict[tuple[uuid.UUID, str], asyncio.Lock] = {}
+        self._checkpoints: dict[tuple[uuid.UUID, str, str], Any] = {}
 
     async def execute(
         self,
@@ -293,7 +295,14 @@ class HarnessToolGate:
         if not workspace_id:
             raise ToolExecutionError("permission_denied", "缺少 workspace_id，无法执行工具")
 
-        lock = self._locks.setdefault(workspace_id, asyncio.Lock())
+        # 租户是锁与 checkpoint 缓存的身份维度；缺失时 fail closed，避免跨租户
+        # 复用同 workspace 的锁或 checkpoint。
+        tenant_key = ctx.tenant_id or current_tenant_id_or_none()
+        if tenant_key is None:
+            raise ToolExecutionError("permission_denied", "缺少 tenant_id，无法执行工具")
+
+        lock_key = (tenant_key, workspace_id)
+        lock = self._locks.setdefault(lock_key, asyncio.Lock())
         try:
             await asyncio.wait_for(lock.acquire(), timeout=self.workspace_timeout_s)
         except TimeoutError as exc:  # asyncio.TimeoutError 在 3.11 即 TimeoutError
@@ -302,7 +311,9 @@ class HarnessToolGate:
             ) from exc
 
         try:
-            return await self._execute_locked(tool_id, definition, args, ctx, workspace_id)
+            return await self._execute_locked(
+                tool_id, definition, args, ctx, workspace_id, tenant_key
+            )
         finally:
             lock.release()
 
@@ -333,17 +344,18 @@ class HarnessToolGate:
         args: dict,
         ctx: ToolContext,
         workspace_id: str,
+        tenant_key: uuid.UUID,
     ) -> dict:
         step_id = ctx.tool_call_id or ctx.idempotency_key
         needs_pre = tool_id in _PRE_CHECKPOINT_TOOLS
-        checkpoint_key: tuple[str, str] | None = None
+        checkpoint_key: tuple[uuid.UUID, str, str] | None = None
 
         if needs_pre:
             if not step_id:
                 raise ToolExecutionError(
                     "invalid_arguments", "缺少 tool_call_id / idempotency_key，无法 checkpoint"
                 )
-            checkpoint_key = (workspace_id, step_id)
+            checkpoint_key = (tenant_key, workspace_id, step_id)
             if checkpoint_key not in self._checkpoints:
                 try:
                     self._checkpoints[checkpoint_key] = await self.snapshots.create_checkpoint(
@@ -533,6 +545,9 @@ def register_harness_tools(
 
     写操作 ``max_retries=0``（副作用不可自动重放），读操作允许 1 次重试。
     注册本身不创建任何 sandbox / checkpoint，真实依赖由 ``gate`` 注入。
+
+    P5-R1 (PARTIAL): 此函数当前没有生产调用者，默认工具注册表也不包含任何
+    ``harness.*`` 工具；本函数不会自动注册，接线是后续独立任务。
     """
     specs: list[ToolSpec] = []
     for tool_id, definition in _DEFINITIONS.items():
