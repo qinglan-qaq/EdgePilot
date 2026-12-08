@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import sqlite3
 
-from runtime.models import RunState
+import pytest
+
+from harness_control.service import HarnessControlService
+from runtime.models import HarnessError, RunState
 from runtime.state_store import SQLiteStateStore
 
 
@@ -82,3 +85,257 @@ def test_list_runs_limit_returns_newest_n_in_ascending_order(tmp_path) -> None:
     rows = store.list_runs(limit=2)
 
     assert [row["run_id"] for row in rows] == ["run-b", "run-c"]
+
+
+# -- service fallback ------------------------------------------------------
+
+
+class ForbiddenFactory:
+    """A runtime factory that proves the read path never builds a runtime."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __call__(self, workspace_id: str) -> object:
+        self.calls += 1
+        raise AssertionError(
+            f"runtime_factory called for {workspace_id!r} on the read path"
+        )
+
+
+class SpyStore:
+    """Delegating store that counts reads and forbids every write."""
+
+    def __init__(self, inner: SQLiteStateStore) -> None:
+        self.inner = inner
+        self.calls = {"list_runs": 0, "get_run": 0, "load_latest_snapshot": 0}
+        self.writes: list[str] = []
+
+    def list_runs(self, *args, **kwargs):
+        self.calls["list_runs"] += 1
+        return self.inner.list_runs(*args, **kwargs)
+
+    def get_run(self, run_id: str):
+        self.calls["get_run"] += 1
+        return self.inner.get_run(run_id)
+
+    def load_latest_snapshot(self, run_id: str):
+        self.calls["load_latest_snapshot"] += 1
+        return self.inner.load_latest_snapshot(run_id)
+
+    def _forbidden(self, name: str):
+        self.writes.append(name)
+        raise AssertionError(f"read path called write method {name}")
+
+    def append_event(self, *args, **kwargs):
+        return self._forbidden("append_event")
+
+    def save_snapshot(self, *args, **kwargs):
+        return self._forbidden("save_snapshot")
+
+    def put_idempotent(self, *args, **kwargs):
+        return self._forbidden("put_idempotent")
+
+
+def _service(store, factory: object) -> HarnessControlService:
+    return HarnessControlService(factory, None, state_store=store)
+
+
+def _move(store: SQLiteStateStore, run_id: str, status: RunState) -> None:
+    store.append_event(run_id, "STATE_CHANGED", {"to": status.value})
+
+
+def _row_counts(store: SQLiteStateStore) -> tuple[int, int]:
+    with store._lock:
+        events = store.conn.execute(
+            "SELECT COUNT(*) FROM run_events"
+        ).fetchone()[0]
+        snapshots = store.conn.execute(
+            "SELECT COUNT(*) FROM run_snapshots"
+        ).fetchone()[0]
+    return int(events), int(snapshots)
+
+
+@pytest.mark.asyncio
+async def test_list_and_get_survive_restart(tmp_path) -> None:
+    store = SQLiteStateStore(str(tmp_path / "state.db"))
+    _created(store, "run-1", trace_id="trace-1")
+    _move(store, "run-1", RunState.COMPLETED)
+
+    factory = ForbiddenFactory()
+    service = _service(store, factory)
+
+    views = await service.list()
+    assert [view.run_id for view in views] == ["run-1"]
+    assert views[0].status == RunState.COMPLETED
+
+    view = await service.get("run-1")
+    assert view.status == RunState.COMPLETED
+    assert view.trace_id == "trace-1"
+    assert factory.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_non_terminal_orphan_is_reported_interrupted(tmp_path) -> None:
+    store = SQLiteStateStore(str(tmp_path / "state.db"))
+    _created(store, "orphan")
+    _move(store, "orphan", RunState.PLANNING)
+
+    service = _service(store, ForbiddenFactory())
+
+    view = await service.get("orphan")
+    assert view.status == RunState.INTERRUPTED
+
+    views = await service.list()
+    assert [item.status for item in views] == [RunState.INTERRUPTED]
+    assert RunState.PLANNING not in {item.status for item in views}
+
+
+@pytest.mark.asyncio
+async def test_waiting_approval_orphan_is_interrupted(tmp_path) -> None:
+    store = SQLiteStateStore(str(tmp_path / "state.db"))
+    _created(store, "approval")
+    _move(store, "approval", RunState.WAITING_APPROVAL)
+
+    service = _service(store, ForbiddenFactory())
+
+    assert (await service.get("approval")).status == RunState.INTERRUPTED
+    assert [v.status for v in await service.list()] == [RunState.INTERRUPTED]
+
+
+@pytest.mark.asyncio
+async def test_terminal_run_keeps_original_status(tmp_path) -> None:
+    store = SQLiteStateStore(str(tmp_path / "state.db"))
+    for run_id, status in (
+        ("done", RunState.COMPLETED),
+        ("failed", RunState.FAILED),
+        ("dead", RunState.INTERRUPTED),
+    ):
+        _created(store, run_id)
+        _move(store, run_id, status)
+
+    service = _service(store, ForbiddenFactory())
+
+    for run_id, status in (
+        ("done", RunState.COMPLETED),
+        ("failed", RunState.FAILED),
+        ("dead", RunState.INTERRUPTED),
+    ):
+        assert (await service.get(run_id)).status == status
+    assert {v.run_id: v.status for v in await service.list()} == {
+        "done": RunState.COMPLETED,
+        "failed": RunState.FAILED,
+        "dead": RunState.INTERRUPTED,
+    }
+
+
+@pytest.mark.asyncio
+async def test_terminal_status_is_not_rewritten(tmp_path) -> None:
+    store = SQLiteStateStore(str(tmp_path / "state.db"))
+    for run_id, status in (
+        ("done", RunState.COMPLETED),
+        ("failed", RunState.FAILED),
+        ("dead", RunState.INTERRUPTED),
+    ):
+        _created(store, run_id)
+        _move(store, run_id, status)
+
+    service = _service(store, ForbiddenFactory())
+
+    for run_id, status in (
+        ("done", RunState.COMPLETED),
+        ("failed", RunState.FAILED),
+        ("dead", RunState.INTERRUPTED),
+    ):
+        assert (await service.get(run_id)).status == status
+    # The projection is untouched: no INTERRUPTED write-back for terminal runs.
+    assert store.get_run("done")["status"] == RunState.COMPLETED.value
+    assert store.get_run("failed")["status"] == RunState.FAILED.value
+    assert store.get_run("dead")["status"] == RunState.INTERRUPTED.value
+
+
+@pytest.mark.asyncio
+async def test_get_missing_run_is_404(tmp_path) -> None:
+    store = SQLiteStateStore(str(tmp_path / "state.db"))
+    service = _service(store, ForbiddenFactory())
+
+    with pytest.raises(HarnessError) as raised:
+        await service.get("never-created")
+    assert raised.value.code == "run_not_found"
+
+
+@pytest.mark.asyncio
+async def test_list_is_bounded_and_offline(tmp_path) -> None:
+    store = SQLiteStateStore(str(tmp_path / "state.db"))
+    for run_id in ("run-a", "run-b", "run-c"):
+        _created(store, run_id)
+        _move(store, run_id, RunState.COMPLETED)
+    spy = SpyStore(store)
+    factory = ForbiddenFactory()
+    service = _service(spy, factory)
+
+    views = await service.list()
+
+    assert len(views) == 3
+    assert spy.calls == {
+        "list_runs": 1,
+        "get_run": 0,
+        "load_latest_snapshot": 0,
+    }
+    assert factory.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_get_fills_from_snapshot(tmp_path) -> None:
+    store = SQLiteStateStore(str(tmp_path / "state.db"))
+    _created(store, "run-1")
+    _move(store, "run-1", RunState.COMPLETED)
+    store.save_snapshot(
+        "run-1",
+        1,
+        {"current_step_id": "step-1", "budget": {"tokens": 5}},
+        workspace_commit="commit-1",
+    )
+
+    service = _service(store, ForbiddenFactory())
+
+    view = await service.get("run-1")
+    assert view.current_step_id == "step-1"
+    assert view.budget == {"tokens": 5}
+    assert view.workspace_commit == "commit-1"
+
+
+@pytest.mark.asyncio
+async def test_read_path_does_not_write_events_or_snapshots(tmp_path) -> None:
+    store = SQLiteStateStore(str(tmp_path / "state.db"))
+    _created(store, "orphan")
+    _move(store, "orphan", RunState.PLANNING)
+    before = _row_counts(store)
+
+    spy = SpyStore(store)
+    service = _service(spy, ForbiddenFactory())
+
+    await service.list()
+    await service.get("orphan")
+
+    assert spy.writes == []
+    assert _row_counts(store) == before
+
+
+@pytest.mark.asyncio
+async def test_orphan_control_calls_still_404(tmp_path) -> None:
+    store = SQLiteStateStore(str(tmp_path / "state.db"))
+    _created(store, "orphan")
+    _move(store, "orphan", RunState.PLANNING)
+
+    service = _service(store, ForbiddenFactory())
+
+    # Visible in the read projection, but not controllable without a handle.
+    assert (await service.get("orphan")).status == RunState.INTERRUPTED
+    for action in (
+        lambda: service.pause("orphan"),
+        lambda: service.cancel("orphan"),
+    ):
+        with pytest.raises(HarnessError) as raised:
+            await action()
+        assert raised.value.code == "run_not_found"
