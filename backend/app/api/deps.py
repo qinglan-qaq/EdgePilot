@@ -44,7 +44,9 @@ async def get_current_user(
         reset_tenant_id(token)
         raise Unauthorized("令牌无效") from None
 
-    if user is None or user.status != "active":
+    # 租户纵深校验：令牌 tid 必须与用户实际租户一致。不一致与
+    # “用户不存在/停用”共用同一 401 文案，避免泄露用户属于哪个租户。
+    if user is None or user.status != "active" or user.tenant_id != tenant_id:
         reset_tenant_id(token)
         raise Unauthorized("用户不可用")
     return user
