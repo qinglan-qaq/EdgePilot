@@ -55,6 +55,28 @@ flowchart LR
 
 > 关键词：边缘计算 · 工业视觉 · AI Agent 编排 · 多智能体协作 · 可观测性 · Trace/Span · LLMOps · YOLO11n · 离线部署
 
+### 架构与边界（先看这一节）
+
+EdgePilot 与 OmniHarness 是两个独立交付物：EdgePilot 是业务控制面（FastAPI + Vue + Celery + MQTT + Vision），OmniHarness 是独立的 Agent 运行时底座（事件溯源 runtime + workspace 沙箱 + 端云同步 + 录制回放）。默认 `HARNESS_ENABLED=false`，`/api/v1/harness/*` 返回 404（需登录），二者未合并进主链路；只有显式开启并配置控制面地址与凭据（`HARNESS_CONTROL_URL` / `HARNESS_CONTROL_TOKEN`）后才通过代理调用。
+
+OmniHarness 当前仍为 PARTIAL 的主要边界（只列用户可见项）：
+
+- 网络隔离只有 `network=none`，`allowlist_proxy` 返回 `not_implemented`；
+- Go edge-daemon 只收发 full/chunks，不生成/应用 unified diff；
+- 崩溃后停泊 `WAITING_APPROVAL`，`skip/retry` 仅进程内可用，HTTP 未接线；
+- `SANDBOX_LIVE` 回放被控制面拒绝，Inspector 已隐藏入口；
+- `harness.*` 工具没有生产调用者，默认 registry 不含它们；
+- Inspector 列表的 `workspace_commit` 恒为 null。
+
+主干已知生产缺口（不在本仓库首页伪装为已解决）：
+
+- 登录/刷新限流已实现但未挂到路由；
+- edge-agent outbox 在 paho 入队后即 ack，早于 PUBACK；
+- backend MQTT 有界队列满时直接丢弃；
+- `/health` 只探活，不检查 PG/Redis/RabbitMQ/MQTT。
+
+`edge-agent/edge_agent/devices/` 与 `pipeline/` 仍是占位包，不提供真实设备探测、截图或采集流水线。
+
 ## 2. 核心功能总览
 
 | 模块 | 已实现并可在本地演示 | 状态与边界 |
