@@ -73,6 +73,25 @@ def test_demo_fernet_key_rejected():
     assert DEMO_FERNET_KEY not in str(excinfo.value)
 
 
+def test_empty_jwt_secret_rejected_in_dev():
+    s = Settings(
+        env="dev",
+        jwt_secret="",
+        secret_encryption_key=VALID_FERNET_KEY,
+    )
+    with pytest.raises(RuntimeError, match="JWT_SECRET"):
+        validate_secret_settings(s)
+
+
+def test_strong_explicit_secrets_accepted_in_dev():
+    s = Settings(
+        env="dev",
+        jwt_secret="a-strong-jwt-secret-for-tests-0123456789",
+        secret_encryption_key=VALID_FERNET_KEY,
+    )
+    validate_secret_settings(s)  # 不抛即通过
+
+
 @pytest.fixture
 def empty_encryption_key(monkeypatch):
     """临时清空 SECRET_ENCRYPTION_KEY；进出都清缓存，防止污染后续用例。"""

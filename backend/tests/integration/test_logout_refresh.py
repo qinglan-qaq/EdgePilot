@@ -135,3 +135,40 @@ async def test_deny_token_clamps_ttl_to_configured_caps(monkeypatch):
 
     assert deny.await_args_list[0].args == ("access-over-cap", access_cap)
     assert deny.await_args_list[1].args == ("refresh-over-cap", refresh_cap)
+
+
+async def test_logout_with_expired_refresh_body_still_revokes_access(
+    client, seeded_users, redis_ready
+):
+    """body 里是非法/过期 refresh：登出仍 200，access 仍被撤销。"""
+    from datetime import datetime, timedelta, timezone
+
+    from app.core.config import get_settings
+    from app.core.security import encode_payload
+    from app.schemas.auth import TokenPayload
+
+    pair = await _login(client)
+    now = datetime.now(timezone.utc)
+    expired_refresh = encode_payload(
+        TokenPayload(
+            sub="1",
+            tid=str(get_settings().tenant_default_id),
+            role="admin",
+            typ="refresh",
+            iat=now - timedelta(days=30),
+            exp=now - timedelta(days=29),
+            jti="expired-refresh",
+        )
+    )
+
+    r = await client.post(
+        "/api/v1/auth/logout",
+        headers=auth_headers(pair["access_token"]),
+        json={"refresh_token": expired_refresh},
+    )
+    assert r.status_code == 200
+
+    r2 = await client.get(
+        "/api/v1/auth/me", headers=auth_headers(pair["access_token"])
+    )
+    assert r2.status_code == 401

@@ -257,6 +257,8 @@ VISION_STORAGE_DIR=./var/vision \
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
+本地 uvicorn 启动前需显式提供 `JWT_SECRET` 与 `SECRET_ENCRYPTION_KEY`（或 `ENV=test`，仅用于测试）；否则启动校验会拒绝。
+
 `GET http://127.0.0.1:8001/health` 返回 `status=ok` 且 `model.load_status=ready` 才算就绪；权重缺失或加载失败时返回 HTTP 200 + `degraded`，不会假装 ready。
 
 ### 4.6 Docker 启动 Vision Service
@@ -421,7 +423,9 @@ flowchart LR
 cp -n docker/compose/.env.example docker/compose/.env
 ```
 
-> **密钥注入（重要）**：`JWT_SECRET` 与 `SECRET_ENCRYPTION_KEY` 已改为 `${VAR:?}` 插值，**两个变量必须显式提供**，未设置或空值会让 `docker compose` 直接失败；只有 `ENV=test` 才豁免应用启动校验。Compose 只拦截缺失/空值，弱值、默认值和非法 Fernet 格式由应用启动校验拒绝。即使只起基础依赖也要带 `--env-file docker/compose/.env.example`，因为 Compose 在服务选择之前就对整份文件做插值。其余变量（`POSTGRES_PASSWORD`、`DATABASE_URL`、`LLM_MODE` 等）仍未接入插值，复制 `.env.example` 不会覆盖。
+> **密钥注入（重要）**：`JWT_SECRET` 与 `SECRET_ENCRYPTION_KEY` 已改为 `${VAR:?}` 插值，**两个变量必须显式提供**，未设置或空值会让 `docker compose` 直接失败；只有 `ENV=test` 才豁免应用启动校验。Compose 只拦截缺失/空值，已知默认/占位值和非法 Fernet 格式由应用启动校验拒绝。即使只起基础依赖也要带 `--env-file docker/compose/.env.example`，因为 Compose 在服务选择之前就对整份文件做插值。其余变量（`POSTGRES_PASSWORD`、`DATABASE_URL`、`LLM_MODE` 等）仍未接入插值，复制 `.env.example` 不会覆盖。
+
+后续 compose 命令使用 `docker/compose/.env`；先复制并填入两个真实密钥，否则应用会按设计启动失败。
 
 ### 8.3 安装后端依赖
 
@@ -620,7 +624,7 @@ npm run dev
 - 多租户隔离是应用层 `tenant_id` 过滤，不是数据库 RLS。
 - 保留清理是脚本 `scripts/retention.py`，不是 Celery Beat 自动任务。
 - 离线包默认不包含 `edgepilot-vision:local` 镜像与权重，需要单独保存/导入。
-- `.env.example` 多数变量未接入 compose 插值；生产覆盖密钥需改 compose 或使用 override。
+- compose 已插值 `JWT_SECRET`、`SECRET_ENCRYPTION_KEY`、`VISION_SERVICE_TOKEN`、`GRAFANA_ADMIN_PASSWORD`；其余变量仍需 override 或修改 compose 注入。
 - 后端依赖已声明 Pillow；CI 目前只跑后端，未覆盖 vision/web/edge-agent/OmniHarness。
 - `/metrics` 无鉴权；`OBS_CAPTURE_MODE=FULL` 下任意已登录用户可读取完整 prompt/工具参数，未做管理员门禁与查看审计。
 - 签名视频 URL 的 query string 可能进入 Uvicorn 访问日志；生产需关闭/过滤访问日志。
@@ -646,7 +650,7 @@ npm run dev
 
 ### 11.1 认证、权限与租户
 
-- **JWT**：access token 默认 15 分钟，refresh token 默认 7 天；登出把 access 的 `jti` 写入 Redis denylist。
+- **JWT**：access token 默认 15 分钟，refresh token 默认 7 天；登出把 access 的 `jti` 写入 Redis denylist；可选携带 `refresh_token` 时同时吊销，旧客户端不传时 refresh 仍有效至自然过期。
 - **RBAC**：`admin` / `operator` / `viewer` 三角色；用户管理、Agent 写/发布/试跑、工作流发布、视觉删除等仅 admin，运行触发/审批为 operator/admin，viewer 只读。
 - **租户隔离**：所有业务查询带 `tenant_id`，跨租户读取返回 404；当前是应用层过滤，没有数据库 RLS。
 - **口令**：Argon2 哈希；`seed_users.py` 强制 `SEED_PASSWORD`，不在仓库写死密码。
@@ -668,7 +672,7 @@ npm run dev
 ### 11.4 离线部署注意事项
 
 - 生产必须覆盖 `JWT_SECRET`、`POSTGRES_PASSWORD`、`SECRET_ENCRYPTION_KEY`、`GRAFANA_ADMIN_PASSWORD`；示例值仅用于本地。
-- 当前 compose 只插值 `VISION_SERVICE_TOKEN` 与 `GRAFANA_ADMIN_PASSWORD`，其余密钥需通过 override 或修改 compose 注入。
+- compose 已插值 `JWT_SECRET`、`SECRET_ENCRYPTION_KEY`、`VISION_SERVICE_TOKEN`、`GRAFANA_ADMIN_PASSWORD`；其余变量仍需通过 override 或修改 compose 注入。
 - MQTT 默认匿名仅适合本地；生产需启用认证/TLS，并限制 1883 暴露范围。
 - Vision 端口默认只绑定 `127.0.0.1:8001`；局域网调试时再放开，并启用 `X-Vision-Token`。
 - 签名视频 URL 可能进入访问日志；生产应关闭/过滤 Uvicorn access log 或改为 Header 鉴权。
