@@ -421,7 +421,7 @@ flowchart LR
 cp -n docker/compose/.env.example docker/compose/.env
 ```
 
-> **密钥注入（重要）**：`JWT_SECRET` 与 `SECRET_ENCRYPTION_KEY` 已改为 `${VAR:?}` 插值，**两个变量必须显式提供**，未设置或空值会让 `docker compose` 直接失败；只有 `ENV=test` 才豁免应用启动校验。Compose 只拦截缺失/空值，弱值、默认值和非法 Fernet 格式由应用启动校验拒绝。即使只起基础依赖也要带 `--env-file docker/compose/.env.example`，因为 Compose 在服务选择之前就对整份文件做插值。
+> **密钥注入（重要）**：`JWT_SECRET` 与 `SECRET_ENCRYPTION_KEY` 已改为 `${VAR:?}` 插值，**两个变量必须显式提供**，未设置或空值会让 `docker compose` 直接失败；只有 `ENV=test` 才豁免应用启动校验。Compose 只拦截缺失/空值，弱值、默认值和非法 Fernet 格式由应用启动校验拒绝。即使只起基础依赖也要带 `--env-file docker/compose/.env.example`，因为 Compose 在服务选择之前就对整份文件做插值。其余变量（`POSTGRES_PASSWORD`、`DATABASE_URL`、`LLM_MODE` 等）仍未接入插值，复制 `.env.example` 不会覆盖。
 
 ### 8.3 安装后端依赖
 

@@ -252,8 +252,14 @@ async def _dispose_engine() -> None:
 
 @worker_process_init.connect
 def _init_worker_process(**_kwargs: Any) -> None:
-    # 与 API 同一套密钥策略；不满足时让 worker 子进程起不来。
-    validate_secret_settings()
+    # 与 API 同一套密钥策略。Celery 的 Signal.send 会捕获普通 Exception
+    # （记录后继续），因此这里必须转成 SystemExit 才能终止 worker 子进程，
+    # 确保弱/缺失密钥时不再消费任务。
+    try:
+        validate_secret_settings()
+    except RuntimeError:
+        logger.exception("worker 密钥配置不安全，终止进程")
+        raise SystemExit(1) from None
 
     try:
         start_worker_loop()

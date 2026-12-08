@@ -113,7 +113,16 @@ class Settings(BaseSettings):
 _FORBIDDEN_JWT_SECRETS = frozenset(
     {"dev-only-change-me", "change-me-in-prod", "changeme", "secret", "replace-me"}
 )
-_FORBIDDEN_FERNET_KEYS = frozenset({"change-me", "CHANGE_ME", "replace-me", "REPLACE_ME"})
+_FORBIDDEN_FERNET_KEYS = frozenset(
+    {
+        "change-me",
+        "CHANGE_ME",
+        "replace-me",
+        "REPLACE_ME",
+        # 公开示例值（docker/compose/.env.example）必须被拒绝，避免直上生产。
+        "IBY1pyFmYnlOPALuciV6j_e86a9dMpR3L4du8iyw6P8=",
+    }
+)
 
 
 def validate_secret_settings(settings: Settings | None = None) -> None:

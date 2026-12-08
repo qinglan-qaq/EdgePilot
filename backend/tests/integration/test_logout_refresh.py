@@ -83,3 +83,32 @@ async def test_logout_ignores_wrong_token_type(client, seeded_users, redis_ready
     assert r2.status_code == 401
     r3 = await client.get("/api/v1/auth/me", headers=auth_headers(access_b))
     assert r3.status_code == 200
+
+
+async def test_logout_ttl_clamped_by_token_type(client, seeded_users, monkeypatch):
+    """access/refresh 的 deny TTL 分别按各自配置上限 clamp。"""
+    from app.core.config import get_settings
+    from app.services import auth_service as auth_service_module
+
+    calls: list[tuple[str, int]] = []
+
+    async def fake_deny(jti: str, ttl_seconds: int) -> None:
+        calls.append((jti, ttl_seconds))
+
+    monkeypatch.setattr(auth_service_module, "deny", fake_deny)
+
+    pair = await _login(client)
+    r = await client.post(
+        "/api/v1/auth/logout",
+        headers=auth_headers(pair["access_token"]),
+        json={"refresh_token": pair["refresh_token"]},
+    )
+    assert r.status_code == 200
+    assert len(calls) == 2
+
+    settings = get_settings()
+    access_cap = settings.access_token_minutes * 60
+    refresh_cap = settings.refresh_token_days * 86400
+    # 允许登录到登出之间几秒误差；上限必须严格不超过配置。
+    assert access_cap - 5 <= calls[0][1] <= access_cap
+    assert refresh_cap - 5 <= calls[1][1] <= refresh_cap

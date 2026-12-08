@@ -9,7 +9,9 @@ import pytest
 
 from app.core.config import Settings, get_settings, validate_secret_settings
 
-VALID_FERNET_KEY = "IBY1pyFmYnlOPALuciV6j_e86a9dMpR3L4du8iyw6P8="
+VALID_FERNET_KEY = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+# 公开示例值（docker/compose/.env.example）；非 test 启动必须被拒绝。
+DEMO_FERNET_KEY = "IBY1pyFmYnlOPALuciV6j_e86a9dMpR3L4du8iyw6P8="
 
 
 def test_default_jwt_secret_rejected_in_dev():
@@ -47,6 +49,28 @@ def test_invalid_fernet_key_rejected():
 def test_test_env_is_exempt():
     s = Settings(env="test", jwt_secret="", secret_encryption_key="")
     validate_secret_settings(s)  # 不抛即通过
+
+
+@pytest.mark.parametrize("placeholder", ["change-me-in-prod", "changeme", "replace-me"])
+def test_forbidden_jwt_secret_placeholders_rejected(placeholder):
+    s = Settings(
+        env="dev",
+        jwt_secret=placeholder,
+        secret_encryption_key=VALID_FERNET_KEY,
+    )
+    with pytest.raises(RuntimeError, match="JWT_SECRET"):
+        validate_secret_settings(s)
+
+
+def test_demo_fernet_key_rejected():
+    s = Settings(
+        env="dev",
+        jwt_secret="a-strong-jwt-secret-for-tests-0123456789",
+        secret_encryption_key=DEMO_FERNET_KEY,
+    )
+    with pytest.raises(RuntimeError, match="SECRET_ENCRYPTION_KEY") as excinfo:
+        validate_secret_settings(s)
+    assert DEMO_FERNET_KEY not in str(excinfo.value)
 
 
 @pytest.fixture
@@ -93,4 +117,17 @@ def test_create_app_fail_fast_is_isolated(dev_env_for_fail_fast):
 
 def test_settings_cache_restored_after_fail_fast():
     """紧接 fail-fast 用例，证明缓存与环境已恢复为 test。"""
+    assert get_settings().env == "test"
+
+
+def test_worker_process_init_fail_fast_uses_system_exit(dev_env_for_fail_fast):
+    """Celery 的 Signal.send 会吞掉普通 Exception，必须用 SystemExit 终止进程。"""
+    from app.worker import worker_process_init
+
+    with pytest.raises(SystemExit) as excinfo:
+        worker_process_init.send(sender="test")
+    assert excinfo.value.code == 1
+
+
+def test_settings_cache_restored_after_worker_fail_fast():
     assert get_settings().env == "test"
