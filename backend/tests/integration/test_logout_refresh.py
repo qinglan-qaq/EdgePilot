@@ -85,30 +85,53 @@ async def test_logout_ignores_wrong_token_type(client, seeded_users, redis_ready
     assert r3.status_code == 200
 
 
-async def test_logout_ttl_clamped_by_token_type(client, seeded_users, monkeypatch):
-    """access/refresh 的 deny TTL 分别按各自配置上限 clamp。"""
+async def test_deny_token_clamps_ttl_to_configured_caps(monkeypatch):
+    """构造 exp 超过上限的令牌，证明 deny TTL 被 min(ttl, cap) 截断。
+
+    不能用新签发令牌：其自然 TTL 本就 <= cap，删掉 clamp 也会通过。
+    """
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import AsyncMock
+
     from app.core.config import get_settings
+    from app.core.security import encode_payload
+    from app.schemas.auth import TokenPayload
     from app.services import auth_service as auth_service_module
-
-    calls: list[tuple[str, int]] = []
-
-    async def fake_deny(jti: str, ttl_seconds: int) -> None:
-        calls.append((jti, ttl_seconds))
-
-    monkeypatch.setattr(auth_service_module, "deny", fake_deny)
-
-    pair = await _login(client)
-    r = await client.post(
-        "/api/v1/auth/logout",
-        headers=auth_headers(pair["access_token"]),
-        json={"refresh_token": pair["refresh_token"]},
-    )
-    assert r.status_code == 200
-    assert len(calls) == 2
+    from app.services.auth_service import AuthService
 
     settings = get_settings()
     access_cap = settings.access_token_minutes * 60
     refresh_cap = settings.refresh_token_days * 86400
-    # 允许登录到登出之间几秒误差；上限必须严格不超过配置。
-    assert access_cap - 5 <= calls[0][1] <= access_cap
-    assert refresh_cap - 5 <= calls[1][1] <= refresh_cap
+    now = datetime.now(timezone.utc)
+    common = {"sub": "1", "tid": str(settings.tenant_default_id), "role": "admin"}
+    access_token = encode_payload(
+        TokenPayload(
+            **common,
+            typ="access",
+            iat=now,
+            exp=now + timedelta(seconds=2 * access_cap),
+            jti="access-over-cap",
+        )
+    )
+    refresh_token = encode_payload(
+        TokenPayload(
+            **common,
+            typ="refresh",
+            iat=now,
+            exp=now + timedelta(seconds=2 * refresh_cap),
+            jti="refresh-over-cap",
+        )
+    )
+
+    deny = AsyncMock()
+    monkeypatch.setattr(auth_service_module, "deny", deny)
+
+    await AuthService._deny_token(
+        access_token, expected_typ="access", max_ttl_seconds=access_cap
+    )
+    await AuthService._deny_token(
+        refresh_token, expected_typ="refresh", max_ttl_seconds=refresh_cap
+    )
+
+    assert deny.await_args_list[0].args == ("access-over-cap", access_cap)
+    assert deny.await_args_list[1].args == ("refresh-over-cap", refresh_cap)
