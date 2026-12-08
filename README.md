@@ -57,9 +57,9 @@ flowchart LR
 
 ### 架构与边界（先看这一节）
 
-EdgePilot 与 OmniHarness 是两个独立交付物：EdgePilot 是业务控制面（FastAPI + Vue + Celery + MQTT + Vision），OmniHarness 是独立的 Agent 运行时底座（事件溯源 runtime + workspace 沙箱 + 端云同步 + 录制回放）。默认 `HARNESS_ENABLED=false`，`/harness/*` 返回 404，二者未合并进主链路；只有显式开启并配置 `HARNESS_CONTROL_URL` 后才通过代理调用。
+EdgePilot 与 OmniHarness 是两个独立交付物：EdgePilot 是业务控制面（FastAPI + Vue + Celery + MQTT + Vision），OmniHarness 是独立的 Agent 运行时底座（事件溯源 runtime + workspace 沙箱 + 端云同步 + 录制回放）。默认 `HARNESS_ENABLED=false`，`/api/v1/harness/*` 返回 404（需登录），二者未合并进主链路；只有显式开启并配置控制面地址与凭据（`HARNESS_CONTROL_URL` / `HARNESS_CONTROL_TOKEN`）后才通过代理调用。
 
-OmniHarness 当前仍为 PARTIAL 的边界：
+OmniHarness 当前仍为 PARTIAL 的主要边界（只列用户可见项）：
 
 - 网络隔离只有 `network=none`，`allowlist_proxy` 返回 `not_implemented`；
 - Go edge-daemon 只收发 full/chunks，不生成/应用 unified diff；
