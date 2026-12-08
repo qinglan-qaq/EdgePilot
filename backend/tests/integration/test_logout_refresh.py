@@ -66,16 +66,20 @@ async def test_logout_without_body_still_revokes_access(client, seeded_users, re
 
 
 async def test_logout_ignores_wrong_token_type(client, seeded_users, redis_ready):
-    pair = await _login(client)
+    session_a = await _login(client)
+    session_b = await _login(client)
+    access_a = session_a["access_token"]
+    access_b = session_b["access_token"]
+
+    # header 用 A，body 放 B（也是 access）：B 类型不符应被忽略，不得误撤销。
     r = await client.post(
         "/api/v1/auth/logout",
-        headers=auth_headers(pair["access_token"]),
-        json={"refresh_token": pair["access_token"]},
+        headers=auth_headers(access_a),
+        json={"refresh_token": access_b},
     )
     assert r.status_code == 200
 
-    # body 里放的是 access，类型不符应被忽略；access 仍由 creds 路径撤销。
-    r2 = await client.get(
-        "/api/v1/auth/me", headers=auth_headers(pair["access_token"])
-    )
+    r2 = await client.get("/api/v1/auth/me", headers=auth_headers(access_a))
     assert r2.status_code == 401
+    r3 = await client.get("/api/v1/auth/me", headers=auth_headers(access_b))
+    assert r3.status_code == 200

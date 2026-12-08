@@ -430,10 +430,10 @@ python -m venv .venv
 source .venv/Scripts/activate        # Windows Git Bash
 # PowerShell: .\.venv\Scripts\Activate.ps1
 
-python -m pip install -r backend/requirements.txt pillow
+python -m pip install -r backend/requirements.txt
 ```
 
-`pillow` 不在 `backend/requirements.txt` 中，但 `seed_demo.py` 与部分测试在模块顶层导入 PIL；不装会在收集/种子阶段报 `ModuleNotFoundError`。
+Pillow 已包含在 `backend/requirements.txt`（>=10.4），无需单独安装。
 
 ### 8.4 启动基础服务、迁移与主应用
 
