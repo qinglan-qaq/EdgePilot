@@ -210,6 +210,9 @@ async def test_create_production_app_uses_build_runtime_and_ops(
     monkeypatch.setenv("HARNESS_ENGINE_TOKEN", "engine-token")
     monkeypatch.setenv("HARNESS_TRACE_ROOT", str(tmp_path / "traces"))
     monkeypatch.setenv("HARNESS_CONTROL_TOKEN", "control-token")
+    monkeypatch.setenv("HARNESS_STATE_DB", str(tmp_path / "state.db"))
+    monkeypatch.setattr(production, "_STORE", None)
+    monkeypatch.setattr(production, "SQLiteStateStore", FakeStore)
 
     def fake_build_runtime(workspace_id: str):
         return ("runtime", workspace_id)
@@ -236,6 +239,7 @@ async def test_create_production_app_uses_build_runtime_and_ops(
     assert isinstance(service.workspace_ops, FakeWorkspaceOps)
     assert service.workspace_ops.base_url == "http://engine"
     assert service.trace_root == tmp_path / "traces"
+    assert isinstance(service.state_store, FakeStore)
     assert app.state.token == "control-token"
     # The co-hosted sync gateway shares the control plane's trace recorder.
     assert callable(app.state.sync_on_applied)
