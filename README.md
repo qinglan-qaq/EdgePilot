@@ -421,7 +421,7 @@ flowchart LR
 cp -n docker/compose/.env.example docker/compose/.env
 ```
 
-> **配置注入现状（重要）**：当前 `docker-compose.yml` 只对 `VISION_SERVICE_TOKEN` 和 `GRAFANA_ADMIN_PASSWORD` 做 `${...}` 插值；`JWT_SECRET`、`POSTGRES_PASSWORD`、`DATABASE_URL`、`LLM_MODE` 等仍写在 compose 环境块中。复制 `.env.example` **不会**自动覆盖这些值。生产部署请使用 compose override 或直接修改 compose，并用 `docker compose config` / `docker compose exec api env` 核对实际注入结果。
+> **密钥注入（重要）**：`JWT_SECRET` 与 `SECRET_ENCRYPTION_KEY` 已改为 `${VAR:?}` 插值，**两个变量必须显式提供**，未设置或空值会让 `docker compose` 直接失败；只有 `ENV=test` 才豁免应用启动校验。Compose 只拦截缺失/空值，弱值、默认值和非法 Fernet 格式由应用启动校验拒绝。即使只起基础依赖也要带 `--env-file docker/compose/.env.example`，因为 Compose 在服务选择之前就对整份文件做插值。
 
 ### 8.3 安装后端依赖
 
@@ -439,7 +439,7 @@ python -m pip install -r backend/requirements.txt pillow
 
 ```bash
 # 1) 基础服务
-docker compose -f docker/compose/docker-compose.yml --profile app up -d \
+docker compose -f docker/compose/docker-compose.yml --env-file docker/compose/.env.example --profile app up -d \
   postgres redis rabbitmq mosquitto
 
 # 2) 数据库迁移
