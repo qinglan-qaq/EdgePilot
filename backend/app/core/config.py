@@ -40,8 +40,8 @@ class Settings(BaseSettings):
     ffprobe_binary: str = "ffprobe"
 
     jwt_secret: str = "dev-only-change-me"
-    # 独立的密钥加密密钥（Fernet）；生产必须由 SECRET_ENCRYPTION_KEY 提供。
-    # 留空时仅开发环境由 jwt_secret 派生稳定密钥，见 app/core/crypto.py。
+    # 独立的密钥加密密钥（Fernet）；必须由 SECRET_ENCRYPTION_KEY 显式提供，
+    # 不再由 jwt_secret 派生。非 test 环境缺失/默认值会在启动时被拒绝。
     secret_encryption_key: str = ""
     jwt_algorithm: str = "HS256"
     access_token_minutes: int = 15
@@ -108,6 +108,47 @@ class Settings(BaseSettings):
         if self.vision_storage_dir:
             return Path(self.vision_storage_dir)
         return Path(self.storage_dir) / "vision"
+
+
+_FORBIDDEN_JWT_SECRETS = frozenset(
+    {"dev-only-change-me", "change-me-in-prod", "changeme", "secret", "replace-me"}
+)
+_FORBIDDEN_FERNET_KEYS = frozenset({"change-me", "CHANGE_ME", "replace-me", "REPLACE_ME"})
+
+
+def validate_secret_settings(settings: Settings | None = None) -> None:
+    """非 test 环境必须显式提供两个独立密钥；否则启动即失败。
+
+    职责划分：Compose 的 ``${VAR:?}`` 只拦“未设置/空值”，不判断强弱；
+    弱值、默认值、占位串与非法 Fernet 格式一律由本函数在启动时拦截。
+    因此 ``.env.example`` 里的 ``JWT_SECRET=change-me-in-prod`` 能通过
+    Compose 插值，但会被应用拒绝——这是预期行为。
+
+    只在应用启动处（``create_app`` / worker 进程初始化）调用，不在
+    ``get_settings()`` 内校验：alembic、seed 脚本与离线工具不应被 API
+    的启动策略绑死。
+    """
+    s = settings or get_settings()
+    if s.env.strip().lower() == "test":
+        return
+
+    problems: list[str] = []
+    if not s.jwt_secret or s.jwt_secret in _FORBIDDEN_JWT_SECRETS:
+        problems.append("JWT_SECRET is missing/default")
+
+    key = s.secret_encryption_key
+    if not key or key in _FORBIDDEN_FERNET_KEYS:
+        problems.append("SECRET_ENCRYPTION_KEY is missing or a placeholder")
+    else:
+        from cryptography.fernet import Fernet
+
+        try:
+            Fernet(key.encode())
+        except Exception:  # noqa: BLE001 - 只报告配置名，不打印 key 值
+            problems.append("SECRET_ENCRYPTION_KEY is not a valid Fernet key")
+
+    if problems:
+        raise RuntimeError("insecure secret configuration: " + "; ".join(problems))
 
 
 @lru_cache

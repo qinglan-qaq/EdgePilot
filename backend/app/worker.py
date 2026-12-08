@@ -27,7 +27,7 @@ from celery.signals import (
     worker_ready,
 )
 
-from app.core.config import get_settings
+from app.core.config import get_settings, validate_secret_settings
 from app.core.tenancy import (
     current_tenant_id_or_none,
     reset_tenant_id,
@@ -252,6 +252,9 @@ async def _dispose_engine() -> None:
 
 @worker_process_init.connect
 def _init_worker_process(**_kwargs: Any) -> None:
+    # 与 API 同一套密钥策略；不满足时让 worker 子进程起不来。
+    validate_secret_settings()
+
     try:
         start_worker_loop()
     except Exception:  # noqa: BLE001 - 循环启动失败让 Celery 自己报错
