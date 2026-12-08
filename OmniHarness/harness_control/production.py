@@ -392,6 +392,7 @@ def create_production_app() -> FastAPI:
         replayer_factory=lambda resolved_root: _build_replayer(
             engine_url, engine_token, resolved_root
         ),
+        state_store=_state_store(),
     )
     application = create_app(
         service, token=os.environ.get("HARNESS_CONTROL_TOKEN", "")

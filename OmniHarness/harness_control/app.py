@@ -12,7 +12,7 @@ import logging
 import os
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, Header, Request
+from fastapi import Depends, FastAPI, Header, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -207,8 +207,10 @@ def create_app(
         response_model=list[RunView],
         dependencies=[Depends(require_auth)],
     )
-    async def list_runs() -> list[RunView]:
-        return await service.list()
+    async def list_runs(
+        limit: int = Query(200, ge=1, le=1000),
+    ) -> list[RunView]:
+        return await service.list(limit)
 
     @application.get(
         "/api/v1/runs/{run_id}/trace",

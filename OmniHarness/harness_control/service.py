@@ -23,12 +23,16 @@ from pydantic import ValidationError
 from eval.models import SpanRecord
 from eval.replayer import ReplayMode
 from runtime.models import HarnessError, RunResult, RunState, RuntimeConfig
+from runtime.state_store import StateStore
 
 from .models import CreateRunRequest, RunView, SpanNode, TraceView
 
 logger = logging.getLogger(__name__)
 
 _TERMINAL_STATES = frozenset({RunState.COMPLETED, RunState.FAILED})
+_TERMINAL_PERSISTED_STATUSES = frozenset(
+    {RunState.COMPLETED, RunState.FAILED, RunState.INTERRUPTED}
+)
 _TRACE_CANCELLED = "CANCELLED"
 
 
@@ -60,7 +64,17 @@ class _RunHandle:
 
 
 class HarnessControlService:
-    """Owns control-plane runs and forwards lifecycle calls to their runtime."""
+    """Owns control-plane runs and forwards lifecycle calls to their runtime.
+
+    Run handles live only in this process.  When ``state_store`` is injected,
+    ``list``/``get`` fall back to its persisted ``runs`` projection so runs
+    survive a control-plane restart as read-only views.
+
+    Single-process assumption: ``_handles`` is per-process.  If another worker
+    still owns the run, this process cannot see its liveness and will project
+    non-terminal persisted runs as ``INTERRUPTED``.  This is read-only
+    visibility, not multi-worker liveness detection.
+    """
 
     def __init__(
         self,
@@ -70,6 +84,7 @@ class HarnessControlService:
         trace_reader: Any = None,
         workspace_ops: Any = None,
         replayer_factory: Any = None,
+        state_store: StateStore | None = None,
     ) -> None:
         self.runtime_factory = runtime_factory
         self.trace_lifecycle = trace_lifecycle
@@ -77,6 +92,11 @@ class HarnessControlService:
         self.trace_reader = trace_reader
         self.workspace_ops = workspace_ops
         self.replayer_factory = replayer_factory
+        self.state_store = state_store
+        # ``_handles`` is per-process. If another worker still owns the run,
+        # this process cannot see its liveness and will project non-terminal
+        # persisted runs as ``INTERRUPTED``. This is read-only visibility, not
+        # multi-worker liveness detection.
         self._handles: dict[str, _RunHandle] = {}
 
     # -- run creation / observation ---------------------------------------
@@ -130,20 +150,58 @@ class HarnessControlService:
         return await handle.task
 
     async def get(self, run_id: str) -> RunView:
-        """Refresh status from the run's runtime on every call."""
-        handle = self._handle(run_id)
-        return await self._view(handle)
+        """Return the live view, else the persisted read-only projection."""
+        handle = self._handles.get(run_id)
+        if handle is not None:
+            return await self._view(handle)
+        if self.state_store is not None:
+            row = self.state_store.get_run(run_id)
+            if row is not None:
+                return self._persisted_view(row, with_snapshot=True)
+        raise HarnessError(
+            "run_not_found",
+            f"run {run_id} not found",
+            detail={"run_id": run_id},
+        )
 
-    async def list(self) -> list[RunView]:
+    async def list(self, limit: int = 200) -> list[RunView]:
         # Snapshot before awaiting: a concurrent ``create`` mutates the dict,
         # which would otherwise raise "dictionary changed size during
         # iteration" or silently include a half-registered run.
         handles = list(self._handles.items())
-        return [await self._view(handle) for _, handle in handles]
+        views = [await self._view(handle) for _, handle in handles]
+        if self.state_store is None:
+            return views
+        # One bounded query; no runtime, sandbox or snapshot touches here.
+        rows = self.state_store.list_runs(limit=limit)
+        known = {view.run_id for view in views}
+        for row in rows:
+            # ``_view`` awaited above, so a concurrent ``create`` may have
+            # registered a handle and persisted RUN_CREATED after the t0
+            # snapshot.  That run is live here and must not be projected as an
+            # orphan INTERRUPTED; excluding it defers it to the next list.
+            if row["run_id"] in known or row["run_id"] in self._handles:
+                continue
+            views.append(self._persisted_view(row, with_snapshot=False))
+        return views
 
     def trace_id_for(self, run_id: str) -> str | None:
         handle = self._handles.get(run_id)
-        return handle.trace_id if handle is not None else None
+        if handle is not None:
+            return handle.trace_id
+        if self.state_store is not None:
+            try:
+                row = self.state_store.get_run(run_id)
+            except Exception:  # noqa: BLE001 - error envelope must not raise
+                logger.warning(
+                    "failed to read persisted trace_id for run %s",
+                    run_id,
+                    exc_info=True,
+                )
+                return None
+            if row is not None:
+                return row["trace_id"] or None
+        return None
 
     def active_trace_for_workspace(self, workspace_id: str) -> str | None:
         """Return the newest run's open trace for ``workspace_id``.
@@ -701,6 +759,61 @@ class HarnessControlService:
             budget=budget,
             workspace_commit=workspace_commit,
             updated_at=handle.updated_at,
+        )
+
+    def _persisted_view(self, row: dict, *, with_snapshot: bool) -> RunView:
+        """Map one persisted ``runs`` row to a read-only ``RunView``.
+
+        Pure projection: it never appends events, saves snapshots or writes
+        idempotency keys.  Terminal statuses are returned unchanged; a
+        non-terminal run with no live handle in this process is reported as
+        ``INTERRUPTED`` (read-only visibility, not a resumable state).
+        """
+        run_id = row["run_id"]
+        try:
+            stored_status: RunState | None = RunState(row["status"])
+        except ValueError:
+            logger.warning(
+                "run %s has unknown persisted status %r; reporting INTERRUPTED",
+                run_id,
+                row["status"],
+            )
+            stored_status = None
+
+        if stored_status in _TERMINAL_PERSISTED_STATUSES:
+            status = stored_status
+        else:
+            status = RunState.INTERRUPTED
+
+        current_step_id: str | None = None
+        budget: dict[str, Any] = {}
+        workspace_commit: str | None = None
+        if with_snapshot and self.state_store is not None:
+            try:
+                snapshot = self.state_store.load_latest_snapshot(run_id)
+            except Exception:  # noqa: BLE001 - snapshot is optional detail
+                logger.warning(
+                    "failed to load snapshot for rehydrated run %s",
+                    run_id,
+                    exc_info=True,
+                )
+                snapshot = None
+            if isinstance(snapshot, dict):
+                current_step_id = snapshot.get("current_step_id")
+                budget = snapshot.get("budget") or {}
+                workspace_commit = snapshot.get("workspace_commit")
+
+        updated_at = datetime.fromisoformat(
+            row["updated"].replace("Z", "+00:00")
+        )
+        return RunView(
+            run_id=run_id,
+            trace_id=row.get("trace_id") or "",
+            status=status,
+            current_step_id=current_step_id,
+            budget=budget,
+            workspace_commit=workspace_commit,
+            updated_at=updated_at,
         )
 
     def _handle(self, run_id: str) -> _RunHandle:

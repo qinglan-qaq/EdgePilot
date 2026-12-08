@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS runs (
     status TEXT NOT NULL,
     config_json TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    trace_id TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS run_events (
@@ -93,7 +94,11 @@ class StateStore(Protocol):
 
     def delete_idempotent_for_step(self, run_id: str, step_id: str) -> None: ...
 
-    def list_runs(self, status: str | None = None) -> list[dict]: ...
+    def list_runs(
+        self, status: str | None = None, limit: int | None = None
+    ) -> list[dict]: ...
+
+    def get_run(self, run_id: str) -> dict | None: ...
 
 
 def _utc_now() -> str:
@@ -133,6 +138,18 @@ class SQLiteStateStore:
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA busy_timeout=10000")
             self._conn.executescript(_SCHEMA)
+            self._ensure_runs_columns()
+
+    def _ensure_runs_columns(self) -> None:
+        """Add ``trace_id`` to a ``runs`` table created by an older version."""
+        columns = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(runs)").fetchall()
+        }
+        if "trace_id" not in columns:
+            self._conn.execute(
+                "ALTER TABLE runs ADD COLUMN trace_id TEXT NOT NULL DEFAULT ''"
+            )
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -187,8 +204,9 @@ class SQLiteStateStore:
             self._conn.execute(
                 """
                 INSERT INTO runs (
-                    run_id, status, config_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?)
+                    run_id, status, config_json, created_at, updated_at,
+                    trace_id
+                ) VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id) DO UPDATE SET
                     status = excluded.status,
                     config_json = excluded.config_json,
@@ -200,6 +218,7 @@ class SQLiteStateStore:
                     _dump(config),
                     now,
                     now,
+                    payload.get("trace_id") or "",
                 ),
             )
             return
@@ -421,18 +440,28 @@ class SQLiteStateStore:
 
     # -- runs --------------------------------------------------------------
 
-    def list_runs(self, status: str | None = None) -> list[dict]:
+    def list_runs(
+        self, status: str | None = None, limit: int | None = None
+    ) -> list[dict]:
         query = """
-            SELECT run_id, status, config_json, created_at, updated_at
+            SELECT run_id, status, config_json, created_at, updated_at, trace_id
             FROM runs
         """
         params: list[Any] = []
         if status is not None:
             query += " WHERE status = ?"
             params.append(status)
-        query += " ORDER BY created_at, run_id"
+        if limit is not None:
+            # Newest N by creation, then flip back to the ascending order
+            # callers already see from the unlimited query.
+            query += " ORDER BY created_at DESC, run_id DESC LIMIT ?"
+            params.append(int(limit))
+        else:
+            query += " ORDER BY created_at, run_id"
         with self._lock:
             rows = self._conn.execute(query, params).fetchall()
+        if limit is not None:
+            rows = list(reversed(rows))
         return [
             {
                 "run_id": row["run_id"],
@@ -440,6 +469,30 @@ class SQLiteStateStore:
                 "config": json.loads(row["config_json"]),
                 "created": row["created_at"],
                 "updated": row["updated_at"],
+                "trace_id": row["trace_id"],
             }
             for row in rows
         ]
+
+    def get_run(self, run_id: str) -> dict | None:
+        """Return the ``runs`` projection for one run, or ``None``."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT run_id, status, config_json, created_at, updated_at,
+                       trace_id
+                FROM runs
+                WHERE run_id = ?
+                """,
+                (run_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "run_id": row["run_id"],
+            "status": row["status"],
+            "config": json.loads(row["config_json"]),
+            "created": row["created_at"],
+            "updated": row["updated_at"],
+            "trace_id": row["trace_id"],
+        }
