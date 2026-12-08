@@ -540,7 +540,7 @@ npm run dev
 | `docker compose` 启动后 API 不健康 | `docker compose ps`；查看 `docker compose logs api`；确认 8000 端口未被占用 |
 | 本机 5432 已被占用 | Compose 把 PG 映射到宿主机 **5433**；后端默认也连 5433，不要改成 5432 |
 | 后端测试连接失败 | 测试库为 `edgepilot_test`，由 `docker/postgres/init/01-create-test-db.sql` 首次初始化创建；已有旧卷时可手动 `CREATE DATABASE edgepilot_test` |
-| 后端测试收集报 `No module named 'PIL'` | 执行 `pip install pillow`；当前 `requirements.txt` 未声明该依赖 |
+| 后端测试收集报 `No module named 'PIL'` | 先 `pip install -r backend/requirements.txt`（已含 Pillow>=10.4） |
 | Vision `/health` 为 `degraded` | 权重缺失或未加载：复制 `yolo11n.pt` 到 `vision_weights` 卷后 `POST /v1/models/reload` |
 | 视觉任务 `vision_service_unavailable` | 确认 `vision` profile 已启动、`VISION_SERVICE_URL` 指向正确地址、token 一致 |
 | 视觉任务 `artifact_missing` / `artifact_corrupted` | 本地双进程时检查 `VISION_JOBS_DIR` 与 `VISION_STORAGE_DIR` 是否指向同一目录；artifact 是否被清理 |
@@ -575,10 +575,10 @@ npm run dev
 说明：
 
 - 后端测试需要可达的 PostgreSQL 测试库与 Redis；Compose 首次初始化会创建 `edgepilot_test`。
-- `backend/requirements.txt` 未声明 Pillow，执行本文档的 `pip install -r backend/requirements.txt pillow` 才能完整收集后端测试和运行 `seed_demo.py`。
+- `backend/requirements.txt` 已声明 Pillow（>=10.4）；安装依赖后即可完整收集后端测试和运行 `seed_demo.py`。
 - vision-service 的 1 个 skipped 是真实 YOLO11n 推理门控用例；设置 `RUN_REAL_YOLO=1` 且本地有权重/示例视频时才会执行。
 - 多租户权限（跨租户 404、viewer 403）、断网 Outbox 补发、视觉任务/事件/删除/触发均有对应集成测试。
-- 当前 CI 工作流只跑后端，且只安装 `requirements.txt`，未安装 Pillow；按现状会在测试收集阶段失败，建议后续补 `requirements-dev.txt` 与 vision/web job。
+- CI 只跑后端且只安装 `requirements.txt`；Pillow 已随 requirements 安装，但 CI 仍未覆盖 vision-service 与 web job。
 
 ### 9.3 性能与基准
 
@@ -621,7 +621,7 @@ npm run dev
 - 保留清理是脚本 `scripts/retention.py`，不是 Celery Beat 自动任务。
 - 离线包默认不包含 `edgepilot-vision:local` 镜像与权重，需要单独保存/导入。
 - `.env.example` 多数变量未接入 compose 插值；生产覆盖密钥需改 compose 或使用 override。
-- 后端依赖未声明 Pillow，CI 只跑后端且未安装 Pillow；CI 当前会在收集阶段失败。
+- 后端依赖已声明 Pillow；CI 目前只跑后端，未覆盖 vision/web/edge-agent/OmniHarness。
 - `/metrics` 无鉴权；`OBS_CAPTURE_MODE=FULL` 下任意已登录用户可读取完整 prompt/工具参数，未做管理员门禁与查看审计。
 - 签名视频 URL 的 query string 可能进入 Uvicorn 访问日志；生产需关闭/过滤访问日志。
 
@@ -635,7 +635,7 @@ npm run dev
 
 ### 10.2 Roadmap（建议顺序）
 
-1. **工程门禁**：补 `requirements-dev.txt` / Pillow，CI 增加 vision-service 与 web job；修复 compose 环境变量注入；收紧 `/metrics` 与 FULL 观测权限。
+1. **工程门禁**：补 vision-service 与 web 的 CI job；修复 compose 环境变量注入；收紧 `/metrics` 与 FULL 观测权限。
 2. **视觉闭环**：RTSP 拉流与实时抽帧、GPU 镜像、任务失败自动重试与更细的帧级进度。
 3. **Agent 能力**：LLM tool-calling、Agent 工具绑定强制执行、发布版本快照实际生效、Prompt 版本接入执行。
 4. **知识库**：接入真实 embedding 与 reranker，补齐 `.docx` 解析与向量检索评测。
