@@ -176,7 +176,11 @@ class HarnessControlService:
         rows = self.state_store.list_runs(limit=limit)
         known = {view.run_id for view in views}
         for row in rows:
-            if row["run_id"] in known:
+            # ``_view`` awaited above, so a concurrent ``create`` may have
+            # registered a handle and persisted RUN_CREATED after the t0
+            # snapshot.  That run is live here and must not be projected as an
+            # orphan INTERRUPTED; excluding it defers it to the next list.
+            if row["run_id"] in known or row["run_id"] in self._handles:
                 continue
             views.append(self._persisted_view(row, with_snapshot=False))
         return views
@@ -186,7 +190,15 @@ class HarnessControlService:
         if handle is not None:
             return handle.trace_id
         if self.state_store is not None:
-            row = self.state_store.get_run(run_id)
+            try:
+                row = self.state_store.get_run(run_id)
+            except Exception:  # noqa: BLE001 - error envelope must not raise
+                logger.warning(
+                    "failed to read persisted trace_id for run %s",
+                    run_id,
+                    exc_info=True,
+                )
+                return None
             if row is not None:
                 return row["trace_id"] or None
         return None

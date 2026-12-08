@@ -9,12 +9,15 @@ every case uses a temporary SQLite file.
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
+from datetime import datetime, timezone
 
 import pytest
 
+from harness_control.models import CreateRunRequest
 from harness_control.service import HarnessControlService
-from runtime.models import HarnessError, RunState
+from runtime.models import HarnessError, RunResult, RunState
 from runtime.state_store import SQLiteStateStore
 
 
@@ -339,3 +342,132 @@ async def test_orphan_control_calls_still_404(tmp_path) -> None:
         with pytest.raises(HarnessError) as raised:
             await action()
         assert raised.value.code == "run_not_found"
+
+
+class GateRuntime:
+    """Runtime fake that persists RUN_CREATED and gates status projection.
+
+    Mirrors the gate pattern in ``test_run_api.py`` but writes the real
+    projection row so ``list`` sees it while it is still awaiting a view.
+    """
+
+    def __init__(self, store: SQLiteStateStore) -> None:
+        self.store = store
+        self.status_gates: dict[str, asyncio.Event] = {}
+        self.status_entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.start_events: dict[str, asyncio.Event] = {}
+
+    async def start(self, task, config=None, *, run_id=None, trace_id=None):
+        self.store.append_event(
+            run_id,
+            "RUN_CREATED",
+            {
+                "status": RunState.INIT.value,
+                "config": {},
+                "trace_id": trace_id,
+                "started_at": "2026-01-01T00:00:00Z",
+                "budget_started_at": "2026-01-01T00:00:00Z",
+            },
+        )
+        event = asyncio.Event()
+        event.set()
+        self.start_events[run_id] = event
+        await self.release.wait()
+        return RunResult(
+            run_id=run_id,
+            trace_id=trace_id or "trace-1",
+            status=RunState.COMPLETED,
+            started_at=datetime.now(timezone.utc),
+        )
+
+    async def status(self, run_id):
+        gate = self.status_gates.get(run_id)
+        if gate is not None:
+            self.status_entered.set()
+            await gate.wait()
+        return RunState.COMPLETED if self.release.is_set() else RunState.INIT
+
+    async def view(self, run_id):
+        return {
+            "current_step_id": None,
+            "budget": {},
+            "workspace_commit": None,
+        }
+
+    async def aclose(self) -> None:
+        return None
+
+
+async def _wait_for_start(runtime: GateRuntime, run_id: str) -> None:
+    for _ in range(1000):
+        event = runtime.start_events.get(run_id)
+        if event is not None:
+            await asyncio.wait_for(event.wait(), 1)
+            return
+        await asyncio.sleep(0)
+    raise AssertionError(f"run {run_id} never started")
+
+
+@pytest.mark.asyncio
+async def test_list_does_not_project_concurrently_created_run_as_interrupted(
+    tmp_path,
+) -> None:
+    """I1: a run created during list's await must not be projected INTERRUPTED.
+
+    ``list`` snapshots handles at t0 but its ``_view`` await yields.  A
+    concurrent ``create`` registers a handle and writes RUN_CREATED before
+    ``list_runs`` runs at t1, so the merge must exclude the live ``_handles``
+    as well as the t0 snapshot.
+    """
+    store = SQLiteStateStore(str(tmp_path / "state.db"))
+    runtime = GateRuntime(store)
+    service = HarnessControlService(
+        lambda workspace_id: runtime, None, state_store=store
+    )
+
+    first = await service.create(
+        CreateRunRequest(task={}, workspace_id="demo-ws")
+    )
+
+    gate = asyncio.Event()
+    runtime.status_gates[first.run_id] = gate
+    listing = asyncio.create_task(service.list())
+    await asyncio.wait_for(runtime.status_entered.wait(), 1)
+
+    second = await service.create(
+        CreateRunRequest(task={}, workspace_id="demo-ws")
+    )
+    await _wait_for_start(runtime, second.run_id)
+    assert store.get_run(second.run_id) is not None
+
+    gate.set()
+    views = await asyncio.wait_for(listing, 1)
+
+    statuses = {view.run_id: view.status for view in views}
+    # Absent (deferred to the next list) or live is fine; INTERRUPTED is the
+    # false positive this guard prevents, including a later self-heal.
+    assert statuses.get(second.run_id) != RunState.INTERRUPTED
+
+    runtime.release.set()
+    await asyncio.wait_for(service.wait(first.run_id), 1)
+    await asyncio.wait_for(service.wait(second.run_id), 1)
+
+    later = {view.run_id: view.status for view in await service.list()}
+    assert later[second.run_id] != RunState.INTERRUPTED
+
+
+class BrokenReadStore:
+    """Store whose projection read fails, as during a transient DB outage."""
+
+    def get_run(self, run_id: str):
+        raise RuntimeError("state store unavailable")
+
+
+def test_trace_id_for_store_error_returns_none() -> None:
+    service = HarnessControlService(
+        ForbiddenFactory(), None, state_store=BrokenReadStore()
+    )
+
+    # Error handling must not raise from inside the error envelope builder.
+    assert service.trace_id_for("run-1") is None
