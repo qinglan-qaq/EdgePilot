@@ -257,6 +257,8 @@ VISION_STORAGE_DIR=./var/vision \
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
+本地 uvicorn 启动前需显式提供 `JWT_SECRET` 与 `SECRET_ENCRYPTION_KEY`（或 `ENV=test`，仅用于测试）；否则启动校验会拒绝。
+
 `GET http://127.0.0.1:8001/health` 返回 `status=ok` 且 `model.load_status=ready` 才算就绪；权重缺失或加载失败时返回 HTTP 200 + `degraded`，不会假装 ready。
 
 ### 4.6 Docker 启动 Vision Service
@@ -421,7 +423,9 @@ flowchart LR
 cp -n docker/compose/.env.example docker/compose/.env
 ```
 
-> **配置注入现状（重要）**：当前 `docker-compose.yml` 只对 `VISION_SERVICE_TOKEN` 和 `GRAFANA_ADMIN_PASSWORD` 做 `${...}` 插值；`JWT_SECRET`、`POSTGRES_PASSWORD`、`DATABASE_URL`、`LLM_MODE` 等仍写在 compose 环境块中。复制 `.env.example` **不会**自动覆盖这些值。生产部署请使用 compose override 或直接修改 compose，并用 `docker compose config` / `docker compose exec api env` 核对实际注入结果。
+> **密钥注入（重要）**：`JWT_SECRET` 与 `SECRET_ENCRYPTION_KEY` 已改为 `${VAR:?}` 插值，**两个变量必须显式提供**，未设置或空值会让 `docker compose` 直接失败；只有 `ENV=test` 才豁免应用启动校验。Compose 只拦截缺失/空值，已知默认/占位值和非法 Fernet 格式由应用启动校验拒绝。即使只起基础依赖也要带 `--env-file docker/compose/.env.example`，因为 Compose 在服务选择之前就对整份文件做插值。其余变量（`POSTGRES_PASSWORD`、`DATABASE_URL`、`LLM_MODE` 等）仍未接入插值，复制 `.env.example` 不会覆盖。
+
+后续 compose 命令使用 `docker/compose/.env`；先复制并填入两个真实密钥，否则应用会按设计启动失败。
 
 ### 8.3 安装后端依赖
 
@@ -430,16 +434,16 @@ python -m venv .venv
 source .venv/Scripts/activate        # Windows Git Bash
 # PowerShell: .\.venv\Scripts\Activate.ps1
 
-python -m pip install -r backend/requirements.txt pillow
+python -m pip install -r backend/requirements.txt
 ```
 
-`pillow` 不在 `backend/requirements.txt` 中，但 `seed_demo.py` 与部分测试在模块顶层导入 PIL；不装会在收集/种子阶段报 `ModuleNotFoundError`。
+Pillow 已包含在 `backend/requirements.txt`（>=10.4），无需单独安装。
 
 ### 8.4 启动基础服务、迁移与主应用
 
 ```bash
 # 1) 基础服务
-docker compose -f docker/compose/docker-compose.yml --profile app up -d \
+docker compose -f docker/compose/docker-compose.yml --env-file docker/compose/.env.example --profile app up -d \
   postgres redis rabbitmq mosquitto
 
 # 2) 数据库迁移
@@ -540,7 +544,7 @@ npm run dev
 | `docker compose` 启动后 API 不健康 | `docker compose ps`；查看 `docker compose logs api`；确认 8000 端口未被占用 |
 | 本机 5432 已被占用 | Compose 把 PG 映射到宿主机 **5433**；后端默认也连 5433，不要改成 5432 |
 | 后端测试连接失败 | 测试库为 `edgepilot_test`，由 `docker/postgres/init/01-create-test-db.sql` 首次初始化创建；已有旧卷时可手动 `CREATE DATABASE edgepilot_test` |
-| 后端测试收集报 `No module named 'PIL'` | 执行 `pip install pillow`；当前 `requirements.txt` 未声明该依赖 |
+| 后端测试收集报 `No module named 'PIL'` | 先 `pip install -r backend/requirements.txt`（已含 Pillow>=10.4） |
 | Vision `/health` 为 `degraded` | 权重缺失或未加载：复制 `yolo11n.pt` 到 `vision_weights` 卷后 `POST /v1/models/reload` |
 | 视觉任务 `vision_service_unavailable` | 确认 `vision` profile 已启动、`VISION_SERVICE_URL` 指向正确地址、token 一致 |
 | 视觉任务 `artifact_missing` / `artifact_corrupted` | 本地双进程时检查 `VISION_JOBS_DIR` 与 `VISION_STORAGE_DIR` 是否指向同一目录；artifact 是否被清理 |
@@ -575,10 +579,10 @@ npm run dev
 说明：
 
 - 后端测试需要可达的 PostgreSQL 测试库与 Redis；Compose 首次初始化会创建 `edgepilot_test`。
-- `backend/requirements.txt` 未声明 Pillow，执行本文档的 `pip install -r backend/requirements.txt pillow` 才能完整收集后端测试和运行 `seed_demo.py`。
+- `backend/requirements.txt` 已声明 Pillow（>=10.4）；安装依赖后即可完整收集后端测试和运行 `seed_demo.py`。
 - vision-service 的 1 个 skipped 是真实 YOLO11n 推理门控用例；设置 `RUN_REAL_YOLO=1` 且本地有权重/示例视频时才会执行。
 - 多租户权限（跨租户 404、viewer 403）、断网 Outbox 补发、视觉任务/事件/删除/触发均有对应集成测试。
-- 当前 CI 工作流只跑后端，且只安装 `requirements.txt`，未安装 Pillow；按现状会在测试收集阶段失败，建议后续补 `requirements-dev.txt` 与 vision/web job。
+- CI 只跑后端且只安装 `requirements.txt`；Pillow 已随 requirements 安装，但 CI 仍未覆盖 vision-service 与 web job。
 
 ### 9.3 性能与基准
 
@@ -620,8 +624,8 @@ npm run dev
 - 多租户隔离是应用层 `tenant_id` 过滤，不是数据库 RLS。
 - 保留清理是脚本 `scripts/retention.py`，不是 Celery Beat 自动任务。
 - 离线包默认不包含 `edgepilot-vision:local` 镜像与权重，需要单独保存/导入。
-- `.env.example` 多数变量未接入 compose 插值；生产覆盖密钥需改 compose 或使用 override。
-- 后端依赖未声明 Pillow，CI 只跑后端且未安装 Pillow；CI 当前会在收集阶段失败。
+- compose 已插值 `JWT_SECRET`、`SECRET_ENCRYPTION_KEY`、`VISION_SERVICE_TOKEN`、`GRAFANA_ADMIN_PASSWORD`；其余变量仍需 override 或修改 compose 注入。
+- 后端依赖已声明 Pillow；CI 目前只跑后端，未覆盖 vision/web/edge-agent/OmniHarness。
 - `/metrics` 无鉴权；`OBS_CAPTURE_MODE=FULL` 下任意已登录用户可读取完整 prompt/工具参数，未做管理员门禁与查看审计。
 - 签名视频 URL 的 query string 可能进入 Uvicorn 访问日志；生产需关闭/过滤访问日志。
 
@@ -635,7 +639,7 @@ npm run dev
 
 ### 10.2 Roadmap（建议顺序）
 
-1. **工程门禁**：补 `requirements-dev.txt` / Pillow，CI 增加 vision-service 与 web job；修复 compose 环境变量注入；收紧 `/metrics` 与 FULL 观测权限。
+1. **工程门禁**：补 vision-service 与 web 的 CI job；修复 compose 环境变量注入；收紧 `/metrics` 与 FULL 观测权限。
 2. **视觉闭环**：RTSP 拉流与实时抽帧、GPU 镜像、任务失败自动重试与更细的帧级进度。
 3. **Agent 能力**：LLM tool-calling、Agent 工具绑定强制执行、发布版本快照实际生效、Prompt 版本接入执行。
 4. **知识库**：接入真实 embedding 与 reranker，补齐 `.docx` 解析与向量检索评测。
@@ -646,7 +650,7 @@ npm run dev
 
 ### 11.1 认证、权限与租户
 
-- **JWT**：access token 默认 15 分钟，refresh token 默认 7 天；登出把 access 的 `jti` 写入 Redis denylist。
+- **JWT**：access token 默认 15 分钟，refresh token 默认 7 天；登出把 access 的 `jti` 写入 Redis denylist；可选携带 `refresh_token` 时同时吊销，旧客户端不传时 refresh 仍有效至自然过期。
 - **RBAC**：`admin` / `operator` / `viewer` 三角色；用户管理、Agent 写/发布/试跑、工作流发布、视觉删除等仅 admin，运行触发/审批为 operator/admin，viewer 只读。
 - **租户隔离**：所有业务查询带 `tenant_id`，跨租户读取返回 404；当前是应用层过滤，没有数据库 RLS。
 - **口令**：Argon2 哈希；`seed_users.py` 强制 `SEED_PASSWORD`，不在仓库写死密码。
@@ -668,7 +672,7 @@ npm run dev
 ### 11.4 离线部署注意事项
 
 - 生产必须覆盖 `JWT_SECRET`、`POSTGRES_PASSWORD`、`SECRET_ENCRYPTION_KEY`、`GRAFANA_ADMIN_PASSWORD`；示例值仅用于本地。
-- 当前 compose 只插值 `VISION_SERVICE_TOKEN` 与 `GRAFANA_ADMIN_PASSWORD`，其余密钥需通过 override 或修改 compose 注入。
+- compose 已插值 `JWT_SECRET`、`SECRET_ENCRYPTION_KEY`、`VISION_SERVICE_TOKEN`、`GRAFANA_ADMIN_PASSWORD`；其余变量仍需通过 override 或修改 compose 注入。
 - MQTT 默认匿名仅适合本地；生产需启用认证/TLS，并限制 1883 暴露范围。
 - Vision 端口默认只绑定 `127.0.0.1:8001`；局域网调试时再放开，并启用 `X-Vision-Token`。
 - 签名视频 URL 可能进入访问日志；生产应关闭/过滤 Uvicorn access log 或改为 Header 鉴权。

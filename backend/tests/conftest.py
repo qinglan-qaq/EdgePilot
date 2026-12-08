@@ -8,8 +8,18 @@ other_tenant_token）。
 所有 session 都绑到同一个连接 + 外层事务，测试结束整体回滚。
 """
 
-import json
 import os
+
+# 测试环境引导：必须在导入任何 ``app...`` 模块之前完成。
+# ENV 强制覆盖为 test，测试绝不能继承外部 shell 的 dev/prod 标识。
+# 下面两个密钥仅用于测试，禁止在任何非测试环境复用。
+os.environ["ENV"] = "test"
+os.environ.setdefault("JWT_SECRET", "test-jwt-secret-0123456789abcdef0123456789")
+os.environ.setdefault(
+    "SECRET_ENCRYPTION_KEY", "IBY1pyFmYnlOPALuciV6j_e86a9dMpR3L4du8iyw6P8="
+)
+
+import json
 import uuid
 from pathlib import Path
 

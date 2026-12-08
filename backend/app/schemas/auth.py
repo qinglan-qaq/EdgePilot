@@ -22,6 +22,11 @@ class RefreshRequest(BaseModel):
     refresh_token: str
 
 
+class LogoutRequest(BaseModel):
+    # 旧客户端可以不传 body；传了才尝试吊销 refresh token。
+    refresh_token: str | None = None
+
+
 class TokenPair(BaseModel):
     access_token: str
     refresh_token: str

@@ -6,7 +6,7 @@ from app.api.deps import _bearer, get_current_user
 from app.core.exceptions import Unauthorized
 from app.db import get_db
 from app.models.user import User
-from app.schemas.auth import LoginRequest, RefreshRequest
+from app.schemas.auth import LoginRequest, LogoutRequest, RefreshRequest
 from app.schemas.common import ok
 from app.services.auth_service import AuthService
 
@@ -40,12 +40,16 @@ async def refresh(
 @router.post("/logout")
 async def logout(
     creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
+    payload: LogoutRequest | None = None,
     _: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db),
 ) -> dict:
     if creds is None:
         raise Unauthorized("缺少令牌")
-    await AuthService(session).logout(creds.credentials)
+    await AuthService(session).logout(
+        creds.credentials,
+        payload.refresh_token if payload else None,
+    )
     return ok(None)
 
 

@@ -24,3 +24,4 @@ python-multipart
 pytest
 pytest-asyncio
 jinja2
+pillow>=10.4

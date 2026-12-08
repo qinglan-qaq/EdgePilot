@@ -103,18 +103,44 @@ class AuthService:
         set_tenant_id(user.tenant_id)
         return self._issue_pair(user)
 
-    async def logout(self, access_token: str) -> None:
+    async def logout(self, access_token: str, refresh_token: str | None = None) -> None:
+        """撤销 access token，可选同时撤销 refresh token。
+
+        旧客户端不传 ``refresh_token``：access 立即失效，refresh token 仍可
+        用到自然过期（最长 ``REFRESH_TOKEN_DAYS``）。这是本 PR 明确接受的
+        残留窗口，后续由 refresh rotation 关闭。传入非法/过期/类型不符的
+        refresh token 时忽略且不返回错误（幂等登出）。
+        """
+        settings = get_settings()
+        await self._deny_token(
+            access_token,
+            expected_typ="access",
+            max_ttl_seconds=settings.access_token_minutes * 60,
+        )
+        if refresh_token:
+            await self._deny_token(
+                refresh_token,
+                expected_typ="refresh",
+                max_ttl_seconds=settings.refresh_token_days * 86400,
+            )
+
+    @staticmethod
+    async def _deny_token(
+        token: str, *, expected_typ: str, max_ttl_seconds: int
+    ) -> None:
+        """类型匹配且可解析时把 jti 写入 denylist；其余情况直接返回。"""
         try:
-            payload = decode_token(access_token)
+            payload = decode_token(token)
         except Exception:
             return  # 幂等：令牌本身无效时无需处理
+        if payload.get("typ") != expected_typ:
+            return  # 防止把 access 当 refresh 撤销，或反之
         jti = payload.get("jti")
         if not jti:
             return
 
         ttl = int(payload.get("exp", 0)) - int(time.time())
-        max_ttl = get_settings().access_token_minutes * 60
-        await deny(jti, max(1, min(ttl, max_ttl)))
+        await deny(jti, max(1, min(ttl, max_ttl_seconds)))
 
     def _issue_pair(self, user: User) -> TokenPair:
         sub = str(user.id)

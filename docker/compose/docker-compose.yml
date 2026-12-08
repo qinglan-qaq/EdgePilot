@@ -65,6 +65,9 @@ services:
       dockerfile: docker/api.Dockerfile
     profiles: ["app"]
     environment:
+      # 密钥必须由环境显式提供；:? 只拦未设置/空值，强弱由应用启动校验负责。
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set (no default)}
+      SECRET_ENCRYPTION_KEY: ${SECRET_ENCRYPTION_KEY:?SECRET_ENCRYPTION_KEY must be set (no default)}
       DATABASE_URL: postgresql+asyncpg://edgepilot:edgepilot@postgres:5432/edgepilot
       REDIS_URL: redis://redis:6379/0
       RABBITMQ_URL: amqp://edgepilot:edgepilot@rabbitmq:5672//
@@ -105,6 +108,8 @@ services:
     profiles: ["app"]
     command: ["celery", "-A", "app.worker", "worker", "-Q", "q.workflow,q.ingest,q.notify", "-c", "2"]
     environment:
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set (no default)}
+      SECRET_ENCRYPTION_KEY: ${SECRET_ENCRYPTION_KEY:?SECRET_ENCRYPTION_KEY must be set (no default)}
       DATABASE_URL: postgresql+asyncpg://edgepilot:edgepilot@postgres:5432/edgepilot
       REDIS_URL: redis://redis:6379/0
       RABBITMQ_URL: amqp://edgepilot:edgepilot@rabbitmq:5672//
@@ -136,6 +141,8 @@ services:
       - info
       - --schedule=/tmp/celerybeat-schedule
     environment:
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set (no default)}
+      SECRET_ENCRYPTION_KEY: ${SECRET_ENCRYPTION_KEY:?SECRET_ENCRYPTION_KEY must be set (no default)}
       DATABASE_URL: postgresql+asyncpg://edgepilot:edgepilot@postgres:5432/edgepilot
       REDIS_URL: redis://redis:6379/0
       RABBITMQ_URL: amqp://edgepilot:edgepilot@rabbitmq:5672//

@@ -322,7 +322,7 @@ $COMPOSE exec -T postgres pg_restore -U edgepilot -d edgepilot --clean --if-exis
 ## 11. 安全与权限要点
 
 - 生产必须覆盖 `JWT_SECRET`、`POSTGRES_PASSWORD`、`GRAFANA_ADMIN_PASSWORD`；
-  `SECRET_ENCRYPTION_KEY` 缺失时开发环境从 JWT 派生，生产必须显式提供。
+  `SECRET_ENCRYPTION_KEY` 不再派生；非 test 环境缺失/非法即启动失败，必须显式提供。
 - 默认采集模式 `REDACTED`；查看完整 prompt/工具参数需要 `FULL` 且写审计。
 - 所有写操作按角色鉴权；跨租户访问返回 404。
 - MQTT 默认匿名仅适合本地；生产应在 `mosquitto.conf` 启用认证并配置 TLS。

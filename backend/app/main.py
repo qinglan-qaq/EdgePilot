@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse, Response
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.api.v1.router import api_router
-from app.core.config import get_settings
+from app.core.config import get_settings, validate_secret_settings
 from app.core.exceptions import AppError
 from app.core.logging import configure_logging
 from app.core.metrics import (
@@ -70,6 +70,8 @@ class MetricsMiddleware(BaseHTTPMiddleware):
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    # 非 test 环境缺少显式密钥时直接失败，让 uvicorn 以非零码退出。
+    validate_secret_settings(settings)
     configure_logging(settings)
 
     @asynccontextmanager
