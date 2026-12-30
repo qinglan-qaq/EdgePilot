@@ -265,6 +265,17 @@ const routes: RouteRecordRaw[] = [
             },
           },
           {
+            path: 'model-configs',
+            name: 'observability-model-configs',
+            component: () => import('@/views/observability/ModelConfigs.vue'),
+            meta: {
+              title: '模型配置',
+              nav: true,
+              roles: ALL_ROLES,
+              activeMenu: '/observability/model-configs',
+            },
+          },
+          {
             path: 'agents',
             name: 'observability-agents',
             component: Agents,

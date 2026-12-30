@@ -20,6 +20,7 @@ const ALL_TABS: ObservabilityTab[] = [
   { path: '/observability/traces', label: 'Trace 查询' },
   { path: '/observability/tools', label: '工具分析' },
   { path: '/observability/models', label: '模型分析' },
+  { path: '/observability/model-configs', label: '模型配置' },
   { path: '/observability/agents', label: 'Agent 分析' },
   { path: '/observability/prompts', label: '提示词' },
   { path: '/observability/settings', label: '设置', roles: ['admin'] },
