@@ -313,6 +313,23 @@ export interface KnowledgeDeleteOut {
   deleted_chunks: number
 }
 
+/** POST /agents/{id}/test 的工具调用记录。 */
+export interface AgentToolCall {
+  tool: string
+  status: string
+  arguments?: Record<string, unknown>
+}
+
+/** POST /agents/{id}/test 的响应；knowledge 类型会带工具调用与检索证据。 */
+export interface AgentTestResponse {
+  agent_id: number
+  status: string
+  output: { answer?: string; citations?: KnowledgeHit[] } & Record<string, unknown>
+  error?: string | null
+  tool_calls?: AgentToolCall[]
+  retrieval?: Partial<KnowledgeSearchResponse>
+}
+
 export const platformApiExtra = {
   events: (params: EventQuery = {}): Promise<PageResult<EventItem>> =>
     api.get<PageResult<EventItem>>('/events', {
@@ -351,4 +368,7 @@ export const platformApiExtra = {
 
   knowledgeAsk: (q: string, topK = 5): Promise<KnowledgeAskResponse> =>
     api.post<KnowledgeAskResponse>('/knowledge/ask', { query: q, top_k: topK }),
+
+  testAgent: (agentId: number, task: Record<string, unknown>): Promise<AgentTestResponse> =>
+    api.post<AgentTestResponse>(`/agents/${agentId}/test`, { task }),
 }
