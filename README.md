@@ -193,7 +193,7 @@ Supervisor 是一个 LangGraph 图：`START → plan → (Send("agent", assignme
 | **真实实现** | 工作流 DSL/条件分支/审批/恢复；节点租约、心跳、重试、Celery Beat 扫描；LangGraph Supervisor + `Send` 并行；LLM real/mock/auto；Trace/Span/Event、Redis Live、SSE；JWT/RBAC/租户过滤；MQTT QoS1 + edge SQLite Outbox；vision-service 真实 YOLO11n CPU 视频推理；PostgreSQL 全文/trigram/RRF 检索 |
 | **Mock / 演示数据** | Compose 演示栈默认 `LLM_MODE=mock`，Agent 文本来自确定性 fixture，未命中报 `mock_fixture_missing`；`seed_demo.py` 的节点、设备、事件、截图显式标注为演示数据；`docs/eval.md` 的 Mock 延迟只代表编排开销，不代表真实大模型性能 |
 | **部分实现** | 知识库 embedding/reranker 为空 Provider，向量腿与重排不参与融合；LLM 自主 tool-calling 未接入，工具只在工作流 `tool` 节点执行；Agent 工具绑定 allowlist 未在执行时强制；发布版本快照与 Prompt 版本不参与实际执行；报告构建器 `build_report` 未接入 Supervisor finalize，目前只由测试/E2E 使用；LangGraph 未显式设置 `recursion_limit`，循环仅靠 `max_replans` / `max_agent_calls` 约束；MQTT 下行命令控制面可发布，edge-agent 未注册命令处理器；`register_harness_tools` 无生产调用者，默认 registry 不含 `harness.*`；RTSP 仅探测/单帧，不接 YOLO；GPU 推理镜像、K8s 多节点调度、EdgePilot 侧 Replay/评测闭环未提供 |
-| **已知生产缺口** | 登录/刷新限流未挂路由；edge outbox 在 paho 入队后即 ack，早于 PUBACK；backend MQTT 有界队列满时直接丢弃；`/health` 只探活，不检查 PG/Redis/RabbitMQ/MQTT（`/metrics` 已要求 Bearer token）；`OBS_CAPTURE_MODE=FULL` 无管理员门禁与查看审计；租户是应用层过滤而非 RLS；MQTT 上行固定默认租户，登录 email 全局查询；驳回/审批超时时 approval span 不会被补关，仍停在 `waiting_approval`；stale 重投没有次数上限，也没有真实 broker 的端到端任务测试；离线包不含 vision 镜像与权重；CI 只跑后端，未覆盖 vision/web/edge-agent；仓库根目录暂无 `LICENSE` |
+| **已知生产缺口** | 登录/刷新限流未挂路由；edge outbox 在 paho 入队后即 ack，早于 PUBACK；backend MQTT 有界队列满时直接丢弃；`/health` 只探活，不检查 PG/Redis/RabbitMQ/MQTT（`/metrics` 已要求 Bearer token）；`OBS_CAPTURE_MODE=FULL` 无管理员门禁与查看审计；租户是应用层过滤而非 RLS；MQTT 上行固定默认租户，登录 email 全局查询；驳回/审批超时时 approval span 不会被补关，仍停在 `waiting_approval`；stale 重投没有次数上限，也没有真实 broker 的端到端任务测试；离线包默认不含 vision（需 `scripts/offline_pack.sh --vision` 附加镜像与权重）；仓库根目录暂无 `LICENSE` |
 
 > **OmniHarness 的 PARTIAL 不在本表重复**：`allowlist_proxy` 返回 `not_implemented`、Go daemon 只收发 `full/chunks`、控制面拒绝 `SANDBOX_LIVE`、重启后控制动作 404、单进程 `_handles` 等边界，以 [OmniHarness/README.md](./OmniHarness/README.md) 为准。
 
@@ -240,10 +240,16 @@ curl -X POST http://127.0.0.1:8001/v1/models/reload
 ```bash
 make test                 # backend 全量（需要 PostgreSQL 测试库 + Redis）
 make e2e                  # backend e2e marker
+make test-vision          # vision-service（真实权重用例默认跳过）
 make test-edge            # edge-agent
-(cd vision-service && python -m pytest -q)
-(cd web && npm test)
+make test-omni            # OmniHarness 非 Docker 用例
+make test-go              # Go edge-daemon
+make test-web             # 前端单测 + 生产构建
+make compose-config       # 用 .env.example 校验 base + observability compose
+make offline-dry-run      # 离线包前置检查
 ```
+
+CI 覆盖上述全部子系统（见 `.github/workflows/ci.yml`）。
 
 ### 5.3 目录导览
 

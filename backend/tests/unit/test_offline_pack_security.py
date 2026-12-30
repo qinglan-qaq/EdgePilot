@@ -46,3 +46,19 @@ def test_offline_pack_rejects_secret_like_paths():
     text = _script()
     assert "copy_whitelisted" in text
     assert ".env" in text and "secrets" in text
+
+
+def test_offline_pack_vision_addon_is_opt_in_and_keeps_core_light():
+    text = _script()
+    core = re.search(r"CORE_IMAGES=\((.*?)\)", text, re.S)
+    assert core, "CORE_IMAGES array missing"
+    assert "edgepilot-vision:local" not in core.group(1)
+    assert 'VISION_IMAGE="edgepilot-vision:local"' in text
+    assert "--vision)" in text
+    assert "--vision-weights" in text
+    assert "vision-service/weights/yolo11n.pt" in text
+    assert '"vision_addon"' in text
+    # 权重必须由 --vision 显式加入，不能进入默认白名单复制。
+    assert "vision-service/weights" not in re.search(
+        r"DOCKER_WHITELIST=\((.*?)\)", text, re.S
+    ).group(1)

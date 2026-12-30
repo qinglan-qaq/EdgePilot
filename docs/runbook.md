@@ -259,6 +259,12 @@ curl -X POST -H "X-Vision-Token: $VISION_SERVICE_TOKEN" \
 `POST /v1/models/reload`（或重启容器）会重新计算权重 SHA-256 并加载模型；
 权重缺失时不伪造 `model_version`，登记版本回退为 `yolo11n`。
 
+离线部署时，在构建机执行 `bash scripts/offline_pack.sh --vision`（也可用
+`--vision-weights /path/yolo11n.pt` 指定已有权重），把 `edgepilot-vision:local`
+与权重一起放入离线包；目标机按 `docs/offline-install.md` §7 从包内
+`vision-service/weights/yolo11n.pt` 复制并 reload。默认核心离线包保持轻量，
+不含视觉镜像与权重。
+
 ### 8.6 磁盘清理
 
 ```bash
@@ -343,6 +349,8 @@ $COMPOSE exec -T postgres pg_restore -U edgepilot -d edgepilot --clean --if-exis
   环境变量，生产应启用 TLS 并更换默认凭据。`MQTT_ENABLED=true` 时后端在非
   test 环境缺少凭据会启动失败。
 - 离线包导入后不要加 `--build`；镜像已随包提供，目标机通常没有构建上下文。
+  `manifest.json` 的 `vision_addon=true` 表示包内含视觉镜像与权重；默认核心包
+  不含，需要时在构建机用 `scripts/offline_pack.sh --vision` 重新生成。
 
 ## 12. 验收命令
 
@@ -350,15 +358,30 @@ $COMPOSE exec -T postgres pg_restore -U edgepilot -d edgepilot --clean --if-exis
 # 后端
 cd backend && python -m pytest -q
 
+# vision-service（真实权重用例默认跳过）
+cd vision-service && python -m pytest -q
+
 # edge-agent（不依赖网络/数据库）
 cd edge-agent && python -m pytest -q
+
+# OmniHarness（默认排除 docker marker）
+cd OmniHarness && python -m pytest -q
+cd OmniHarness/cmd/edge-daemon && go test ./...
 
 # 前端
 cd web && npm test && npm run build
 
-# compose 配置
-docker compose -f docker/compose/docker-compose.yml --profile app config -q
+# compose 配置（base + observability）
+make compose-config
+# 等价命令：
+# docker compose -f docker/compose/docker-compose.yml --env-file docker/compose/.env.example --profile app config -q
+# docker compose -f docker/compose/docker-compose.yml -f docker/compose/docker-compose.observability.yml \
+#   --env-file docker/compose/.env.example --profile app --profile observability config -q
+
+# 离线包前置检查
+bash scripts/offline_pack.sh --dry-run
+bash scripts/offline_pack.sh --vision --dry-run
 ```
 
-本仓库当前基线：后端 481、edge-agent 8、前端 84 个用例通过；三项交付指标
-见 [eval.md](./eval.md)。
+以上命令均纳入 CI 与本地 `make verify`（`verify` 需要基础容器运行）；测试数量
+以当前提交运行结果为准。CI 定义见 `.github/workflows/ci.yml`。
