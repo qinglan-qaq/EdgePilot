@@ -4,17 +4,18 @@ services:
   postgres:
     image: pgvector/pgvector:pg16
     environment:
-      POSTGRES_USER: edgepilot
-      POSTGRES_PASSWORD: edgepilot
-      POSTGRES_DB: edgepilot
+      POSTGRES_USER: ${POSTGRES_USER:-edgepilot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set (no default)}
+      POSTGRES_DB: ${POSTGRES_DB:-edgepilot}
     # 本机 5432 已被本地 PostgreSQL 占用，这里映射到 5433；backend 默认值同步为 5433
+    # 仅绑定回环地址，避免同网段直连数据库。
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
       - ../postgres/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U edgepilot -d edgepilot"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-edgepilot} -d $${POSTGRES_DB:-edgepilot}"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -23,7 +24,8 @@ services:
     image: redis:7-alpine
     command: ["redis-server", "--appendonly", "yes"]
     ports:
-      - "6379:6379"
+      # 仅绑定回环；生产应另行启用 requirepass/TLS，见 docs/runbook.md 安全要点。
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -35,7 +37,7 @@ services:
   mosquitto:
     image: eclipse-mosquitto:2
     ports:
-      - "1883:1883"
+      - "127.0.0.1:1883:1883"
     volumes:
       - ../mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
       - mosquitto_data:/mosquitto/data
@@ -43,11 +45,12 @@ services:
   rabbitmq:
     image: rabbitmq:3.13-management-alpine
     environment:
-      RABBITMQ_DEFAULT_USER: edgepilot
-      RABBITMQ_DEFAULT_PASS: edgepilot
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:-edgepilot}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:?RABBITMQ_DEFAULT_PASS must be set (no default)}
+    # AMQP 与管理界面都只绑定回环地址。
     ports:
-      - "5672:5672"
-      - "15672:15672"
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672"
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
     healthcheck:
@@ -68,9 +71,9 @@ services:
       # 密钥必须由环境显式提供；:? 只拦未设置/空值，强弱由应用启动校验负责。
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set (no default)}
       SECRET_ENCRYPTION_KEY: ${SECRET_ENCRYPTION_KEY:?SECRET_ENCRYPTION_KEY must be set (no default)}
-      DATABASE_URL: postgresql+asyncpg://edgepilot:edgepilot@postgres:5432/edgepilot
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-edgepilot}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set (no default)}@postgres:5432/${POSTGRES_DB:-edgepilot}
       REDIS_URL: redis://redis:6379/0
-      RABBITMQ_URL: amqp://edgepilot:edgepilot@rabbitmq:5672//
+      RABBITMQ_URL: amqp://${RABBITMQ_DEFAULT_USER:-edgepilot}:${RABBITMQ_DEFAULT_PASS:?RABBITMQ_DEFAULT_PASS must be set (no default)}@rabbitmq:5672//
       MQTT_HOST: mosquitto
       MQTT_ENABLED: "true"
       OBS_ENABLED: "true"
@@ -117,9 +120,9 @@ services:
     environment:
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set (no default)}
       SECRET_ENCRYPTION_KEY: ${SECRET_ENCRYPTION_KEY:?SECRET_ENCRYPTION_KEY must be set (no default)}
-      DATABASE_URL: postgresql+asyncpg://edgepilot:edgepilot@postgres:5432/edgepilot
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-edgepilot}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set (no default)}@postgres:5432/${POSTGRES_DB:-edgepilot}
       REDIS_URL: redis://redis:6379/0
-      RABBITMQ_URL: amqp://edgepilot:edgepilot@rabbitmq:5672//
+      RABBITMQ_URL: amqp://${RABBITMQ_DEFAULT_USER:-edgepilot}:${RABBITMQ_DEFAULT_PASS:?RABBITMQ_DEFAULT_PASS must be set (no default)}@rabbitmq:5672//
       MQTT_HOST: mosquitto
       OBS_ENABLED: "true"
       OBS_CAPTURE_MODE: REDACTED
@@ -154,9 +157,9 @@ services:
     environment:
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set (no default)}
       SECRET_ENCRYPTION_KEY: ${SECRET_ENCRYPTION_KEY:?SECRET_ENCRYPTION_KEY must be set (no default)}
-      DATABASE_URL: postgresql+asyncpg://edgepilot:edgepilot@postgres:5432/edgepilot
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-edgepilot}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set (no default)}@postgres:5432/${POSTGRES_DB:-edgepilot}
       REDIS_URL: redis://redis:6379/0
-      RABBITMQ_URL: amqp://edgepilot:edgepilot@rabbitmq:5672//
+      RABBITMQ_URL: amqp://${RABBITMQ_DEFAULT_USER:-edgepilot}:${RABBITMQ_DEFAULT_PASS:?RABBITMQ_DEFAULT_PASS must be set (no default)}@rabbitmq:5672//
       MQTT_HOST: mosquitto
       OBS_ENABLED: "true"
       OBS_CAPTURE_MODE: REDACTED

@@ -328,11 +328,18 @@ $COMPOSE exec -T postgres pg_restore -U edgepilot -d edgepilot --clean --if-exis
 
 ## 11. 安全与权限要点
 
-- 生产必须覆盖 `JWT_SECRET`、`POSTGRES_PASSWORD`、`GRAFANA_ADMIN_PASSWORD`；
-  `SECRET_ENCRYPTION_KEY` 不再派生；非 test 环境缺失/非法即启动失败，必须显式提供。
+- 生产必须覆盖 `JWT_SECRET`、`POSTGRES_PASSWORD`、`RABBITMQ_DEFAULT_PASS`、
+  `GRAFANA_ADMIN_PASSWORD`、`METRICS_TOKEN`、`VISION_SERVICE_TOKEN` 为强随机值，
+  并启用 Redis 认证/TLS；`SECRET_ENCRYPTION_KEY` 不再派生；非 test 环境
+  缺失/非法即启动失败，必须显式提供。Compose 对上述基础设施密钥用 `${VAR:?}`
+  在配置阶段拒绝缺失/空值。
+- Compose 中 PostgreSQL(5433)、Redis(6379)、RabbitMQ(5672/15672)、Mosquitto(1883)、
+  Prometheus(9090)、Grafana(3000)、Vision(8001) 均只绑定 `127.0.0.1`；容器之间
+  仍使用服务名与容器端口。跨机部署请通过反向代理/隧道，不要把中间件端口直接暴露。
 - 默认采集模式 `REDACTED`；查看完整 prompt/工具参数需要 `FULL` 且写审计。
 - 所有写操作按角色鉴权；跨租户访问返回 404。
-- MQTT 默认匿名仅适合本地；生产应在 `mosquitto.conf` 启用认证并配置 TLS。
+- MQTT 默认关闭匿名（`allow_anonymous false`）；凭据由 `MQTT_USERNAME` /
+  `MQTT_PASSWORD` 提供，生产应启用 TLS 并更换默认凭据。
 - 离线包导入后不要加 `--build`；镜像已随包提供，目标机通常没有构建上下文。
 
 ## 12. 验收命令

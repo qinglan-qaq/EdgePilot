@@ -86,9 +86,10 @@ cp -n docker/compose/.env.example docker/compose/.env
 
 | 变量 | 说明 |
 |---|---|
-| `POSTGRES_PASSWORD` | 数据库口令 |
+| `POSTGRES_PASSWORD` | 数据库口令；生产必须替换为强随机值 |
 | `JWT_SECRET` | 登录 JWT 签名密钥 |
 | `SECRET_ENCRYPTION_KEY` | Fernet 密钥，用于解密 `api_key_enc`；丢失则已有模型密钥不可用 |
+| `RABBITMQ_DEFAULT_PASS` | RabbitMQ 口令；必填，生产替换 |
 | `GRAFANA_ADMIN_PASSWORD` | 仅观测 profile；必填 |
 | `METRICS_TOKEN` | `/metrics` 与 Prometheus 抓取使用的 Bearer 令牌；必填，生产替换 |
 | `VISION_SERVICE_TOKEN` | 后端与 vision-service 共享令牌；必填，生产替换 |
@@ -192,7 +193,8 @@ docker compose -f docker/compose/docker-compose.yml \
   --profile app --profile observability up -d
 ```
 
-- Prometheus http://目标机:9090 ，Grafana http://目标机:3000
+- Prometheus http://127.0.0.1:9090 ，Grafana http://127.0.0.1:3000
+  （compose 仅绑定回环地址，远程访问请走 SSH 隧道/反向代理）
 - Grafana 首次登录 `admin` / `GRAFANA_ADMIN_PASSWORD`
 - 看板 `EdgePilot Overview` 自动加载
 
