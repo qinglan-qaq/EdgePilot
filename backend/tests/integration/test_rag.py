@@ -455,3 +455,59 @@ async def test_seed_is_idempotent_and_searchable(session, tmp_path):
     )
     assert crowd.results
     assert any("人群" in item["snippet"] for item in crowd.results)
+
+
+@pytest.mark.asyncio
+async def test_search_exposes_raw_candidates_and_dimension_metadata(session):
+    service = RagService(session, embedder=FakeEmbedder(), reranker=FakeReranker())
+    await service.ingest_text(
+        tenant_id=TENANT,
+        filename="manual-demo.md",
+        text="# 消防通道\n\n通道净宽不足时应当立即清理占用。\n\n# 设备巡检\n\n巡检发现异常需要记录并上报。",
+        title="消防通道巡检与占用处置手册",
+        commit=False,
+    )
+    outcome = await service.search(tenant_id=TENANT, query="消防通道占用如何处理", top_k=3)
+    payload = outcome.to_dict()
+    assert "retrieved_documents" in payload
+    assert all("scores" in item for item in payload["retrieved_documents"])
+    assert set(payload["results"][0]["scores"]).issuperset({"vector", "fts", "trigram", "rrf", "rerank"})
+    assert payload["results"][0]["scores"]["vector"] is not None
+    assert payload["embedding_model"] == "test-embedder"
+
+
+@pytest.mark.asyncio
+async def test_ingest_records_embedding_dimension_metadata(session):
+    service = RagService(session, embedder=FakeEmbedder())
+    result = await service.ingest_text(
+        tenant_id=TENANT,
+        filename="dim-demo.md",
+        text="# 消防通道\n\n通道净宽不足时应当立即清理占用。",
+        title="维度元数据测试",
+        commit=False,
+    )
+    chunk = (
+        await session.scalars(
+            select(KnowledgeChunk).where(
+                KnowledgeChunk.tenant_id == TENANT,
+                KnowledgeChunk.doc_id == result.doc_id,
+            )
+        )
+    ).first()
+    assert chunk is not None
+    assert chunk.meta["embedding_dimension"] == 1024
+
+
+@pytest.mark.asyncio
+async def test_ingest_without_embedding_records_null_dimension(session):
+    result = await _seed_doc(session)
+    chunk = (
+        await session.scalars(
+            select(KnowledgeChunk).where(
+                KnowledgeChunk.tenant_id == TENANT,
+                KnowledgeChunk.doc_id == result.doc_id,
+            )
+        )
+    ).first()
+    assert chunk is not None
+    assert chunk.meta["embedding_dimension"] is None
