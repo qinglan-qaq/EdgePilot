@@ -3,6 +3,7 @@ from decimal import Decimal
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     DateTime,
     Identity,
     Index,
@@ -64,6 +65,13 @@ class VisionTask(TenantMixin, TimestampMixin, Base):
     error_message: Mapped[str | None] = mapped_column(String(512))
     dispatch_attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     dispatched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # 派发已发起但尚未确认成功：崩溃/失败后由轮询器按退避与重试上限恢复。
+    dispatch_pending: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default="false"
+    )
+    # 轮询/补派发时的数据库声明租约，避免多 poller 重复调用远端。
+    claim_token: Mapped[str | None] = mapped_column(String(36))
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     poll_failures: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     poll_misses: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     last_polled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

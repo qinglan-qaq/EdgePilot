@@ -90,6 +90,7 @@ class Settings(BaseSettings):
     vision_poll_interval_s: float = 2.0
     vision_poll_max_failures: int = 30
     vision_poll_backoff_max_s: int = 30
+    vision_claim_ttl_s: int = 30
     vision_task_timeout_s: int = 1800
     vision_storage_dir: str = ""
     vision_max_upload_mb: int = 200

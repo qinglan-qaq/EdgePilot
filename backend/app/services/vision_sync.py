@@ -10,7 +10,13 @@
 * 任务创建超过 ``vision_task_timeout_s`` 仍未终态 → 请求远端取消并落 ``failed(timeout)``；
 * 远端 ``completed`` → 交给 ``VisionResultService.ingest``（内部按
   「结果 → 事件 → 完成」提交并触发联动）；``failed/cancelled`` 复制错误码；
-* 启动时为 ``pending && dispatch_attempts == 0`` 的任务补派发，失败只记日志。
+* 启动时为 ``pending && dispatch_attempts == 0`` 的任务补派发，失败只记日志；
+* 派发发起但未确认成功（``dispatch_pending``）的任务按退避与
+  ``vision_max_retries`` 上限恢复，避免进程崩溃后永久停在 pending。
+
+并发约定：处理单个任务前先在数据库写入 ``claim_token/claimed_at`` 声明
+（配合 ``FOR UPDATE SKIP LOCKED``），后续写回都要求 token 匹配；多 poller
+不会重复调度同一任务，过期声明可被接管，旧 poller 的迟到写入成为 no-op。
 
 事务约定：扫描与每个任务各自使用独立会话并独立提交（启动补派发在同一会话内
 按任务提交）；本模块**绝不**调用 ``session.rollback()``
@@ -22,8 +28,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
+
+from sqlalchemy import update
 
 from app.core.exceptions import AppError
 from app.core.tenancy import reset_tenant_id, set_tenant_id
@@ -44,6 +53,7 @@ _TERMINAL_REMOTE = frozenset({"failed", "cancelled"})
 _JOB_LOST_MISSES = 3
 _ERROR_MESSAGE_LIMIT = 512
 _DEFAULT_INTERVAL_S = 2.0
+_DEFAULT_CLAIM_TTL_S = 30.0
 
 
 class VisionSyncPoller:
@@ -123,14 +133,71 @@ class VisionSyncPoller:
             return _DEFAULT_INTERVAL_S
         return interval if interval > 0 else _DEFAULT_INTERVAL_S
 
+    def _claim_ttl_s(self) -> float:
+        try:
+            ttl = float(getattr(self.settings, "vision_claim_ttl_s", _DEFAULT_CLAIM_TTL_S))
+        except (TypeError, ValueError):
+            return _DEFAULT_CLAIM_TTL_S
+        return ttl if ttl > 0 else _DEFAULT_CLAIM_TTL_S
+
+    # ------------------------------------------------------------------ claim
+    def _claim_fresh(self, task: VisionTask, now: datetime) -> bool:
+        if not task.claim_token or task.claimed_at is None:
+            return False
+        age = (now - _aware(task.claimed_at)).total_seconds()
+        return age < self._claim_ttl_s()
+
+    def _issue_claim(self, task: VisionTask, now: datetime) -> str:
+        token = uuid.uuid4().hex
+        task.claim_token = token
+        task.claimed_at = now
+        return token
+
+    async def _apply_claim(
+        self,
+        session: Any,
+        task: VisionTask,
+        token: str,
+        values: dict[str, Any],
+        *,
+        release: bool = True,
+    ) -> bool:
+        """仅当 claim_token 仍匹配时写回任务字段；不匹配时返回 False（no-op）。"""
+        payload = dict(values)
+        if release:
+            payload["claim_token"] = None
+            payload["claimed_at"] = None
+        result = await session.execute(
+            update(VisionTask)
+            .where(VisionTask.id == task.id, VisionTask.claim_token == token)
+            .values(**payload)
+            .execution_options(synchronize_session=False)
+        )
+        await session.commit()
+        if result.rowcount == 1:
+            await session.refresh(task)
+            return True
+        return False
+
+    async def _release_claim(self, session: Any, task_id: int, token: str) -> bool:
+        result = await session.execute(
+            update(VisionTask)
+            .where(VisionTask.id == task_id, VisionTask.claim_token == token)
+            .values(claim_token=None, claimed_at=None)
+            .execution_options(synchronize_session=False)
+        )
+        await session.commit()
+        return result.rowcount == 1
+
     # ------------------------------------------------------------------ tick
     async def tick(self) -> None:
         """扫描一次活动任务：每任务独立会话，单任务异常不影响其余任务。
 
         扫描阶段只取 ``(tenant_id, id, task_uid)`` 三元组；随后为每个任务打开
-        新的 ``session_factory()`` 会话并重新加载，这样一次失败（脏数据、
-        序列化失败等）只影响本次会话，后续任务仍按 ``created_at`` 顺序继续。
+        新的 ``session_factory()`` 会话并加行锁重新加载，再写入本轮 claim_token。
+        已有未过期 claim 的任务直接跳过，避免多 poller 重复请求远端。
         """
+        await self._recover_dispatches()
         async with self.session_factory() as scan_session:
             rows = await VisionRepo(scan_session).list_active()
             targets = [(row.tenant_id, row.id, row.task_uid) for row in rows]
@@ -140,17 +207,28 @@ class VisionSyncPoller:
             try:
                 now = datetime.now(timezone.utc)
                 async with self.session_factory() as session:
-                    task = await VisionRepo(session).get_task_by_id(
+                    task = await VisionRepo(session).get_task_for_claim(
                         tenant_id, task_id
                     )
                     if task is None or task.status not in ("pending", "running"):
                         continue
+                    if task.dispatch_pending:
+                        # 未确认派发的任务由 _recover_dispatches 处理，先不 get_job。
+                        continue
+                    if self._claim_fresh(task, now):
+                        continue
                     if self._timed_out(task, now):
-                        await self._timeout(session, task)
+                        claim_token = self._issue_claim(task, now)
+                        task.last_polled_at = now
+                        await session.commit()
+                        await self._timeout(session, task, claim_token, now)
                         continue
                     if self._not_due(task, now):
                         continue
-                    await self._sync_one(session, task, now)
+                    claim_token = self._issue_claim(task, now)
+                    task.last_polled_at = now
+                    await session.commit()
+                    await self._sync_one(session, task, now, claim_token)
             except Exception:  # noqa: BLE001 - 单任务失败只丢弃本任务会话
                 logger.exception(
                     "vision 轮询单任务异常 tenant_id=%s task_uid=%s",
@@ -186,75 +264,107 @@ class VisionSyncPoller:
 
     # -------------------------------------------------------------- one task
     async def _sync_one(
-        self, session: Any, task: VisionTask, now: datetime
+        self, session: Any, task: VisionTask, now: datetime, claim_token: str
     ) -> None:
-        """按远端状态更新单个任务；每次分支独立提交。"""
-        task.last_polled_at = now
+        """按远端状态更新单个任务；所有写回都绑定 claim_token。"""
         try:
             state = await self.client.get_job(task.task_uid)
         except VisionJobNotFound:
-            await self._on_miss(session, task)
+            await self._on_miss(session, task, claim_token, now)
             return
         except VisionServiceError as exc:
-            await self._on_unreachable(session, task, exc)
+            await self._on_unreachable(session, task, exc, claim_token, now)
             return
 
         status = str(state.get("status") or "").strip().lower()
         if status == "completed":
-            task.poll_failures = 0
-            task.poll_misses = 0
-            await self._ingest(session, task, state)
+            owned = await self._apply_claim(
+                session,
+                task,
+                claim_token,
+                {"poll_failures": 0, "poll_misses": 0},
+                release=False,
+            )
+            if not owned:
+                return
+            await self._ingest(session, task, state, claim_token)
             return
         if status in _TERMINAL_REMOTE:
-            self._finish_remote_terminal(task, state, status, now)
-            await session.commit()
+            values = self._remote_terminal_values(task, state, status, now)
+            await self._apply_claim(session, task, claim_token, values)
             return
 
         # pending / running / queued：远端仍活跃，退避计数清零。
-        task.poll_failures = 0
-        task.poll_misses = 0
-        task.progress = _int_or_none(state.get("progress")) or 0
+        values: dict[str, Any] = {
+            "poll_failures": 0,
+            "poll_misses": 0,
+            "progress": _int_or_none(state.get("progress")) or 0,
+            "error_code": None,
+            "error_message": None,
+        }
         if status in _RUNNING_REMOTE:
-            task.status = "running"
+            values["status"] = "running"
             if task.started_at is None:
-                task.started_at = now
-        task.error_code = None
-        task.error_message = None
-        await session.commit()
+                values["started_at"] = now
+        await self._apply_claim(session, task, claim_token, values)
 
-    async def _on_miss(self, session: Any, task: VisionTask) -> None:
+    async def _on_miss(
+        self,
+        session: Any,
+        task: VisionTask,
+        claim_token: str,
+        now: datetime,
+    ) -> None:
         """远端 404：累计 poll_misses，连续 3 次判定任务丢失。"""
-        task.poll_misses = int(task.poll_misses or 0) + 1
-        if task.poll_misses >= _JOB_LOST_MISSES:
+        misses = int(task.poll_misses or 0) + 1
+        values: dict[str, Any] = {"poll_misses": misses}
+        if misses >= _JOB_LOST_MISSES:
             logger.warning(
                 "vision 任务连续 %s 次 404，标记丢失 task_uid=%s",
-                task.poll_misses,
+                misses,
                 task.task_uid,
             )
-            self._mark_failed(task, "vision_job_lost", "推理服务任务不存在")
-        await session.commit()
+            values.update(
+                self._failed_values("vision_job_lost", "推理服务任务不存在", now)
+            )
+        await self._apply_claim(session, task, claim_token, values)
 
     async def _on_unreachable(
-        self, session: Any, task: VisionTask, exc: VisionServiceError
+        self,
+        session: Any,
+        task: VisionTask,
+        exc: VisionServiceError,
+        claim_token: str,
+        now: datetime,
     ) -> None:
         """网络/服务错误：累计 poll_failures，达到上限标记服务不可用。"""
-        task.poll_failures = int(task.poll_failures or 0) + 1
+        failures = int(task.poll_failures or 0) + 1
+        values: dict[str, Any] = {"poll_failures": failures}
         limit = int(self.settings.vision_poll_max_failures)
-        if task.poll_failures >= limit:
+        if failures >= limit:
             logger.warning(
                 "vision 连续 %s 次不可达，标记服务不可用 task_uid=%s",
-                task.poll_failures,
+                failures,
                 task.task_uid,
             )
-            self._mark_failed(
-                task, "vision_service_unavailable", exc.message or "推理服务不可达"
+            values.update(
+                self._failed_values(
+                    "vision_service_unavailable",
+                    exc.message or "推理服务不可达",
+                    now,
+                )
             )
-        await session.commit()
+        await self._apply_claim(session, task, claim_token, values)
 
     async def _ingest(
-        self, session: Any, task: VisionTask, state: dict[str, Any]
+        self,
+        session: Any,
+        task: VisionTask,
+        state: dict[str, Any],
+        claim_token: str,
     ) -> None:
-        """远端 completed → 结果入库（内部提交并触发联动）。"""
+        """远端 completed → 结果入库（内部提交并触发联动），最后释放声明。"""
+        task_id = task.id
         try:
             await VisionResultService(session).ingest(task, state)
         except AppError as exc:
@@ -264,9 +374,17 @@ class VisionSyncPoller:
                 task.task_uid,
                 type(exc).__name__,
             )
+        finally:
+            await self._release_claim(session, task_id, claim_token)
 
     # ---------------------------------------------------------------- 终态
-    async def _timeout(self, session: Any, task: VisionTask) -> None:
+    async def _timeout(
+        self,
+        session: Any,
+        task: VisionTask,
+        claim_token: str,
+        now: datetime,
+    ) -> None:
         """超时：先请求远端取消（失败只记日志），再落 failed(timeout)。"""
         try:
             await self.client.cancel_job(task.task_uid)
@@ -277,23 +395,41 @@ class VisionSyncPoller:
                 type(exc).__name__,
             )
         logger.warning("vision 任务超时未完成 task_uid=%s", task.task_uid)
-        self._mark_failed(task, "timeout", "任务超时未完成")
-        await session.commit()
+        await self._apply_claim(
+            session,
+            task,
+            claim_token,
+            self._failed_values("timeout", "任务超时未完成", now),
+        )
 
-    def _finish_remote_terminal(
+    def _remote_terminal_values(
         self,
         task: VisionTask,
         state: dict[str, Any],
         status: str,
         now: datetime,
-    ) -> None:
+    ) -> dict[str, Any]:
         """复制远端 ``failed/cancelled`` 的错误码与消息。"""
         default_code = "cancelled" if status == "cancelled" else "vision_failed"
         code = state.get("error_code") or default_code
         message = state.get("error_message") or (
             "推理服务任务已取消" if status == "cancelled" else "推理服务任务失败"
         )
-        self._mark_failed(task, str(code), str(message), now=now)
+        return self._failed_values(str(code), str(message), now)
+
+    @staticmethod
+    def _failed_values(
+        code: str,
+        message: str | None,
+        now: datetime,
+    ) -> dict[str, Any]:
+        text = (message or code).strip() or code
+        return {
+            "status": "failed",
+            "error_code": code[:64],
+            "error_message": text[:_ERROR_MESSAGE_LIMIT],
+            "finished_at": now,
+        }
 
     @staticmethod
     def _mark_failed(
@@ -303,17 +439,19 @@ class VisionSyncPoller:
         *,
         now: datetime | None = None,
     ) -> None:
-        task.status = "failed"
-        task.error_code = code[:64]
-        text = (message or code).strip() or code
-        task.error_message = text[:_ERROR_MESSAGE_LIMIT]
-        task.finished_at = now or datetime.now(timezone.utc)
+        """兼容旧调用方：把失败字段直接写到 ORM 对象上。"""
+        values = VisionSyncPoller._failed_values(
+            code, message, now or datetime.now(timezone.utc)
+        )
+        for key, value in values.items():
+            setattr(task, key, value)
 
     # ------------------------------------------------------------ 启动补派发
     async def _redispatch_pending(self) -> None:
         """``pending && dispatch_attempts == 0`` 的任务立即派发。
 
-        每个任务独立会话：单个任务异常不会污染会话，也不会阻断后续补派发。
+        每个任务独立会话并先写入 claim_token，多个 poller 同时启动也只有一个
+        能真正调用 ``create_job``。
         """
         async with self.session_factory() as session:
             rows = await VisionRepo(session).pending_never_dispatched()
@@ -321,23 +459,88 @@ class VisionSyncPoller:
         for task_id, tenant_id, task_uid in pending:
             token = set_tenant_id(tenant_id)
             try:
+                now = datetime.now(timezone.utc)
                 async with self.session_factory() as session:
-                    task = await VisionRepo(session).get_task_by_id(tenant_id, task_id)
+                    task = await VisionRepo(session).get_task_for_claim(
+                        tenant_id, task_id
+                    )
                     if (
                         task is None
                         or task.status != "pending"
                         or int(task.dispatch_attempts or 0) != 0
+                        or task.dispatch_pending
                     ):
                         continue
-                    await self._dispatch(session, task)
+                    if self._claim_fresh(task, now):
+                        continue
+                    claim_token = self._issue_claim(task, now)
                     await session.commit()
+                    await self._dispatch(session, task, claim_token, now)
             except Exception:  # noqa: BLE001 - 单任务异常不阻断其余补派发
                 logger.exception("vision 启动补派发异常 task_uid=%s", task_uid)
             finally:
                 reset_tenant_id(token)
 
-    async def _dispatch(self, session: Any, task: VisionTask) -> None:
-        """调用 vision-service 创建任务；失败只记录，任务交给轮询/超时处理。"""
+    # ------------------------------------------------------------ 派发恢复
+    async def _recover_dispatches(self, now: datetime | None = None) -> None:
+        """恢复 ``dispatch_pending`` 的任务：按退避重试，超过上限收敛失败。"""
+        now = now or datetime.now(timezone.utc)
+        async with self.session_factory() as session:
+            rows = await VisionRepo(session).list_pending_dispatch()
+            targets = [(task.tenant_id, task.id, task.task_uid) for task in rows]
+        for tenant_id, task_id, task_uid in targets:
+            token = set_tenant_id(tenant_id)
+            try:
+                async with self.session_factory() as session:
+                    task = await VisionRepo(session).get_task_for_claim(
+                        tenant_id, task_id
+                    )
+                    if (
+                        task is None
+                        or task.status != "pending"
+                        or not task.dispatch_pending
+                    ):
+                        continue
+                    if self._claim_fresh(task, now):
+                        continue
+                    attempts = int(task.dispatch_attempts or 0)
+                    max_retries = int(getattr(self.settings, "vision_max_retries", 3))
+                    if attempts >= max_retries:
+                        claim_token = self._issue_claim(task, now)
+                        await session.commit()
+                        values = self._failed_values(
+                            "vision_service_unavailable",
+                            "派发重试已达上限",
+                            now,
+                        )
+                        values["dispatch_pending"] = False
+                        await self._apply_claim(session, task, claim_token, values)
+                        continue
+                    if not self._dispatch_due(task, now, attempts):
+                        continue
+                    claim_token = self._issue_claim(task, now)
+                    await session.commit()
+                    await self._dispatch(session, task, claim_token, now)
+            except Exception:  # noqa: BLE001 - 单任务异常不阻断其余派发恢复
+                logger.exception("vision 派发恢复异常 task_uid=%s", task_uid)
+            finally:
+                reset_tenant_id(token)
+
+    def _dispatch_backoff_s(self, attempts: int) -> float:
+        base = self._interval() * (2 ** max(0, attempts - 1))
+        return float(min(base, float(self.settings.vision_poll_backoff_max_s)))
+
+    def _dispatch_due(self, task: VisionTask, now: datetime, attempts: int) -> bool:
+        if attempts <= 0 or task.dispatched_at is None:
+            return True
+        return now >= _aware(task.dispatched_at) + timedelta(
+            seconds=self._dispatch_backoff_s(attempts)
+        )
+
+    async def _dispatch(
+        self, session: Any, task: VisionTask, claim_token: str, now: datetime
+    ) -> None:
+        """调用 vision-service 创建任务；失败保留 dispatch_pending 等待退避重试。"""
         storage = VisionStorage(
             self.settings.vision_storage_root,
             max_upload_mb=self.settings.vision_max_upload_mb,
@@ -351,10 +554,23 @@ class VisionSyncPoller:
                 task.task_uid,
                 type(exc).__name__,
             )
+            await self._release_claim(session, task.id, claim_token)
             return
 
-        task.dispatch_attempts = int(task.dispatch_attempts or 0) + 1
-        task.dispatched_at = datetime.now(timezone.utc)
+        attempts = int(task.dispatch_attempts or 0) + 1
+        owned = await self._apply_claim(
+            session,
+            task,
+            claim_token,
+            {
+                "dispatch_pending": True,
+                "dispatch_attempts": attempts,
+                "dispatched_at": now,
+            },
+            release=False,
+        )
+        if not owned:
+            return
         try:
             await self.client.create_job(
                 task.task_uid,
@@ -371,8 +587,30 @@ class VisionSyncPoller:
                 task.task_uid,
                 type(exc).__name__,
             )
+            max_retries = int(getattr(self.settings, "vision_max_retries", 3))
+            values: dict[str, Any] = {"dispatch_pending": attempts < max_retries}
+            if attempts >= max_retries:
+                values.update(
+                    self._failed_values(
+                        "vision_service_unavailable",
+                        exc.message or "推理服务不可达",
+                        now,
+                    )
+                )
+            await self._apply_claim(session, task, claim_token, values)
             return
-        task.status = "pending"
+        await self._apply_claim(
+            session,
+            task,
+            claim_token,
+            {
+                "status": "pending",
+                "dispatch_pending": False,
+                "error_code": None,
+                "error_message": None,
+                "finished_at": None,
+            },
+        )
 
 
 def _aware(value: datetime) -> datetime:

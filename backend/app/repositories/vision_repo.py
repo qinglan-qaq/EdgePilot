@@ -45,6 +45,17 @@ class VisionRepo:
             stmt = stmt.with_for_update()
         return await self.session.scalar(stmt)
 
+    async def get_task_for_claim(
+        self, tenant_id: uuid.UUID, task_id: int
+    ) -> VisionTask | None:
+        """锁定单个任务行供轮询/派发声明；被其它事务占用时直接跳过。"""
+        return await self.session.scalar(
+            select(VisionTask)
+            .where(VisionTask.tenant_id == tenant_id, VisionTask.id == task_id)
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+
     async def get_task_by_uid(self, task_uid: str) -> VisionTask | None:
         """按 task_uid 跨租户查找，仅供媒体签名路由解析任务租户。
 
@@ -125,8 +136,22 @@ class VisionRepo:
     async def pending_never_dispatched(self) -> list[VisionTask]:
         rows = await self.session.scalars(
             select(VisionTask).where(
-                VisionTask.status == "pending", VisionTask.dispatch_attempts == 0
+                VisionTask.status == "pending",
+                VisionTask.dispatch_attempts == 0,
+                VisionTask.dispatch_pending.is_(False),
             )
+        )
+        return list(rows.all())
+
+    async def list_pending_dispatch(self) -> list[VisionTask]:
+        """派发已发起但尚未确认成功、且仍为 pending 的任务。"""
+        rows = await self.session.scalars(
+            select(VisionTask)
+            .where(
+                VisionTask.status == "pending",
+                VisionTask.dispatch_pending.is_(True),
+            )
+            .order_by(VisionTask.created_at, VisionTask.id)
         )
         return list(rows.all())
 
