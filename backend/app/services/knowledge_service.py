@@ -118,3 +118,66 @@ class KnowledgeService:
         self, *, tenant_id: uuid.UUID, query: str, top_k: int = 8
     ):
         return await self.rag.search(tenant_id=tenant_id, query=query, top_k=top_k)
+
+    async def ask(
+        self,
+        *,
+        tenant_id: uuid.UUID,
+        query: str,
+        top_k: int = 5,
+        model_config_id: int | None = None,
+        llm=None,
+    ) -> dict[str, Any]:
+        outcome = await self.search(tenant_id=tenant_id, query=query, top_k=top_k)
+        payload = outcome.to_dict()
+        results = payload.get("results", [])
+        if not results:
+            return {
+                **payload,
+                "query": query,
+                "answer": "",
+                "citations": [],
+                "provider": None,
+                "model_name": None,
+                "error_code": payload.get("empty_reason"),
+            }
+
+        context = "\n\n".join(
+            f"[{i + 1}] {hit['title']}（{hit['source']} 第 {hit['chunk_no']} 块）\n{hit['snippet']}"
+            for i, hit in enumerate(results)
+        )
+        if llm is None:
+            from app.agents.llm import LLMClient
+            from app.agents.model_runtime import resolve_llm_runtime
+            from app.core.config import get_settings
+
+            runtime = await resolve_llm_runtime(
+                self.session,
+                tenant_id=tenant_id,
+                model_config_id=model_config_id,
+            )
+            llm = LLMClient(
+                mode=get_settings().llm_mode,
+                api_key=runtime.api_key,
+                base_url=runtime.base_url,
+                model_config=runtime.model_config,
+            )
+        response = await llm.chat(
+            [
+                {
+                    "role": "system",
+                    "content": "只依据检索片段回答；引用片段时标注 [编号]；找不到就说未找到，不要编造。",
+                },
+                {"role": "user", "content": f"问题：{query}\n\n检索片段：\n{context}"},
+            ],
+            temperature=0.0,
+        )
+        return {
+            **payload,
+            "query": query,
+            "answer": response.content,
+            "citations": results,
+            "provider": response.provider,
+            "model_name": response.model_name,
+            "error_code": response.error_code,
+        }

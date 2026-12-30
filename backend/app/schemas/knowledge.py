@@ -12,6 +12,12 @@ class KnowledgeSearchRequest(BaseModel):
     top_k: int = Field(default=8, ge=1, le=20)
 
 
+class KnowledgeAskRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=500)
+    top_k: int = Field(default=5, ge=1, le=20)
+    model_config_id: int | None = Field(default=None, ge=1)
+
+
 class KnowledgeDocumentOut(BaseModel):
     doc_id: str
     title: str | None = None
