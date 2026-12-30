@@ -138,12 +138,17 @@ docker compose -f docker/compose/docker-compose.yml \
   --profile app --profile observability up -d
 ```
 
-- Prometheus：http://127.0.0.1:9090 ，抓取 `api:8000/metrics`
+- Prometheus：http://127.0.0.1:9090 ，抓取 `api:8000/metrics`（Bearer `METRICS_TOKEN`，
+  由 overlay 启动脚本写入容器内 `/tmp/metrics_token`；未配置时 compose 配置阶段失败）
 - Grafana：http://127.0.0.1:3000 ，账号 `admin`，密码由
   `GRAFANA_ADMIN_PASSWORD` 控制（默认仅用于本地，生产必须覆盖）
 - 看板：`EdgePilot Overview`（请求速率、p95、审计写入、总请求数）
 
-只在需要时启动；不启动时 api 的 `/metrics` 仍可访问。
+只在需要时启动。`/metrics` 始终要求 `Authorization: Bearer $METRICS_TOKEN`
+（未配置 token 或 `METRICS_ENABLED=false` 时返回 404，不裸奔）：
+```bash
+curl -H "Authorization: Bearer $METRICS_TOKEN" http://127.0.0.1:8000/metrics
+```
 
 ## 7. 数据保留清理
 

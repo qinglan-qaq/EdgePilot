@@ -89,7 +89,9 @@ cp -n docker/compose/.env.example docker/compose/.env
 | `POSTGRES_PASSWORD` | 数据库口令 |
 | `JWT_SECRET` | 登录 JWT 签名密钥 |
 | `SECRET_ENCRYPTION_KEY` | Fernet 密钥，用于解密 `api_key_enc`；丢失则已有模型密钥不可用 |
-| `GRAFANA_ADMIN_PASSWORD` | 仅观测 profile |
+| `GRAFANA_ADMIN_PASSWORD` | 仅观测 profile；必填 |
+| `METRICS_TOKEN` | `/metrics` 与 Prometheus 抓取使用的 Bearer 令牌；必填，生产替换 |
+| `VISION_SERVICE_TOKEN` | 后端与 vision-service 共享令牌；必填，生产替换 |
 | `LLM_MODE` | 离线默认 `mock`，不要填真实密钥到仓库 |
 
 `LLM_FIXTURE_DIR` 已在 compose 中固定为 `demo/fixtures/llm`，离线包已带夹具。
@@ -225,7 +227,7 @@ Git Bash 下如果路径被 MSYS 改写，命令前加 `MSYS_NO_PATHCONV=1`。
 - [ ] `sha256sum -c SHA256SUMS` 全部 OK
 - [ ] `docker load` 成功，镜像 tag 与 `manifest.json` 一致
 - [ ] `alembic current` 到达 `0006_vision`
-- [ ] `/health` 返回 200，`/metrics` 返回 Prometheus 文本
+- [ ] `/health` 返回 200；未带令牌访问 `/metrics` 返回 401，带 `Authorization: Bearer $METRICS_TOKEN` 返回 Prometheus 文本
 - [ ] 前端能登录，Dashboard 有计数
 - [ ] 触发一次工作流运行，Trace Detail 可见 span 树
 - [ ] 观测 profile 下 Prometheus target UP，Grafana 看板有数据

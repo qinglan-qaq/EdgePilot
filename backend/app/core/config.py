@@ -67,6 +67,8 @@ class Settings(BaseSettings):
     storage_dir: str = "./var"
     snapshot_ttl_days: int = 90
     metrics_enabled: bool = True
+    # /metrics 的 Bearer 令牌；为空时端点 fail-closed（404），不裸奔暴露指标。
+    metrics_token: str = ""
 
     # ---------------------------------------------------------------- OmniHarness
     # 默认关闭：关闭时 /harness/* 统一 404，不构造任何控制面 HTTP 客户端。

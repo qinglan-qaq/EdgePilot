@@ -1,9 +1,11 @@
 import asyncio
+import hmac
 import logging
 import time
 from contextlib import asynccontextmanager
+from typing import Annotated
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Header, HTTPException, Request, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
@@ -172,7 +174,21 @@ def create_app() -> FastAPI:
         return {"status": "ok", "env": settings.env}
 
     @app.get("/metrics")
-    async def metrics() -> Response:
+    async def metrics(
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> Response:
+        if not settings.metrics_enabled or not settings.metrics_token:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        scheme, _, provided = (authorization or "").partition(" ")
+        expected = settings.metrics_token
+        if scheme.lower() != "bearer" or not hmac.compare_digest(
+            provided.encode("utf-8"), expected.encode("utf-8")
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="metrics token required",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
         body, content_type = render()
         return Response(content=body, media_type=content_type)
 

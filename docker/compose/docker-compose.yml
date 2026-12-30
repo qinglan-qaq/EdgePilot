@@ -85,6 +85,8 @@ services:
       VISION_ENABLED: "true"
       VISION_SERVICE_URL: http://vision:8001
       VISION_SERVICE_TOKEN: ${VISION_SERVICE_TOKEN:?VISION_SERVICE_TOKEN must be set (no default)}
+      METRICS_ENABLED: ${METRICS_ENABLED:-true}
+      METRICS_TOKEN: ${METRICS_TOKEN:?METRICS_TOKEN must be set (no default)}
       VISION_STORAGE_DIR: /data/vision
       VISION_TRIGGER_ENABLED: "true"
     # 演示夹具由 scripts/seed_workflow_demo.py 按真实事件生成；镜像不打包

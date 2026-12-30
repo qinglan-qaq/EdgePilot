@@ -9,5 +9,9 @@ global:
 scrape_configs:
   - job_name: edgepilot-api
     metrics_path: /metrics
+    # METRICS_TOKEN 由 compose 启动脚本写入 /tmp/metrics_token，避免明文进配置。
+    authorization:
+      type: Bearer
+      credentials_file: /tmp/metrics_token
     static_configs:
       - targets: ["api:8000"]
