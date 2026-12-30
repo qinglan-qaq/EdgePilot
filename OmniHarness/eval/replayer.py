@@ -73,6 +73,16 @@ class ReplayMode(str, Enum):
     SANDBOX_LIVE = "SANDBOX_LIVE"
 
 
+# Explicit supported (mode, llm_mode) matrix.  Mock replay can reuse recorded
+# LLM responses or drive a live LLM against recorded tool outputs; live replay
+# supports both as well.  Any future mode must declare its supported LLM modes
+# here and unknown combinations fail typed instead of running silently.
+_SUPPORTED_LLM_MODES: dict[ReplayMode, frozenset[str]] = {
+    ReplayMode.DETERMINISTIC_MOCK: frozenset({"recorded", "live"}),
+    ReplayMode.SANDBOX_LIVE: frozenset({"recorded", "live"}),
+}
+
+
 class ReplayResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -96,12 +106,103 @@ class _TraceManifest(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     trace_id: str
-    run_id: str | None = None
+    run_id: str
     workspace_id: str
     initial_commit: str
     final_commit: str | None = None
     final_tree_hash: str | None = None
-    status: str = "COMPLETED"
+    status: str
+    omni_version: str
+    dropped_spans: int = Field(default=0, ge=0)
+    spans_sha256: str | None = None
+
+
+_SUPPORTED_OMNI_VERSIONS = frozenset({"0.1.0"})
+
+
+def _validate_manifest_integrity(
+    manifest: _TraceManifest, trace_id: str
+) -> None:
+    if manifest.omni_version not in _SUPPORTED_OMNI_VERSIONS:
+        raise HarnessError(
+            "replay_manifest_unsupported_version",
+            f"trace {trace_id} omni_version "
+            f"{manifest.omni_version!r} is not supported",
+            detail={
+                "omni_version": manifest.omni_version,
+                "supported": sorted(_SUPPORTED_OMNI_VERSIONS),
+            },
+        )
+    if manifest.dropped_spans > 0:
+        raise HarnessError(
+            "replay_trace_incomplete",
+            f"trace {trace_id} dropped {manifest.dropped_spans} span(s)",
+            detail={
+                "trace_id": trace_id,
+                "dropped_spans": manifest.dropped_spans,
+            },
+        )
+
+
+def _verify_spans_hash(
+    directory: Path, manifest: _TraceManifest, spans_bytes: bytes
+) -> None:
+    if manifest.spans_sha256 is None:
+        return
+    actual = hashlib.sha256(spans_bytes).hexdigest()
+    if actual != manifest.spans_sha256.lower():
+        raise HarnessError(
+            "replay_trace_integrity",
+            f"trace {manifest.trace_id} spans.jsonl hash mismatch",
+            detail={
+                "trace_id": manifest.trace_id,
+                "expected": manifest.spans_sha256,
+                "actual": actual,
+            },
+        )
+
+
+def _validate_commit_graph(
+    manifest: _TraceManifest, git: Callable[..., Any]
+) -> None:
+    """Require initial_commit to exist and final_commit to descend from it."""
+    initial = manifest.initial_commit
+    probe = git(
+        "rev-parse", "--verify", "--quiet", f"{initial}^{{commit}}",
+        check=False,
+    )
+    if getattr(probe, "returncode", 1) != 0:
+        raise HarnessError(
+            "replay_worktree_failed",
+            f"initial_commit {initial} does not exist",
+            detail={"initial_commit": initial},
+        )
+    if manifest.final_commit is None:
+        return
+    final = manifest.final_commit
+    probe = git(
+        "rev-parse", "--verify", "--quiet", f"{final}^{{commit}}",
+        check=False,
+    )
+    if getattr(probe, "returncode", 1) != 0:
+        raise HarnessError(
+            "replay_worktree_failed",
+            f"final_commit {final} does not exist",
+            detail={"final_commit": final},
+        )
+    ancestry = git(
+        "merge-base", "--is-ancestor", initial, final, check=False
+    )
+    if getattr(ancestry, "returncode", 1) != 0:
+        raise HarnessError(
+            "replay_worktree_failed",
+            f"final_commit {final} is not a descendant of "
+            f"initial_commit {initial}",
+            detail={
+                "initial_commit": initial,
+                "final_commit": final,
+            },
+        )
 
 
 def _canonical_args(args: Any) -> str:
@@ -235,14 +336,18 @@ def _load_trace(
             "replay_manifest_invalid",
             f"manifest trace_id {manifest.trace_id!r} != {trace_id!r}",
         )
+    _validate_manifest_integrity(manifest, trace_id)
 
+    spans_path = directory / "spans.jsonl"
     try:
-        text = (directory / "spans.jsonl").read_text(encoding="utf-8")
+        spans_bytes = spans_path.read_bytes()
     except FileNotFoundError as exc:
         raise HarnessError(
             "replay_spans_missing",
             f"trace {trace_id} has no spans.jsonl",
         ) from exc
+    _verify_spans_hash(directory, manifest, spans_bytes)
+    text = spans_bytes.decode("utf-8")
     spans: list[SpanRecord] = []
     for line_number, line in enumerate(text.splitlines(), start=1):
         if not line.strip():
@@ -758,6 +863,7 @@ class TrajectoryReplayer:
         worktree_root: Path | None = None,
         live_tool_registry_factory: Callable[[Path], Any] | None = None,
         mock_snapshotter_factory: Callable[[str], Any] | None = None,
+        commit_validator: Callable[[_TraceManifest], Any] | None = None,
     ) -> None:
         self.trace_root = Path(trace_root).resolve()
         self.runtime_factory = runtime_factory
@@ -778,6 +884,9 @@ class TrajectoryReplayer:
         # exists only so a caller can declare (and be refused for) a mock
         # workspace that would mutate real state.
         self.mock_snapshotter_factory = mock_snapshotter_factory
+        # Optional Git validation seam for callers that have a repository even
+        # in mock replay; SANDBOX_LIVE always validates against its snapshotter.
+        self.commit_validator = commit_validator
         self._live_locks: dict[str, asyncio.Lock] = {}
 
     async def replay(
@@ -801,9 +910,23 @@ class TrajectoryReplayer:
                 "replay_llm_mode_invalid",
                 f"unknown llm_mode: {llm_mode!r}",
             )
+        supported_llm_modes = _SUPPORTED_LLM_MODES.get(mode, frozenset())
+        if llm_mode not in supported_llm_modes:
+            raise HarnessError(
+                "replay_llm_mode_unsupported",
+                f"llm_mode {llm_mode!r} is not supported for mode "
+                f"{mode.value}",
+                detail={
+                    "mode": mode.value,
+                    "llm_mode": llm_mode,
+                    "supported": sorted(supported_llm_modes),
+                },
+            )
 
         started = time.monotonic()
         manifest, spans = _load_trace(self.trace_root, trace_id)
+        if self.commit_validator is not None:
+            await _invoke(self.commit_validator, manifest)
         if mode == ReplayMode.SANDBOX_LIVE:
             lock = self._live_locks.setdefault(trace_id, asyncio.Lock())
             async with lock:
@@ -1222,6 +1345,7 @@ class TrajectoryReplayer:
                     "replay_worktree_failed",
                     "snapshotter has no git() seam",
                 )
+            _validate_commit_graph(manifest, git)
 
             target, temp_root, allowed_root = self._live_target(
                 trace_id, snapshotter

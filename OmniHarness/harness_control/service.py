@@ -9,6 +9,7 @@ the handle so status stays queryable after the task settles.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
@@ -455,15 +456,32 @@ class HarnessControlService:
             )
 
         spans: list[SpanRecord] = []
+        spans_bytes: bytes | None = None
         if spans_path.is_file():
             try:
-                text = spans_path.read_text(encoding="utf-8")
-            except OSError as exc:
+                spans_bytes = spans_path.read_bytes()
+                text = spans_bytes.decode("utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
                 raise HarnessError(
                     "trace_corrupt",
                     f"trace {trace_id} spans.jsonl is unreadable",
                     detail={"trace_id": trace_id},
                 ) from exc
+            expected_hash = manifest.get("spans_sha256")
+            if expected_hash is not None:
+                actual_hash = hashlib.sha256(spans_bytes).hexdigest()
+                if not isinstance(expected_hash, str) or (
+                    actual_hash != expected_hash.lower()
+                ):
+                    raise HarnessError(
+                        "trace_corrupt",
+                        f"trace {trace_id} spans.jsonl hash mismatch",
+                        detail={
+                            "trace_id": trace_id,
+                            "expected": expected_hash,
+                            "actual": actual_hash,
+                        },
+                    )
             for line_number, line in enumerate(text.splitlines(), 1):
                 if not line.strip():
                     continue
