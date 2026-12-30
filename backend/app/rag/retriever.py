@@ -145,6 +145,7 @@ class RetrievalOutcome:
             "reranker_model": self.reranker_model,
             "vector_search_unavailable": self.vector_search_unavailable,
             "rerank_unavailable": self.rerank_unavailable,
+            "retrieved_documents": self.retrieved_documents,
         }
 
 

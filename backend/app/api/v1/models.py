@@ -1,6 +1,6 @@
 """模型配置 CRUD 路由：登录即可读，只有 admin 可写。"""
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, require_role
@@ -13,6 +13,11 @@ from app.schemas.model import ModelCreate, ModelOut, ModelUpdate
 from app.services.model_service import ModelService
 
 router = APIRouter(prefix="/models", tags=["models"])
+
+
+def _client_meta(request: Request) -> tuple[str | None, str | None]:
+    ip = request.client.host if request.client else None
+    return ip, request.headers.get("user-agent")
 
 
 @router.get("")
@@ -34,10 +39,18 @@ async def list_models(
 @router.post("")
 async def create_model(
     payload: ModelCreate,
-    _: User = Depends(require_role("admin")),
+    request: Request,
+    admin: User = Depends(require_role("admin")),
     session: AsyncSession = Depends(get_db),
 ) -> dict:
-    row = await ModelService(session).create(get_tenant_id(), **payload.model_dump())
+    ip, user_agent = _client_meta(request)
+    row = await ModelService(session).create(
+        get_tenant_id(),
+        **payload.model_dump(),
+        user=admin,
+        ip=ip,
+        user_agent=user_agent,
+    )
     return ok(ModelOut.model_validate(row).model_dump())
 
 
@@ -55,11 +68,17 @@ async def get_model(
 async def update_model(
     model_id: int,
     payload: ModelUpdate,
-    _: User = Depends(require_role("admin")),
+    request: Request,
+    admin: User = Depends(require_role("admin")),
     session: AsyncSession = Depends(get_db),
 ) -> dict:
+    ip, user_agent = _client_meta(request)
     row = await ModelService(session).update(
-        model_id, **payload.model_dump(exclude_unset=True)
+        model_id,
+        **payload.model_dump(exclude_unset=True),
+        user=admin,
+        ip=ip,
+        user_agent=user_agent,
     )
     return ok(ModelOut.model_validate(row).model_dump())
 
@@ -67,17 +86,27 @@ async def update_model(
 @router.delete("/{model_id}")
 async def delete_model(
     model_id: int,
-    _: User = Depends(require_role("admin")),
+    request: Request,
+    admin: User = Depends(require_role("admin")),
     session: AsyncSession = Depends(get_db),
 ) -> dict:
-    await ModelService(session).delete(model_id)
+    ip, user_agent = _client_meta(request)
+    await ModelService(session).delete(
+        model_id, user=admin, ip=ip, user_agent=user_agent
+    )
     return ok(None)
 
 
 @router.post("/{model_id}/test")
 async def test_model_connection(
     model_id: int,
-    _: User = Depends(require_role("admin")),
+    request: Request,
+    admin: User = Depends(require_role("admin")),
     session: AsyncSession = Depends(get_db),
 ) -> dict:
-    return ok(await ModelService(session).test_connection(model_id))
+    ip, user_agent = _client_meta(request)
+    return ok(
+        await ModelService(session).test_connection(
+            model_id, user=admin, ip=ip, user_agent=user_agent
+        )
+    )

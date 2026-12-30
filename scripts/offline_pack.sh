@@ -4,6 +4,8 @@
 # 从仓库根目录运行：
 #   bash scripts/offline_pack.sh                 # 构建 api 镜像 + 前端，打包核心镜像
 #   bash scripts/offline_pack.sh --observability # 额外带上 Prometheus/Grafana 镜像与配置
+#   bash scripts/offline_pack.sh --vision        # 附加视觉镜像与 yolo11n.pt 权重（可选附加包）
+#   bash scripts/offline_pack.sh --vision --vision-weights /path/yolo11n.pt
 #   bash scripts/offline_pack.sh --dry-run       # 只打印将要执行的步骤，不构建不打包
 #   bash scripts/offline_pack.sh --load dist/offline/images.tar  # 在目标机导入镜像
 #
@@ -12,6 +14,7 @@
 #   web-dist.tar.gz     前端构建产物（web/dist）
 #   docker/             compose 与可观测配置副本（保持相对挂载路径）
 #   backend/demo/fixtures/llm/  compose 只读挂载的演示夹具
+#   vision-service/weights/yolo11n.pt  仅 --vision 时附带的视觉权重
 #   LOAD.md             离线导入与启动说明
 #   manifest.json       git commit、时间、镜像 tag、文件大小
 #   SHA256SUMS          全部产物校验和
@@ -21,6 +24,8 @@ set -euo pipefail
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="$REPO_ROOT/dist/offline"
 API_IMAGE="edgepilot-api:local"
+VISION_IMAGE="edgepilot-vision:local"
+VISION_WEIGHTS="$REPO_ROOT/vision-service/weights/yolo11n.pt"
 
 CORE_IMAGES=(
   "$API_IMAGE"
@@ -36,6 +41,7 @@ OBS_IMAGES=(
 
 MODE="pack"
 WITH_OBS=0
+WITH_VISION=0
 DRY_RUN=0
 LOAD_TAR=""
 
@@ -45,6 +51,10 @@ usage() {
 
 选项：
   --observability     额外打包 Prometheus/Grafana 镜像与观测配置
+  --vision            附加视觉推理镜像与 yolo11n.pt 权重（默认权重路径
+                      vision-service/weights/yolo11n.pt）
+  --vision-weights <file>
+                      指定要随 --vision 打包的 yolo11n.pt 权重文件
   --dry-run           只做前置检查并打印计划，不构建、不 save
   --load <tar>        只执行 docker load -i <tar> 并打印后续 compose 步骤
   --output <dir>      输出目录（默认 dist/offline）
@@ -53,12 +63,51 @@ usage() {
 说明：
   - 默认构建 edgepilot-api:local 并执行 web 下的 npm run build；
   - 有 web/node_modules 时复用，否则执行 npm ci；
+  - 视觉能力作为可选附加包：加 --vision 才构建并打包 edgepilot-vision:local
+    与权重，默认核心包保持轻量；
   - 失败一律非零退出并给出明确原因。
 EOF
 }
 
 log() { printf '[offline_pack] %s\n' "$*"; }
 fail() { printf '[offline_pack] ERROR: %s\n' "$*" >&2; exit 1; }
+
+# 只打包运行所需配置的显式白名单；禁止递归复制整个 docker/，
+# 避免把本地 docker/compose/.env、密钥或临时文件带入离线包。
+DOCKER_WHITELIST=(
+  "docker/api.Dockerfile"
+  "docker/worker.Dockerfile"
+  "docker/vision.Dockerfile"
+  "docker/compose/docker-compose.yml"
+  "docker/compose/docker-compose.observability.yml"
+  "docker/compose/.env.example"
+  "docker/postgres/init/01-create-test-db.sql"
+  "docker/mosquitto/mosquitto.conf"
+  "docker/mosquitto/entrypoint.sh"
+  "docker/observability/prometheus.yml"
+  "docker/observability/grafana/dashboards/edgepilot-overview.json"
+  "docker/observability/grafana/provisioning/dashboards/dashboards.yml"
+  "docker/observability/grafana/provisioning/datasources/prometheus.yml"
+)
+
+copy_whitelisted() {
+  local rel="$1"
+  case "$rel" in
+    *.env|*/.env|*/secrets/*|*.pem|*.key|*/.git/*)
+      fail "离线包白名单拒绝敏感路径：$rel" ;;
+  esac
+  local src="$REPO_ROOT/$rel"
+  [[ -f "$src" ]] || fail "缺少离线包白名单文件：$rel"
+  mkdir -p "$OUT_DIR/$(dirname -- "$rel")"
+  cp -p "$src" "$OUT_DIR/$rel"
+}
+
+copy_docker_whitelist() {
+  local rel
+  for rel in "${DOCKER_WHITELIST[@]}"; do
+    copy_whitelisted "$rel"
+  done
+}
 
 print_load_steps() {
   local bundle_dir="$1"
@@ -79,8 +128,15 @@ print_load_steps() {
      docker compose -f docker/compose/docker-compose.yml \\
        -f docker/compose/docker-compose.observability.yml \\
        --profile app --profile observability up -d
-  7. 前端静态产物：tar -xzf web-dist.tar.gz
-  8. 数据保留（先 dry-run，再决定是否 execute）：
+  7. 视觉识别（仅当 manifest.json 的 vision_addon 为 true 时）：
+     docker compose -f docker/compose/docker-compose.yml \\
+       --profile app --profile vision up -d
+     docker compose -f docker/compose/docker-compose.yml --profile vision cp \\
+       vision-service/weights/yolo11n.pt vision:/app/weights/yolo11n.pt
+     curl -X POST -H "X-Vision-Token: \${VISION_SERVICE_TOKEN}" \\
+       http://127.0.0.1:8001/v1/models/reload
+  8. 前端静态产物：tar -xzf web-dist.tar.gz
+  9. 数据保留（先 dry-run，再决定是否 execute）：
      docker compose -f docker/compose/docker-compose.yml --profile app exec api \\
        python /app/scripts/retention.py --dry-run
 EOF
@@ -89,6 +145,10 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --observability) WITH_OBS=1; shift ;;
+    --vision) WITH_VISION=1; shift ;;
+    --vision-weights)
+      [[ $# -ge 2 ]] || fail "--vision-weights 需要一个权重文件参数"
+      VISION_WEIGHTS="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     --output)
       [[ $# -ge 2 ]] || fail "--output 需要一个目录参数"
@@ -132,12 +192,27 @@ command -v tar >/dev/null 2>&1 || fail "未找到 tar"
 [[ -f "$REPO_ROOT/docker/compose/docker-compose.yml" ]] || fail "缺少 docker/compose/docker-compose.yml"
 [[ -f "$REPO_ROOT/web/package.json" ]] || fail "缺少 web/package.json"
 [[ -f "$REPO_ROOT/scripts/retention.py" ]] || fail "缺少 scripts/retention.py"
-[[ -f "$REPO_ROOT/backend/demo/fixtures/llm/demo_report.json" ]] \
+[[ -d "$REPO_ROOT/backend/demo/fixtures/llm" ]] \
   || fail "缺少 backend/demo/fixtures/llm（compose 只读挂载所需）"
+# demo_report.json 由 seed_workflow_demo.py 按真实库事件生成且不入库；
+# dry-run 在干净 checkout 中允许缺失并告警，正式打包仍强制要求。
+if [[ "$DRY_RUN" -ne 1 && ! -f "$REPO_ROOT/backend/demo/fixtures/llm/demo_report.json" ]]; then
+  fail "缺少 backend/demo/fixtures/llm/demo_report.json（先运行 backend/scripts/seed_workflow_demo.py）"
+fi
+
+if [[ "$WITH_VISION" -eq 1 ]]; then
+  [[ -f "$REPO_ROOT/docker/vision.Dockerfile" ]] || fail "缺少 docker/vision.Dockerfile"
+  if [[ "$DRY_RUN" -ne 1 && ! -s "$VISION_WEIGHTS" ]]; then
+    fail "缺少视觉权重：$VISION_WEIGHTS（在 vision-service 执行 python scripts/fetch_model.py，或用 --vision-weights 指定）"
+  fi
+fi
 
 IMAGES=("${CORE_IMAGES[@]}")
 if [[ "$WITH_OBS" -eq 1 ]]; then
   IMAGES+=("${OBS_IMAGES[@]}")
+fi
+if [[ "$WITH_VISION" -eq 1 ]]; then
+  IMAGES+=("$VISION_IMAGE")
 fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -148,6 +223,17 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   log "web_build=web (node_modules: $([[ -d "$REPO_ROOT/web/node_modules" ]] && echo present || echo absent -> npm ci))"
   log "images=${IMAGES[*]}"
   log "observability=$WITH_OBS"
+  log "vision_addon=$WITH_VISION"
+  if [[ "$WITH_VISION" -eq 1 ]]; then
+    log "vision_image=$VISION_IMAGE"
+    weights_state="absent（正式打包前需准备）"
+    [[ -s "$VISION_WEIGHTS" ]] && weights_state="present"
+    log "vision_weights=$VISION_WEIGHTS ($weights_state)"
+  fi
+  if [[ ! -f "$REPO_ROOT/backend/demo/fixtures/llm/demo_report.json" ]]; then
+    log "warning: 未生成 backend/demo/fixtures/llm/demo_report.json；正式打包前需运行 backend/scripts/seed_workflow_demo.py"
+  fi
+  log "docker_whitelist=${DOCKER_WHITELIST[*]}"
   log "dry-run 前置检查通过"
   exit 0
 fi
@@ -156,6 +242,12 @@ fi
 log "构建 $API_IMAGE（docker build -f docker/api.Dockerfile .）"
 docker build -f "$REPO_ROOT/docker/api.Dockerfile" -t "$API_IMAGE" "$REPO_ROOT" \
   || fail "docker build 失败"
+
+if [[ "$WITH_VISION" -eq 1 ]]; then
+  log "构建 $VISION_IMAGE（docker build -f docker/vision.Dockerfile .）"
+  docker build -f "$REPO_ROOT/docker/vision.Dockerfile" -t "$VISION_IMAGE" "$REPO_ROOT" \
+    || fail "vision docker build 失败"
+fi
 
 log "构建前端（web）"
 if [[ -d "$REPO_ROOT/web/node_modules" ]]; then
@@ -174,10 +266,15 @@ mkdir -p "$OUT_DIR"
 # compose 里的挂载是相对 docker/compose/ 的 ../postgres、../mosquitto，
 # 以及相对仓库根的 backend/demo/fixtures/llm；离线包按同样层级复制，
 # 否则导入镜像后一启动就会因为宿主路径不存在而挂空目录。
-log "复制 compose 与可观测配置 -> docker/"
-cp -R "$REPO_ROOT/docker" "$OUT_DIR/docker"
+# docker/ 采用白名单复制，明确排除 .env、本地密钥与临时文件。
+log "按白名单复制 compose 与可观测配置 -> docker/（排除 .env 与本地密钥）"
+copy_docker_whitelist
 mkdir -p "$OUT_DIR/backend/demo/fixtures"
 cp -R "$REPO_ROOT/backend/demo/fixtures/llm" "$OUT_DIR/backend/demo/fixtures/"
+if [[ "$WITH_VISION" -eq 1 ]]; then
+  mkdir -p "$OUT_DIR/vision-service/weights"
+  cp -p "$VISION_WEIGHTS" "$OUT_DIR/vision-service/weights/yolo11n.pt"
+fi
 
 for image in "${IMAGES[@]}"; do
   if ! docker image inspect "$image" >/dev/null 2>&1; then
@@ -198,6 +295,7 @@ cat > "$OUT_DIR/LOAD.md" <<'EOF'
 本目录由 `scripts/offline_pack.sh` 生成，目录结构刻意保留仓库层级
 （`docker/compose/` + `docker/observability/` + `backend/demo/fixtures/llm/`），
 因为 compose 内的挂载路径是相对于这些位置的。所有文件均已写入 `SHA256SUMS`。
+`docker/` 仅包含脚本白名单内的运行配置与 `.env.example`，不包含任何本地 `.env`。
 
 ## 1. 校验并导入镜像
 
@@ -263,6 +361,27 @@ docker compose -f docker/compose/docker-compose.yml --profile app exec api \
 ```
 EOF
 
+if [[ "$WITH_VISION" -eq 1 ]]; then
+  cat >> "$OUT_DIR/LOAD.md" <<'EOF'
+
+## 8. 视觉识别附加组件（本包含 `edgepilot-vision:local` 与权重）
+
+镜像已随 `images.tar` 导入，权重位于 `vision-service/weights/yolo11n.pt`。
+权重不打进镜像；启动 vision 容器后按 **copy → reload → verify** 顺序操作：
+
+```bash
+docker compose -f docker/compose/docker-compose.yml --profile app --profile vision up -d
+docker compose -f docker/compose/docker-compose.yml --profile vision cp \
+  vision-service/weights/yolo11n.pt vision:/app/weights/yolo11n.pt
+curl -X POST -H "X-Vision-Token: $VISION_SERVICE_TOKEN" \
+  http://127.0.0.1:8001/v1/models/reload
+curl -fsS http://127.0.0.1:8001/health   # 期望 status=ok、model.load_status=ready
+```
+
+`manifest.json` 的 `vision_addon=true` 表示本包已包含视觉镜像与权重。
+EOF
+fi
+
 # ---------------------------------------------------------------- 校验和与 manifest
 file_size() {
   if stat -c%s "$1" >/dev/null 2>&1; then
@@ -290,6 +409,11 @@ MANIFEST_FILES=(
   MANIFEST_FILES+=(
     "docker/compose/docker-compose.observability.yml|$OUT_DIR/docker/compose/docker-compose.observability.yml"
   )
+if [[ "$WITH_VISION" -eq 1 ]]; then
+  MANIFEST_FILES+=(
+    "vision-service/weights/yolo11n.pt|$OUT_DIR/vision-service/weights/yolo11n.pt"
+  )
+fi
 
 GIT_COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
 if [[ -n "$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null || true)" ]]; then
@@ -305,6 +429,7 @@ CREATED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   printf '  "git_commit": "%s",\n' "$GIT_COMMIT"
   printf '  "git_dirty": %s,\n' "$GIT_DIRTY"
   printf '  "observability_images": %s,\n' "$([[ "$WITH_OBS" -eq 1 ]] && echo true || echo false)"
+  printf '  "vision_addon": %s,\n' "$([[ "$WITH_VISION" -eq 1 ]] && echo true || echo false)"
   printf '  "images": ['
   for i in "${!IMAGES[@]}"; do
     [[ "$i" -gt 0 ]] && printf ', '

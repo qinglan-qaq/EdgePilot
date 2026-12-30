@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, require_role
@@ -16,6 +16,7 @@ from app.db import get_db
 from app.models.user import User
 from app.schemas.common import ok
 from app.schemas.knowledge import (
+    KnowledgeAskRequest,
     KnowledgeDeleteOut,
     KnowledgeDocumentOut,
     KnowledgeSearchRequest,
@@ -124,3 +125,23 @@ async def search_knowledge(
         top_k=payload.top_k,
     )
     return ok(outcome.to_dict())
+
+
+@router.post("/ask")
+async def ask_knowledge(
+    payload: KnowledgeAskRequest,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db),
+) -> dict:
+    result = await KnowledgeService(session).ask(
+        tenant_id=user.tenant_id,
+        query=payload.query,
+        top_k=payload.top_k,
+        model_config_id=payload.model_config_id,
+    )
+    if result.get("error_code"):
+        raise HTTPException(
+            status_code=502,
+            detail={"code": result["error_code"], "message": "knowledge_ask_failed"},
+        )
+    return ok(result)

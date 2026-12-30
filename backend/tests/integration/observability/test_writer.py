@@ -1,5 +1,6 @@
 import uuid
 from contextlib import contextmanager
+from datetime import datetime, timezone
 
 import pytest
 from sqlalchemy import text
@@ -75,3 +76,82 @@ async def test_tool_call_rows_are_one_to_many_per_span(session, session_factory)
 
     count = await session.scalar(text("SELECT count(*) FROM tool_calls WHERE tool_id='q'"))
     assert count == 2
+
+
+@pytest.mark.asyncio
+async def test_trace_persists_capture_mode(session, session_factory):
+    from app.observability.tracer import Tracer
+
+    writer = BatchWriter(session_factory)
+    collector = EventCollector(maxsize=100, batch_size=100, flush_ms=100, writer=writer)
+    tracer = Tracer(enabled=True, sample_rate=1.0, collector=collector,
+                    capture_mode="FULL")
+
+    with tenant():
+        async with tracer.start_trace("demo", input={"api_key": "sk-raw-value"}):
+            pass
+        records = collector.pending()
+        await writer.write(records)
+
+    assert {record["capture_mode"] for record in records} == {"FULL"}
+    row = (await session.execute(
+        text("SELECT capture_mode, input FROM traces WHERE trace_id=:t"),
+        {"t": tracer_trace_id(records)})).one()
+    assert row.capture_mode == "FULL"
+    assert row.input == {"api_key": "sk-raw-value"}
+
+
+def tracer_trace_id(records):
+    return next(r["trace_id"] for r in records if r["kind"] == "trace.start")
+
+
+@pytest.mark.asyncio
+async def test_trace_close_before_start_does_not_stay_running(
+    session, session_factory
+):
+    writer = BatchWriter(session_factory)
+    trace_id = uuid.uuid4().hex
+    root_id = uuid.uuid4().hex[:16]
+    started = datetime.now(timezone.utc)
+    close_record = {
+        "kind": "trace.close",
+        "tenant_id": TENANT,
+        "trace_id": trace_id,
+        "root_span_id": root_id,
+        "name": "out-of-order",
+        "source": "test",
+        "status": "succeeded",
+        "output": {"ok": True},
+        "start_time": started,
+        "duration_ms": 42.0,
+        "capture_mode": "REDACTED",
+    }
+    start_record = {
+        "kind": "trace.start",
+        "tenant_id": TENANT,
+        "trace_id": trace_id,
+        "root_span_id": root_id,
+        "name": "out-of-order",
+        "source": "test",
+        "status": "running",
+        "input": {"q": "hi"},
+        "start_time": started,
+        "capture_mode": "REDACTED",
+    }
+
+    await writer.write([close_record])
+    await writer.write([start_record])
+
+    row = (await session.execute(
+        text(
+            "SELECT status, end_time, duration_ms, output, input, capture_mode"
+            " FROM traces WHERE trace_id=:t"
+        ),
+        {"t": trace_id},
+    )).one()
+    assert row.status == "succeeded"
+    assert row.end_time is not None
+    assert row.duration_ms == 42.0
+    assert row.output == {"ok": True}
+    assert row.input == {"q": "hi"}
+    assert row.capture_mode == "REDACTED"

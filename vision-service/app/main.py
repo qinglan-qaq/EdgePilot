@@ -63,6 +63,7 @@ def create_app(
     manager: JobManager | None = None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
+    settings.validate_auth_settings()
     registry = registry or ModelRegistry(settings)
     engine = engine or YoloEngine(registry, settings)
     manager = manager or JobManager(settings, engine)
@@ -107,12 +108,20 @@ def create_app(
         writable = settings.storage_writable()
         model = registry.info()
         status = "ok" if writable and model["load_status"] == "ready" else "degraded"
+        # 未认证探活只返回必要状态，不暴露目录、权重路径/哈希、类别或错误细节。
         return {
             "status": status,
             "service": settings.service_name,
             "version": __version__,
-            "storage": {"writable": writable, "jobs_dir": str(settings.jobs_dir)},
-            "model": model,
+            "storage": {"writable": writable},
+            "model": {
+                "status": model["status"],
+                "load_status": model["load_status"],
+                "model_name": model["model_name"],
+                "model_version": model["model_version"],
+                "device": model["device"],
+                "license": model["license"],
+            },
             "queue": manager.queue_stats(),
         }
 
@@ -180,7 +189,7 @@ def create_app(
             )
         try:
             artifact = _manager(request).result(task_uid)
-        except FileNotFoundError as exc:
+        except FileNotFoundError:
             return JSONResponse(
                 status_code=410,
                 content={"detail": "结果文件已丢失", "code": "result_missing"},

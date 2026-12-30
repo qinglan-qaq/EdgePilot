@@ -20,6 +20,7 @@ import asyncio
 import inspect
 import json
 import logging
+import uuid
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -147,6 +148,7 @@ class WorkflowEngine:
         sleep: Callable[[float], Any] | None = None,
         now: Callable[[], datetime] | None = None,
         stale_after_s: int | None = None,
+        max_stale_requeues: int | None = None,
         heartbeat_factory: Callable[[], Any] | None = None,
         heartbeat_interval_s: float | None = None,
     ) -> None:
@@ -162,6 +164,11 @@ class WorkflowEngine:
             stale_after_s
             if stale_after_s is not None
             else get_settings().workflow_stale_after_s
+        )
+        self.max_stale_requeues = (
+            max_stale_requeues
+            if max_stale_requeues is not None
+            else get_settings().workflow_stale_max_requeues
         )
         self.heartbeat_factory = heartbeat_factory
         self.heartbeat_interval_s = (
@@ -179,6 +186,9 @@ class WorkflowEngine:
         self.outgoing: dict[str, list[dict[str, Any]]] = {}
         self.incoming: dict[str, list[dict[str, Any]]] = {}
         self.trace: Any | None = None
+        # 本引擎实例通过 _mark_running 取得的租约 token；所有节点写回都要带上它。
+        self._lease_tokens: dict[int, str] = {}
+        self._span_ids: dict[int, str] = {}
 
     # ------------------------------------------------------------------ 入口
     async def run(
@@ -259,6 +269,14 @@ class WorkflowEngine:
         if run.status in RUN_TERMINAL_STATUSES:
             return EngineResult(
                 run_id=run.id, status=run.status, error=run.error
+            )
+
+        # 超过 stale 重投上限的运行不再推进；即使扫描端漏判，引擎也兜底收敛。
+        if run.stale_requeue_count > self.max_stale_requeues:
+            await self._load_graph(run)
+            await self._finish_failure(run, "stale_exceeded")
+            return EngineResult(
+                run_id=run.id, status="failed", error=run.error
             )
 
         await self._load_graph(run)
@@ -532,6 +550,9 @@ class WorkflowEngine:
             if result.status == "busy":
                 # 另一 worker 仍持有该节点租约：立刻让出，不失败 run、不推进后继。
                 return EngineResult(run_id=run.id, status="busy")
+            if result.status == "lease_lost":
+                # 节点写回时租约已易主：旧 worker 不得覆盖任何状态或推进后继。
+                return EngineResult(run_id=run.id, status="lease_lost")
             if result.status == "cancelled":
                 return EngineResult(run_id=run.id, status="cancelled")
             if result.status == "waiting_approval":
@@ -885,28 +906,6 @@ class WorkflowEngine:
         )
         approvers = node.get("approvers") if isinstance(node.get("approvers"), list) else []
 
-        # 关键节点 2：run 与 node 同时进入 waiting_approval，并固化审批元数据；
-        # 提交后 worker 可以释放，恢复时只依赖这些已落库字段。
-        row.status = "waiting_approval"
-        if row.started_at is None:
-            row.started_at = now
-        row.heartbeat_at = now
-        row.error = None
-        row.output = None
-        row.approval = {
-            "title": title,
-            "approvers": list(approvers),
-            "created_at": _iso(now),
-            "expires_at": _iso(expires_at),
-            "decision": None,
-            "by": None,
-            "at": None,
-            "comment": None,
-        }
-        run.status = "waiting_approval"
-        run.finished_at = None
-        await self.session.commit()
-
         span = self._start_span(node, row.attempt)
         _safe(self._remember_span, row, span)
         _safe(span.set_input, {"title": title, "approvers": list(approvers)})
@@ -923,11 +922,40 @@ class WorkflowEngine:
             "approval_requested",
             {"approvers": list(approvers), "expires_at": _iso(expires_at)},
         )
-        # 关键节点 3：审批 span 先以 waiting_approval 收尾并落库 span_id；
-        # 批准恢复时由 _close_approval_span 补一次成功关闭。
-        _safe(span.finish, "waiting_approval")
-        # span_id 必须随节点行落库：恢复执行时依赖它补关审批 span。
+
+        # 关键节点 2：run 与 node 同时进入 waiting_approval，并固化审批元数据；
+        # 节点写入必须匹配当前租约 token，旧 worker 不得覆盖已易主的节点。
+        approval = {
+            "title": title,
+            "approvers": list(approvers),
+            "created_at": _iso(now),
+            "expires_at": _iso(expires_at),
+            "decision": None,
+            "by": None,
+            "at": None,
+            "comment": None,
+        }
+        owned = await self._write_owned_node(
+            row,
+            status="waiting_approval",
+            heartbeat_at=now,
+            error=None,
+            output=None,
+            approval=approval,
+            started_at=case(
+                (WorkflowNodeRun.started_at.is_(None), now),
+                else_=WorkflowNodeRun.started_at,
+            ),
+        )
+        if not owned:
+            return _NodeResult("lease_lost")
+        run.status = "waiting_approval"
+        run.finished_at = None
         await self.session.commit()
+
+        # 关键节点 3：审批 span 先以 waiting_approval 收尾；span_id 已随节点行
+        # 落库，批准恢复时由 _close_approval_span 补一次成功关闭。
+        _safe(span.finish, "waiting_approval")
         return _NodeResult("waiting_approval")
 
     # ------------------------------------------------------------ harness task
@@ -1096,9 +1124,10 @@ class WorkflowEngine:
                     "failed", error=run.error or "run_terminal", error_code=run.status
                 )
             if index > 0:
-                row.status = "running"
-                row.heartbeat_at = self._now()
-                await self.session.commit()
+                if not await self._write_owned_node(
+                    row, status="running", heartbeat_at=self._now()
+                ):
+                    return _NodeResult("lease_lost")
 
             span = self._start_span(node, row.attempt, tool_id=tool_id)
             _safe(self._remember_span, row, span)
@@ -1139,11 +1168,19 @@ class WorkflowEngine:
             # 关键节点 4：成功结果落库前再检查一次取消；取消优先于成功。
             if outcome.status == "waiting_approval":
                 # 只有执行器显式声明等待审批才挂起；不能伪造等待状态。
-                row.status = "waiting_approval"
-                row.heartbeat_at = self._now()
+                now = self._now()
+                owned = await self._write_owned_node(
+                    row,
+                    commit=False,
+                    status="waiting_approval",
+                    heartbeat_at=now,
+                )
+                if not owned:
+                    return _NodeResult("lease_lost")
                 run.status = "waiting_approval"
                 run.finished_at = None
                 await self.session.commit()
+                await self.session.refresh(row)
                 _safe(span.finish, "waiting_approval")
                 return outcome
             if outcome.status == "succeeded":
@@ -1161,8 +1198,8 @@ class WorkflowEngine:
             )
             _safe(span.finish, "failed")
 
-            row.heartbeat_at = self._now()
-            await self.session.commit()
+            if not await self._write_owned_node(row, heartbeat_at=self._now()):
+                return _NodeResult("lease_lost")
 
             # 关键节点 3：不可重试的失败立即收敛：不消耗剩余重试次数，
             # 也不累加 attempt，直接把节点落成失败。
@@ -1170,9 +1207,11 @@ class WorkflowEngine:
                 break
 
             if index < total_attempts - 1:
-                row.attempt = max(1, row.attempt) + 1
-                row.heartbeat_at = self._now()
-                await self.session.commit()
+                next_attempt = max(1, row.attempt) + 1
+                if not await self._write_owned_node(
+                    row, attempt=next_attempt, heartbeat_at=self._now()
+                ):
+                    return _NodeResult("lease_lost")
                 await self._wait_backoff(index)
 
         assert last is not None
@@ -1216,18 +1255,31 @@ class WorkflowEngine:
             pass
 
     async def _heartbeat_loop(self, row_id: int) -> None:
-        """周期用独立会话刷新节点心跳；任何非取消失败都只记 debug。"""
+        """周期用独立会话刷新节点心跳；租约易主后立即停止续租。"""
+        token = self._lease_tokens.get(row_id)
         while True:
             # 必须用真实 asyncio.sleep，不能复用可注入的退避 sleep。
             await asyncio.sleep(self.heartbeat_interval_s)
             try:
                 async with self.heartbeat_factory() as hb_session:
-                    await hb_session.execute(
-                        update(WorkflowNodeRun)
-                        .where(WorkflowNodeRun.id == row_id)
-                        .values(heartbeat_at=self._now())
+                    stmt = update(WorkflowNodeRun).where(
+                        WorkflowNodeRun.id == row_id
+                    )
+                    if token is not None:
+                        stmt = stmt.where(
+                            WorkflowNodeRun.status == "running",
+                            WorkflowNodeRun.lease_token == token,
+                        )
+                    result = await hb_session.execute(
+                        stmt.values(heartbeat_at=self._now())
                     )
                     await hb_session.commit()
+                    if token is not None and getattr(result, "rowcount", None) == 0:
+                        # 节点已被其它 worker 接管：停止续租，绝不刷新他人租约。
+                        logger.info(
+                            "节点租约已易主，心跳退出（node_run_id=%s）", row_id
+                        )
+                        return
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - 心跳失败不能影响节点执行
@@ -1238,13 +1290,15 @@ class WorkflowEngine:
     async def _mark_running(self, row: WorkflowNodeRun) -> bool:
         """原子抢占节点租约，返回是否成功。
 
-        用一条条件 UPDATE 完成「抢占 + 心跳 + 起算 attempt」：只有节点仍
-        ``pending`` / ``running`` / ``failed`` 且心跳为空或已过期时才更新成功。
-        心跳仍新鲜意味着另一个 worker 正持有该节点（租约未过期），本次返回
-        ``False``，调用方必须以 ``busy`` 让出，绝不能重复调用 LLM 或工具。
+        用一条条件 UPDATE 完成「抢占 + 心跳 + 起算 attempt + 签发租约」：只有
+        节点仍 ``pending`` / ``running`` / ``failed`` 且心跳为空或已过期时才更新
+        成功，同时递增 ``lease_epoch`` 并写入新的 ``lease_token``。心跳仍新鲜
+        意味着另一个 worker 正持有该节点（租约未过期），本次返回 ``False``，
+        调用方必须以 ``busy`` 让出，绝不能重复调用 LLM 或工具。
         """
         now = self._now()
         stale_before = now - timedelta(seconds=self.stale_after_s)
+        lease_token = uuid.uuid4().hex
         statement = (
             update(WorkflowNodeRun)
             .where(
@@ -1266,27 +1320,69 @@ class WorkflowEngine:
                     ),
                     else_=func.greatest(WorkflowNodeRun.attempt, 1),
                 ),
+                lease_epoch=WorkflowNodeRun.lease_epoch + 1,
+                lease_token=lease_token,
             )
             .execution_options(synchronize_session=False)
         )
         result = await self.session.execute(statement)
         await self.session.commit()
         await self.session.refresh(row)
-        return result.rowcount == 1
+        if result.rowcount == 1:
+            self._lease_tokens[row.id] = lease_token
+            return True
+        return False
+
+    async def _write_owned_node(
+        self, row: WorkflowNodeRun, *, commit: bool = True, **values: Any
+    ) -> bool:
+        """仅当节点仍由本 worker 持有租约时写回；租约丢失返回 False 且不落库。
+
+        心跳、成功、失败、审批挂起等所有后续写入都走这里：WHERE 同时匹配
+        ``status='running'`` 与本次抢占签发的 ``lease_token``，旧 worker 在
+        节点被接管后的任何写回都会命中 0 行，成为 no-op。
+        """
+        token = self._lease_tokens.get(row.id)
+        if not token:
+            return False
+        payload = dict(values)
+        span_id = self._span_ids.get(row.id)
+        if span_id and "span_id" not in payload:
+            payload["span_id"] = span_id
+        statement = (
+            update(WorkflowNodeRun)
+            .where(
+                WorkflowNodeRun.id == row.id,
+                WorkflowNodeRun.status == "running",
+                WorkflowNodeRun.lease_token == token,
+            )
+            .values(**payload)
+            .execution_options(synchronize_session=False)
+        )
+        result = await self.session.execute(statement)
+        owned = result.rowcount == 1
+        if commit:
+            await self.session.commit()
+            await self.session.refresh(row)
+        return owned
 
     def _remember_span(self, row: WorkflowNodeRun, span: Any) -> None:
         span_id = getattr(span, "span_id", "") or ""
         if span_id:
-            row.span_id = span_id
+            # 不直接改 ORM 行属性，避免 autoflush 绕过租约条件写回。
+            self._span_ids[row.id] = span_id
 
     async def _succeed_node(self, row: WorkflowNodeRun, output: Any) -> _NodeResult:
         now = self._now()
-        row.status = "succeeded"
-        row.output = output
-        row.error = None
-        row.finished_at = now
-        row.heartbeat_at = now
-        await self.session.commit()
+        if not await self._write_owned_node(
+            row,
+            status="succeeded",
+            output=output,
+            error=None,
+            finished_at=now,
+            heartbeat_at=now,
+        ):
+            return _NodeResult("lease_lost")
         return _NodeResult("succeeded", output=output)
 
     async def _fail_node(
@@ -1299,11 +1395,36 @@ class WorkflowEngine:
     ) -> _NodeResult:
         now = self._now()
         error = message if message.startswith(code) else f"{code}: {message}"
-        row.status = "failed"
-        row.error = error
-        row.finished_at = now
-        row.heartbeat_at = now
-        await self.session.commit()
+        if row.id in self._lease_tokens:
+            if not await self._write_owned_node(
+                row,
+                status="failed",
+                error=error,
+                finished_at=now,
+                heartbeat_at=now,
+            ):
+                return _NodeResult("lease_lost")
+        else:
+            # 参数/配置校验失败发生在抢占租约之前；仍以条件更新避免覆盖终态。
+            statement = (
+                update(WorkflowNodeRun)
+                .where(
+                    WorkflowNodeRun.id == row.id,
+                    WorkflowNodeRun.status.in_(("pending", "running")),
+                )
+                .values(
+                    status="failed",
+                    error=error,
+                    finished_at=now,
+                    heartbeat_at=now,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            result = await self.session.execute(statement)
+            await self.session.commit()
+            await self.session.refresh(row)
+            if result.rowcount != 1:
+                return _NodeResult("lease_lost")
         return _NodeResult(
             "failed",
             error=error,

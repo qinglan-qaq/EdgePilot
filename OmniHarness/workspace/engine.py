@@ -18,7 +18,7 @@ import base64
 import contextlib
 import hashlib
 import hmac
-import logging
+import json
 import os
 import re
 import socket
@@ -973,9 +973,20 @@ def files_batch(workspace_id: str, body: FileBatchBody) -> dict[str, Any]:
         return _files_batch_locked(workspace_id, body)
 
 
+def _batch_ops_digest(ops: list[FileOpBody]) -> str:
+    """Stable digest of the batch contents, independent of request order keys."""
+    canonical = json.dumps(
+        [op.model_dump(mode="json") for op in ops],
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def _files_batch_locked(workspace_id: str, body: FileBatchBody) -> dict[str, Any]:
     root = _workspace_root(workspace_id)
-    key = ("batch", workspace_id, body.batch_id)
+    key = ("batch", workspace_id, body.batch_id, _batch_ops_digest(body.ops))
     # Shared with exec: sync must not wait for a long-running tool.  Checkpoint
     # and rollback stay exclusive, so they never snapshot a half-applied batch.
     with _workspace_lease(workspace_id, shared=True):
@@ -1034,21 +1045,34 @@ def _files_batch_locked(workspace_id: str, body: FileBatchBody) -> dict[str, Any
 
         applied = 0
         failed: list[dict[str, Any]] = []
+        # Preflight every operation before touching the tree so a malformed
+        # later op cannot leave the batch half-applied.
+        prepared: list[tuple[FileOpBody, Path, bytes | None]] = []
         for op, target in targets:
             try:
                 assert_safe_leaf(root, target)
                 if op.op == "DELETE":
-                    unlink_nofollow(target)
+                    prepared.append((op, target, None))
                 else:
                     data = _decode_content(op.patch_or_content)
                     expected = op.sha256 or (op.patch_or_content or {}).get("sha256")
                     if expected and _sha256(data) != expected.lower():
                         raise ValueError("sha256 mismatch")
-                    _atomic_write(root, target, data)
-                applied += 1
+                    prepared.append((op, target, data))
             except Exception as exc:
                 failed.append({"path": op.path, "error": str(exc)})
-                break
+        if not failed:
+            for op, target, data in prepared:
+                try:
+                    if op.op == "DELETE":
+                        unlink_nofollow(target)
+                    else:
+                        assert data is not None
+                        _atomic_write(root, target, data)
+                    applied += 1
+                except Exception as exc:
+                    failed.append({"path": op.path, "error": str(exc)})
+                    break
 
         revision = _bump_revision(workspace_id) if applied else _revision_for(workspace_id)
         result = {

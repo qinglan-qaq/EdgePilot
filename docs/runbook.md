@@ -138,12 +138,17 @@ docker compose -f docker/compose/docker-compose.yml \
   --profile app --profile observability up -d
 ```
 
-- Prometheus：http://127.0.0.1:9090 ，抓取 `api:8000/metrics`
+- Prometheus：http://127.0.0.1:9090 ，抓取 `api:8000/metrics`（Bearer `METRICS_TOKEN`，
+  由 overlay 启动脚本写入容器内 `/tmp/metrics_token`；未配置时 compose 配置阶段失败）
 - Grafana：http://127.0.0.1:3000 ，账号 `admin`，密码由
   `GRAFANA_ADMIN_PASSWORD` 控制（默认仅用于本地，生产必须覆盖）
 - 看板：`EdgePilot Overview`（请求速率、p95、审计写入、总请求数）
 
-只在需要时启动；不启动时 api 的 `/metrics` 仍可访问。
+只在需要时启动。`/metrics` 始终要求 `Authorization: Bearer $METRICS_TOKEN`
+（未配置 token 或 `METRICS_ENABLED=false` 时返回 404，不裸奔）：
+```bash
+curl -H "Authorization: Bearer $METRICS_TOKEN" http://127.0.0.1:8000/metrics
+```
 
 ## 7. 数据保留清理
 
@@ -254,6 +259,12 @@ curl -X POST -H "X-Vision-Token: $VISION_SERVICE_TOKEN" \
 `POST /v1/models/reload`（或重启容器）会重新计算权重 SHA-256 并加载模型；
 权重缺失时不伪造 `model_version`，登记版本回退为 `yolo11n`。
 
+离线部署时，在构建机执行 `bash scripts/offline_pack.sh --vision`（也可用
+`--vision-weights /path/yolo11n.pt` 指定已有权重），把 `edgepilot-vision:local`
+与权重一起放入离线包；目标机按 `docs/offline-install.md` §7 从包内
+`vision-service/weights/yolo11n.pt` 复制并 reload。默认核心离线包保持轻量，
+不含视觉镜像与权重。
+
 ### 8.6 磁盘清理
 
 ```bash
@@ -277,7 +288,9 @@ python scripts/vision_cleanup.py --days 90 --actor ops@example.com --purge-db --
 ### 8.7 Token 与配置作用域
 
 - `VISION_SERVICE_TOKEN` 同时用于后端请求头 `X-Vision-Token` 与推理服务校验；
-  留空表示本地不校验（仅适合本机）。
+  非 test 环境必须配置（缺失时推理服务启动失败，Compose 用
+  `${VISION_SERVICE_TOKEN:?}` 拒绝空值）。本地直接启动推理服务时，如确需跳过
+  鉴权，必须显式设置 `ENV=dev VISION_ALLOW_NO_AUTH=true`；生产禁止使用该开关。
 - `docker/compose/.env` 与 `backend/.env` **互相独立**：compose 从自己的 `.env`
   插值并注入 api/vision 容器；本地直接启动 backend 时读 `backend/.env`。
   两种方式混用时，需要把同一 token 同时写进两处（或显式 export）再重启。
@@ -321,12 +334,23 @@ $COMPOSE exec -T postgres pg_restore -U edgepilot -d edgepilot --clean --if-exis
 
 ## 11. 安全与权限要点
 
-- 生产必须覆盖 `JWT_SECRET`、`POSTGRES_PASSWORD`、`GRAFANA_ADMIN_PASSWORD`；
-  `SECRET_ENCRYPTION_KEY` 不再派生；非 test 环境缺失/非法即启动失败，必须显式提供。
+- 生产必须覆盖 `JWT_SECRET`、`POSTGRES_PASSWORD`、`RABBITMQ_DEFAULT_PASS`、
+  `GRAFANA_ADMIN_PASSWORD`、`METRICS_TOKEN`、`VISION_SERVICE_TOKEN` 为强随机值，
+  并启用 Redis 认证/TLS；`SECRET_ENCRYPTION_KEY` 不再派生；非 test 环境
+  缺失/非法即启动失败，必须显式提供。Compose 对上述基础设施密钥用 `${VAR:?}`
+  在配置阶段拒绝缺失/空值。
+- Compose 中 PostgreSQL(5433)、Redis(6379)、RabbitMQ(5672/15672)、Mosquitto(1883)、
+  Prometheus(9090)、Grafana(3000)、Vision(8001) 均只绑定 `127.0.0.1`；容器之间
+  仍使用服务名与容器端口。跨机部署请通过反向代理/隧道，不要把中间件端口直接暴露。
 - 默认采集模式 `REDACTED`；查看完整 prompt/工具参数需要 `FULL` 且写审计。
 - 所有写操作按角色鉴权；跨租户访问返回 404。
-- MQTT 默认匿名仅适合本地；生产应在 `mosquitto.conf` 启用认证并配置 TLS。
+- MQTT 默认关闭匿名（`allow_anonymous false`）；凭据由 `MQTT_USERNAME` /
+  `MQTT_PASSWORD` 提供并生成最小 ACL（`edge/#`），api 与 edge-agent 使用同一组
+  环境变量，生产应启用 TLS 并更换默认凭据。`MQTT_ENABLED=true` 时后端在非
+  test 环境缺少凭据会启动失败。
 - 离线包导入后不要加 `--build`；镜像已随包提供，目标机通常没有构建上下文。
+  `manifest.json` 的 `vision_addon=true` 表示包内含视觉镜像与权重；默认核心包
+  不含，需要时在构建机用 `scripts/offline_pack.sh --vision` 重新生成。
 
 ## 12. 验收命令
 
@@ -334,15 +358,30 @@ $COMPOSE exec -T postgres pg_restore -U edgepilot -d edgepilot --clean --if-exis
 # 后端
 cd backend && python -m pytest -q
 
+# vision-service（真实权重用例默认跳过）
+cd vision-service && python -m pytest -q
+
 # edge-agent（不依赖网络/数据库）
 cd edge-agent && python -m pytest -q
+
+# OmniHarness（默认排除 docker marker）
+cd OmniHarness && python -m pytest -q
+cd OmniHarness/cmd/edge-daemon && go test ./...
 
 # 前端
 cd web && npm test && npm run build
 
-# compose 配置
-docker compose -f docker/compose/docker-compose.yml --profile app config -q
+# compose 配置（base + observability）
+make compose-config
+# 等价命令：
+# docker compose -f docker/compose/docker-compose.yml --env-file docker/compose/.env.example --profile app config -q
+# docker compose -f docker/compose/docker-compose.yml -f docker/compose/docker-compose.observability.yml \
+#   --env-file docker/compose/.env.example --profile app --profile observability config -q
+
+# 离线包前置检查
+bash scripts/offline_pack.sh --dry-run
+bash scripts/offline_pack.sh --vision --dry-run
 ```
 
-本仓库当前基线：后端 481、edge-agent 8、前端 84 个用例通过；三项交付指标
-见 [eval.md](./eval.md)。
+以上命令均纳入 CI 与本地 `make verify`（`verify` 需要基础容器运行）；测试数量
+以当前提交运行结果为准。CI 定义见 `.github/workflows/ci.yml`。

@@ -46,12 +46,8 @@ class Tracer:
         mode = resolve_mode(self.capture_mode, degraded=self.collector.degraded)
         if mode == "OFF":
             return False
-        if not self.collector.put_nowait(redact_record(record, mode)):
-            from app.observability.metrics import event_dropped
-
-            event_dropped.labels(reason="queue_full").inc()
-            return False
-        return True
+        record = {**record, "capture_mode": mode}
+        return self.collector.put_nowait(redact_record(record, mode))
 
     def start_trace(self, name, *, source="workflow_run", user_id=None, session_id=None,
                     input=None, metadata=None, start_time=None, span_type="workflow"):

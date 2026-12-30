@@ -41,6 +41,9 @@ class WorkflowRun(TenantMixin, TimestampMixin, Base):
     error: Mapped[str | None] = mapped_column(Text)
     trace_id: Mapped[str | None] = mapped_column(String(32))
     root_span_id: Mapped[str | None] = mapped_column(String(16))
+    stale_requeue_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
@@ -67,6 +70,10 @@ class WorkflowNodeRun(TenantMixin, TimestampMixin, Base):
     approval: Mapped[dict | None] = mapped_column(JSONB)  # decision/by/at/comment/expires_at
     error: Mapped[str | None] = mapped_column(Text)
     span_id: Mapped[str | None] = mapped_column(String(16))
+    lease_epoch: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
+    lease_token: Mapped[str | None] = mapped_column(String(36))
     heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

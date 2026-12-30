@@ -253,6 +253,15 @@ export interface KnowledgeDocumentItem {
   created_at: string | null
 }
 
+/** 检索各腿分数；null 表示该腿未参与或不可用。 */
+export interface KnowledgeScores {
+  vector: number | null
+  fts: number | null
+  trigram: number | null
+  rrf: number | null
+  rerank: number | null
+}
+
 /** POST /knowledge/search 的单条命中。 */
 export interface KnowledgeHit {
   chunk_id: number
@@ -262,13 +271,63 @@ export interface KnowledgeHit {
   chunk_no: number
   snippet: string
   score: number
-  scores: {
-    vector: number | null
-    fts: number | null
-    trigram: number | null
-    rrf: number | null
-    rerank: number | null
-  }
+  scores: KnowledgeScores
+}
+
+export interface KnowledgeSearchResponse {
+  query: string
+  results: KnowledgeHit[]
+  retrieved_documents?: KnowledgeHit[]
+  total_candidates?: number
+  empty_reason?: string | null
+  degraded: string[]
+  note?: string | null
+  strategy?: string
+  embedding_model?: string | null
+  reranker_model?: string | null
+}
+
+export interface KnowledgeAskResponse extends KnowledgeSearchResponse {
+  answer: string
+  citations: KnowledgeHit[]
+  provider?: string | null
+  model_name?: string | null
+  error_code?: string | null
+}
+
+/** POST /knowledge/documents 的上传结果。 */
+export interface KnowledgeUploadOut {
+  doc_id: string
+  title: string
+  source: string
+  chunk_count: number
+  created: boolean
+  duplicate: boolean
+  embedding_available: boolean
+  embedding_model: string | null
+}
+
+/** DELETE /knowledge/documents/{doc_id} 的删除结果。 */
+export interface KnowledgeDeleteOut {
+  doc_id: string
+  deleted_chunks: number
+}
+
+/** POST /agents/{id}/test 的工具调用记录。 */
+export interface AgentToolCall {
+  tool: string
+  status: string
+  arguments?: Record<string, unknown>
+}
+
+/** POST /agents/{id}/test 的响应；knowledge 类型会带工具调用与检索证据。 */
+export interface AgentTestResponse {
+  agent_id: number
+  status: string
+  output: { answer?: string; citations?: KnowledgeHit[] } & Record<string, unknown>
+  error?: string | null
+  tool_calls?: AgentToolCall[]
+  retrieval?: Partial<KnowledgeSearchResponse>
 }
 
 export const platformApiExtra = {
@@ -289,9 +348,27 @@ export const platformApiExtra = {
       params: query(params),
     }),
 
-  knowledgeSearch: (q: string, topK = 8): Promise<{ query: string; results: KnowledgeHit[] }> =>
-    api.post<{ query: string; results: KnowledgeHit[] }>('/knowledge/search', {
+  knowledgeSearch: (q: string, topK = 8): Promise<KnowledgeSearchResponse> =>
+    api.post<KnowledgeSearchResponse>('/knowledge/search', {
       query: q,
       top_k: topK,
     }),
+
+  knowledgeUpload: (file: File, title?: string): Promise<KnowledgeUploadOut> => {
+    const form = new FormData()
+    form.append('file', file)
+    if (title) {
+      form.append('title', title)
+    }
+    return api.post<KnowledgeUploadOut>('/knowledge/documents', form)
+  },
+
+  knowledgeDelete: (docId: string): Promise<KnowledgeDeleteOut> =>
+    api.delete<KnowledgeDeleteOut>(`/knowledge/documents/${docId}`),
+
+  knowledgeAsk: (q: string, topK = 5): Promise<KnowledgeAskResponse> =>
+    api.post<KnowledgeAskResponse>('/knowledge/ask', { query: q, top_k: topK }),
+
+  testAgent: (agentId: number, task: Record<string, unknown>): Promise<AgentTestResponse> =>
+    api.post<AgentTestResponse>(`/agents/${agentId}/test`, { task }),
 }

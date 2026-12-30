@@ -57,6 +57,7 @@ class FakeVisionClient:
         self.create_calls: list[str] = []
         self.cancel_calls = 0
         self.fail = False
+        self.create_fail = False
         self.not_found = False
         self.remote_status = "running"
         self.progress = 40
@@ -110,6 +111,8 @@ class FakeVisionClient:
         frame_stride: int | None,
     ) -> dict:
         self.create_calls.append(task_uid)
+        if self.create_fail:
+            raise VisionServiceError("推理服务不可达: ConnectError")
         return {"task_uid": task_uid, "status": "pending", "progress": 0, "attempt": 1}
 
     async def cancel_job(self, task_uid: str) -> dict:
@@ -142,6 +145,10 @@ async def _seed_task(
     created_at: datetime | None = None,
     last_polled_at: datetime | None = None,
     dispatch_attempts: int = 0,
+    dispatch_pending: bool = False,
+    dispatched_at: datetime | None = None,
+    claim_token: str | None = None,
+    claimed_at: datetime | None = None,
     task_uid: str | None = None,
 ) -> VisionTask:
     uid = task_uid or f"task-{uuid.uuid4().hex[:8]}"
@@ -161,6 +168,10 @@ async def _seed_task(
         progress=0,
         detection_count=0,
         dispatch_attempts=dispatch_attempts,
+        dispatch_pending=dispatch_pending,
+        dispatched_at=dispatched_at,
+        claim_token=claim_token,
+        claimed_at=claimed_at,
         poll_failures=0,
         poll_misses=0,
         created_at=created_at or datetime.now(timezone.utc),
@@ -487,3 +498,105 @@ def test_lifespan_skips_poller_when_vision_disabled(monkeypatch):
     with TestClient(app):
         assert events == []
     assert events == []
+
+# ---------------------------------------------------------------- 并发声明 / 派发恢复
+
+
+async def test_poller_skips_fresh_claim_and_rejects_stale_claim_writes(
+    poller, fake_client, session
+):
+    now = datetime.now(timezone.utc)
+    task = await _seed_task(
+        session,
+        status="running",
+        claim_token="other-poller",
+        claimed_at=now,
+    )
+
+    await poller.tick()
+    assert fake_client.get_calls == 0, "未过期 claim 必须跳过，避免重复请求远端"
+
+    stale_ok = await poller._apply_claim(
+        session, task, "wrong-token", {"status": "failed", "error_code": "stale"}
+    )
+    assert stale_ok is False
+    await session.refresh(task)
+    assert task.status == "running"
+    assert task.error_code is None
+
+    # 声明过期后可被接管，任务恢复正常轮询。
+    task.claim_token = "other-poller"
+    task.claimed_at = now - timedelta(seconds=120)
+    await session.flush()
+    await poller.tick()
+    assert fake_client.get_calls == 1
+
+
+async def test_dispatch_pending_recovers_after_backoff_once(
+    poller, fake_client, session
+):
+    now = datetime.now(timezone.utc)
+    task = await _seed_task(
+        session,
+        status="pending",
+        dispatch_attempts=1,
+        dispatch_pending=True,
+        dispatched_at=now,
+        task_uid="task-dispatch-recover",
+    )
+
+    # 退避未到：不重派发。
+    await poller.tick()
+    assert fake_client.create_calls == []
+
+    task.dispatched_at = now - timedelta(seconds=120)
+    await session.flush()
+    await poller.tick()
+    await session.refresh(task)
+
+    assert fake_client.create_calls == ["task-dispatch-recover"]
+    assert task.dispatch_attempts == 2
+    assert task.dispatch_pending is False
+    assert task.claim_token is None
+    assert task.status in ("pending", "running")
+
+
+async def test_dispatch_failure_retries_with_backoff_then_caps(
+    poller, fake_client, session
+):
+    now = datetime.now(timezone.utc)
+    task = await _seed_task(
+        session,
+        status="pending",
+        dispatch_attempts=1,
+        dispatch_pending=True,
+        dispatched_at=now - timedelta(seconds=120),
+        task_uid="task-dispatch-fail",
+    )
+    fake_client.create_fail = True
+
+    await poller.tick()
+    await session.refresh(task)
+    assert fake_client.create_calls == ["task-dispatch-fail"]
+    assert task.status == "pending"
+    assert task.dispatch_pending is True
+    assert task.dispatch_attempts == 2
+    assert task.claim_token is None
+
+    # 刚失败后处于退避窗口，下一轮不立即重试。
+    await poller.tick()
+    assert fake_client.create_calls == ["task-dispatch-fail"]
+
+    max_retries = int(poller.settings.vision_max_retries)
+    task.dispatch_attempts = max_retries - 1
+    task.dispatched_at = now - timedelta(seconds=120)
+    task.dispatch_pending = True
+    await session.flush()
+    await poller.tick()
+    await session.refresh(task)
+
+    assert fake_client.create_calls == ["task-dispatch-fail", "task-dispatch-fail"]
+    assert task.status == "failed"
+    assert task.error_code == "vision_service_unavailable"
+    assert task.dispatch_pending is False
+    assert task.finished_at is not None

@@ -3,6 +3,7 @@ from app.core.config import Settings
 
 def test_settings_have_safe_defaults(monkeypatch):
     monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("ENV", raising=False)
     s = Settings(_env_file=None)
     assert s.env == "dev"
     assert s.tenant_default_id == "00000000-0000-0000-0000-000000000001"

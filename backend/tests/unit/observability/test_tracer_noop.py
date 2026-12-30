@@ -77,6 +77,7 @@ def test_enabled_tracer_enqueues_start_open_and_close():
     assert kinds.count("span.close") == 1
     assert kinds.count("trace.close") == 1
     assert {r["tenant_id"] for r in records} == {TENANT}
+    assert {r["capture_mode"] for r in records} == {"REDACTED"}
 
 
 def test_sibling_spans_attach_to_root_and_restore_context():

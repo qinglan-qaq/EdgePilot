@@ -552,6 +552,14 @@ class TraceRecorder:
         finally:
             state.close_event.set()
 
+    @staticmethod
+    def _spans_sha256(directory: Path) -> str | None:
+        try:
+            data = (directory / "spans.jsonl").read_bytes()
+        except OSError:
+            return None
+        return hashlib.sha256(data).hexdigest()
+
     def _write_cancelled_manifest(self, state: _TraceState) -> None:
         """Best-effort terminal manifest when close itself is cancelled."""
         try:
@@ -564,6 +572,7 @@ class TraceRecorder:
                     "final_commit": None,
                     "end_time": _utc_now().isoformat(),
                     "dropped_spans": state.dropped_spans,
+                    "spans_sha256": self._spans_sha256(state.directory),
                 }
             )
             self._write_manifest(state.directory, manifest)
@@ -617,6 +626,7 @@ class TraceRecorder:
                     "final_commit": None if cancelled else final_commit,
                     "end_time": _utc_now().isoformat(),
                     "dropped_spans": state.dropped_spans,
+                    "spans_sha256": self._spans_sha256(state.directory),
                 }
             )
             self._write_manifest(state.directory, manifest)

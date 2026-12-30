@@ -91,7 +91,8 @@ def test_diagnosis_schema_reflects_contract():
 
 def test_unknown_agent_type_falls_back_to_supervisor_contract():
     assert set(OUTPUT_MODELS) == {
-        "supervisor", "device", "vision", "diagnosis", "operations", "report"
+        "supervisor", "device", "vision", "diagnosis", "operations", "report",
+        "knowledge",
     }
     assert output_model_for("unknown-role") is SupervisorOutput
     assert output_schema_for("unknown-role")["type"] == "object"

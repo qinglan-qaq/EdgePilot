@@ -156,6 +156,7 @@ class RagService:
                     "heading": chunk.heading,
                     "embedding_available": embedding_available,
                     "embedding_model": embedding_model,
+                    "embedding_dimension": len(vectors[0]) if vectors and vectors[0] else None,
                 },
             )
             for index, chunk in enumerate(chunks)

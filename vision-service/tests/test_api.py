@@ -20,8 +20,13 @@ def test_health_without_token_reports_missing_weights(client):
     body = client.get("/health").json()
     assert body["status"] == "degraded"
     assert body["model"]["status"] == "missing_weights"
+    assert body["model"]["load_status"] == "missing_weights"
     assert body["storage"]["writable"] is True
     assert body["queue"]["max_workers"] >= 1
+    # 未认证探活响应不得暴露内部目录、权重路径/哈希、类别、错误细节。
+    assert "jobs_dir" not in body["storage"]
+    for key in ("weights_path", "weights_sha256", "classes", "class_count", "error"):
+        assert key not in body["model"], key
 
 
 def test_probe_maps_errors(tmp_path, monkeypatch):

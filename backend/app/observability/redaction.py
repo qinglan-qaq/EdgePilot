@@ -8,7 +8,15 @@ SENSITIVE_KEY_RE = re.compile(
     r"(api[_-]?key|authorization|token|password|secret|cookie|credential"
     r"|phone|id_card|email)", re.I)
 BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9._\-]+")
-SK_RE = re.compile(r"\bsk-[A-Za-z0-9]{8,}\b")
+# 兼容 sk-... 与 sk-ant-...（Anthropic）等带连字符的密钥形态。
+SK_RE = re.compile(r"\bsk-(?:ant-)?[A-Za-z0-9][A-Za-z0-9_\-]{7,}")
+# JWT：三段 base64url（header 通常以 eyJ 开头）。
+JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\b")
+# URL 内嵌 user:pass 凭据；保留 scheme 与 host 便于排障。
+URL_CRED_RE = re.compile(
+    r"(\b[a-zA-Z][a-zA-Z0-9+.\-]*://)([^/\s:@]+):([^/\s@]+)@"
+)
+EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
 PHONE_RE = re.compile(r"\b1[3-9]\d{9}\b")
 ID_CARD_RE = re.compile(r"\b\d{17}[\dXx]\b")
 
@@ -41,7 +49,10 @@ def redact(value, mode: str):
 
 def _scrub(text: str) -> str:
     text = BEARER_RE.sub("Bearer ***", text)
+    text = URL_CRED_RE.sub(r"\1***:***@", text)
+    text = JWT_RE.sub("***", text)
     text = SK_RE.sub("sk-***", text)
+    text = EMAIL_RE.sub("***", text)
     text = PHONE_RE.sub("***", text)
     text = ID_CARD_RE.sub("***", text)
     return text
@@ -52,7 +63,7 @@ def redact_record(record: dict, mode: str) -> dict:
 
     关键节点：
         1. FULL 原样返回，只有生产显式开启且具备权限时才应使用；
-        2. METADATA 把 BODY_FIELDS 全部置 None，只保留结构、ID 与计数；
+        2. METADATA 把 BODY_FIELDS 全部置 None，保留字段仍按键名/文本脱敏；
         3. REDACTED 递归脱敏敏感键与文本中的凭据/手机号/身份证号；
         4. kind/ids/tenant_id/时间戳/计数永远原样保留，保证链路可关联。
 
@@ -66,5 +77,13 @@ def redact_record(record: dict, mode: str) -> dict:
     if mode == "FULL":
         return record
     if mode == "METADATA":
-        return {k: (None if k in BODY_FIELDS else v) for k, v in record.items()}
+        result: dict = {}
+        for key, value in record.items():
+            if key in BODY_FIELDS:
+                result[key] = None
+            elif is_sensitive_key(key):
+                result[key] = "***"
+            else:
+                result[key] = redact(value, "REDACTED")
+        return result
     return redact(record, "REDACTED")

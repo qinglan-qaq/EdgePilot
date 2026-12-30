@@ -307,6 +307,9 @@ class VisionTaskService:
         task.started_at = None
         task.poll_failures = 0
         task.poll_misses = 0
+        task.dispatch_pending = False
+        task.claim_token = None
+        task.claimed_at = None
         # 清掉旧 trace 指针：ingest 仅在 trace_id 为空时新建 Trace，否则新结果会
         # 复用上一轮失败的 trace，导致成功的执行没有独立的 trace 记录。
         task.trace_id = None
@@ -359,6 +362,7 @@ class VisionTaskService:
             task.error_message = _truncate(exc.message or "推理服务不可达", 512)
         else:
             task.status = "pending"
+            task.dispatch_pending = False
 
 
 def _discard(saved: SavedUpload) -> None:

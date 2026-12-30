@@ -49,9 +49,12 @@ class FakePaho:
         self.on_connect = None
         self.on_disconnect = None
         self.on_message = None
+        self.on_publish = None
         self.reconnect_delay: tuple[int, int] | None = None
         self.connected = False
         self.loop_started = False
+        self.auto_ack = True
+        self.inflight: dict[int, dict] = {}
 
     def will_set(self, topic, payload=None, qos=0, retain=False):  # noqa: D401
         self.will = (topic, payload, qos, retain)
@@ -60,10 +63,26 @@ class FakePaho:
         self.reconnect_delay = (min_delay, max_delay)
 
     def publish(self, topic, payload=None, qos=0, retain=False):
-        self.published.append(
-            {"topic": topic, "payload": payload, "qos": qos, "retain": retain}
-        )
-        return (0, len(self.published))
+        mid = len(self.published) + 1
+        entry = {
+            "mid": mid,
+            "topic": topic,
+            "payload": payload,
+            "qos": qos,
+            "retain": retain,
+        }
+        self.published.append(entry)
+        self.inflight[mid] = entry
+        if self.auto_ack and self.on_publish is not None:
+            self.confirm(mid)
+        return (0, mid)
+
+    def confirm(self, mid: int) -> None:
+        entry = self.inflight.pop(mid, None)
+        if entry is None:
+            return
+        if self.on_publish is not None:
+            self.on_publish(self, None, mid, 0, None)
 
     def subscribe(self, topic, qos=0):
         self.subscriptions.append((topic, qos))
@@ -230,7 +249,9 @@ def test_offline_publish_enqueues_and_reconnect_flushes_in_seq_order(tmp_path):
     assert client.connected
 
     statuses = [p for p in fake.published if p["topic"] == status_topic("node-1")]
-    assert statuses == [
+    assert [
+        {k: v for k, v in p.items() if k != "mid"} for p in statuses
+    ] == [
         {
             "topic": status_topic("node-1"),
             "payload": "online",
@@ -382,3 +403,122 @@ def test_simulated_event_payload_has_ingest_contract():
     assert payload["sent_at"] == payload["occurred_at"]
     assert payload["msg_id"]
     assert "confidence" not in payload
+
+
+# ---------------------------------------------------------------------------
+# 8. MQTT PUBACK 确认前不得删除 outbox；确认后才删除
+# ---------------------------------------------------------------------------
+
+
+def test_unconfirmed_publish_keeps_row_until_puback(tmp_path):
+    fake, outbox, client = _client(tmp_path)
+    fake.auto_ack = False
+
+    for i in range(1, 3):
+        assert client.publish(event_topic("node-1"), {"msg_id": f"pub-{i}"}, qos=1) is False
+    assert outbox.count() == 2
+
+    fake.on_connect(fake, None, {}, 0, None)
+    event_publishes = [
+        p for p in fake.published if p["topic"] == event_topic("node-1")
+    ]
+    assert [json.loads(p["payload"])["msg_id"] for p in event_publishes] == [
+        "pub-1",
+        "pub-2",
+    ]
+    # 发布 rc=0 只代表已提交给 paho；没有 PUBACK 前 outbox 必须保留。
+    assert outbox.count() == 2
+    assert [m.seq for m in outbox.pending()] == [1, 2]
+
+    # 只确认第一条：仅删除第一条，第二条继续等待。
+    fake.confirm(event_publishes[0]["mid"])
+    assert [m.seq for m in outbox.pending()] == [2]
+
+    fake.confirm(event_publishes[1]["mid"])
+    assert outbox.count() == 0
+
+
+def test_unacked_publish_retried_on_reconnect_then_dead_lettered(tmp_path):
+    fake = FakePaho()
+    fake.auto_ack = False
+    outbox = Outbox(tmp_path / "outbox.sqlite3", max_attempts=3)
+    client = MqttClient(
+        _config(tmp_path), outbox, client_factory=lambda client_id: fake
+    )
+
+    assert client.publish(event_topic("node-1"), {"msg_id": "retry-1"}, qos=1) is False
+    assert outbox.count() == 1
+
+    for cycle in range(1, 4):
+        before = len(fake.published)
+        fake.on_connect(fake, None, {}, 0, None)
+        new_publishes = [
+            p
+            for p in fake.published[before:]
+            if p["topic"] == event_topic("node-1")
+        ]
+        assert len(new_publishes) == 1
+        assert json.loads(new_publishes[0]["payload"])["msg_id"] == "retry-1"
+        # 连接断开：未确认的发布计一次失败，保留到下次重连。
+        fake.on_disconnect(fake, None, None, 1, None)
+
+    # 达到 max_attempts 后移入死信，不再无限重发。
+    assert outbox.count() == 0
+    dead = outbox.dead_letters()
+    assert len(dead) == 1
+    assert dead[0].payload["msg_id"] == "retry-1"
+    assert dead[0].attempts == 3
+
+    before = len(fake.published)
+    fake.on_connect(fake, None, {}, 0, None)
+    assert [p for p in fake.published[before:] if p["topic"] == event_topic("node-1")] == []
+
+
+def test_connect_flush_does_not_spin_with_unacked_backlog(tmp_path):
+    """大量未确认消息时 on_connect 必须有限返回，而不是在回调里死循环。"""
+    fake, outbox, client = _client(tmp_path)
+    fake.auto_ack = False
+
+    for i in range(130):
+        client.publish(event_topic("node-1"), {"msg_id": f"spin-{i}"}, qos=1)
+    assert outbox.count() == 130
+
+    fake.on_connect(fake, None, {}, 0, None)
+    published = [p for p in fake.published if p["topic"] == event_topic("node-1")]
+    assert len(published) == 130
+    assert outbox.count() == 130
+    assert len(set(json.loads(p["payload"])["msg_id"] for p in published)) == 130
+
+
+# ---------------------------------------------------------------------------
+# 9. outbox 重试上限 / 死信 / 有界容量
+# ---------------------------------------------------------------------------
+
+
+def test_outbox_max_attempts_moves_message_to_dead_letters(tmp_path):
+    outbox = Outbox(tmp_path / "outbox.sqlite3", max_attempts=2)
+    outbox.enqueue(event_topic("node-1"), {"msg_id": "fail-1"})
+
+    def always_fail(msg):
+        raise RuntimeError("broker down")
+
+    first = outbox.flush(always_fail)
+    assert first.sent == 0
+    assert first.remaining == 1
+    assert outbox.pending()[0].attempts == 1
+
+    second = outbox.flush(always_fail)
+    assert second.sent == 0
+    assert second.remaining == 0
+    assert outbox.count() == 0
+    dead = outbox.dead_letters()
+    assert [m.payload["msg_id"] for m in dead] == ["fail-1"]
+    assert dead[0].attempts == 2
+
+
+def test_outbox_capacity_is_bounded_evicting_oldest(tmp_path):
+    outbox = Outbox(tmp_path / "outbox.sqlite3", max_size=2)
+    for i in range(1, 4):
+        outbox.enqueue(event_topic("node-1"), {"msg_id": f"cap-{i}"})
+    assert outbox.count() == 2
+    assert [m.payload["msg_id"] for m in outbox.pending()] == ["cap-2", "cap-3"]

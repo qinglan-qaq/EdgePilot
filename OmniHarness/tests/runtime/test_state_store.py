@@ -163,7 +163,14 @@ def test_run_rows_track_status_config_and_list_filter(store: SQLiteStateStore) -
     assert runs["run-cancelled"]["status"] == "FAILED"
 
     for row in runs.values():
-        assert set(row) == {"run_id", "status", "config", "created", "updated"}
+        assert set(row) == {
+            "run_id",
+            "status",
+            "config",
+            "created",
+            "updated",
+            "trace_id",
+        }
         datetime.fromisoformat(row["created"].replace("Z", "+00:00"))
         datetime.fromisoformat(row["updated"].replace("Z", "+00:00"))
 
@@ -240,11 +247,14 @@ def test_protocol_surface_has_no_mutation_api() -> None:
         "claim_idempotent",
         "delete_idempotent_for_step",
         "get_idempotent",
+        "get_idempotent_lease",
+        "get_run",
         "list_runs",
         "load_events",
         "load_latest_snapshot",
         "put_idempotent",
         "save_snapshot",
+        "settle_idempotent",
     }
 
 

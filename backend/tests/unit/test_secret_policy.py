@@ -150,3 +150,26 @@ def test_worker_process_init_fail_fast_uses_system_exit(dev_env_for_fail_fast):
 
 def test_settings_cache_restored_after_worker_fail_fast():
     assert get_settings().env == "test"
+
+
+def test_mqtt_enabled_requires_credentials_in_non_test_env():
+    s = Settings(
+        env="dev",
+        jwt_secret="a-strong-jwt-secret-for-tests-0123456789",
+        secret_encryption_key=VALID_FERNET_KEY,
+        mqtt_enabled=True,
+        mqtt_username="",
+        mqtt_password="",
+    )
+    with pytest.raises(RuntimeError, match="MQTT_"):
+        validate_secret_settings(s)
+
+    ok = Settings(
+        env="dev",
+        jwt_secret="a-strong-jwt-secret-for-tests-0123456789",
+        secret_encryption_key=VALID_FERNET_KEY,
+        mqtt_enabled=True,
+        mqtt_username="edgepilot",
+        mqtt_password="strong-password",
+    )
+    validate_secret_settings(ok)

@@ -16,7 +16,7 @@ import json
 import sqlite3
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -58,7 +58,9 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     status TEXT NOT NULL,
     result_json TEXT,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    owner_token TEXT,
+    lease_expires_at TEXT
 );
 """
 
@@ -86,11 +88,26 @@ class StateStore(Protocol):
         result: dict | None = None,
         *,
         expected_status: str | None = None,
+        owner_token: str | None = None,
+        lease_seconds: float | None = None,
     ) -> bool: ...
 
     def put_idempotent(
         self, key: str, run_id: str, step_id: str, status: str, result: dict | None
     ) -> None: ...
+
+    def get_idempotent_lease(self, key: str) -> dict | None: ...
+
+    def settle_idempotent(
+        self,
+        key: str,
+        run_id: str,
+        step_id: str,
+        status: str,
+        result: dict | None,
+        *,
+        owner_token: str | None,
+    ) -> bool: ...
 
     def delete_idempotent_for_step(self, run_id: str, step_id: str) -> None: ...
 
@@ -139,6 +156,7 @@ class SQLiteStateStore:
             self._conn.execute("PRAGMA busy_timeout=10000")
             self._conn.executescript(_SCHEMA)
             self._ensure_runs_columns()
+            self._ensure_idempotency_columns()
 
     def _ensure_runs_columns(self) -> None:
         """Add ``trace_id`` to a ``runs`` table created by an older version."""
@@ -149,6 +167,23 @@ class SQLiteStateStore:
         if "trace_id" not in columns:
             self._conn.execute(
                 "ALTER TABLE runs ADD COLUMN trace_id TEXT NOT NULL DEFAULT ''"
+            )
+
+    def _ensure_idempotency_columns(self) -> None:
+        """Add lease ownership columns to a legacy ``idempotency_keys`` table."""
+        columns = {
+            row["name"]
+            for row in self._conn.execute(
+                "PRAGMA table_info(idempotency_keys)"
+            ).fetchall()
+        }
+        if "owner_token" not in columns:
+            self._conn.execute(
+                "ALTER TABLE idempotency_keys ADD COLUMN owner_token TEXT"
+            )
+        if "lease_expires_at" not in columns:
+            self._conn.execute(
+                "ALTER TABLE idempotency_keys ADD COLUMN lease_expires_at TEXT"
             )
 
     # -- lifecycle ---------------------------------------------------------
@@ -345,6 +380,29 @@ class SQLiteStateStore:
         result = json.loads(row["result_json"]) if row["result_json"] is not None else None
         return {"status": row["status"], "result": result}
 
+    def get_idempotent_lease(self, key: str) -> dict | None:
+        """Return the idempotency row including lease ownership metadata."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT status, result_json, owner_token, lease_expires_at
+                FROM idempotency_keys WHERE key = ?
+                """,
+                (key,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "status": row["status"],
+            "result": (
+                json.loads(row["result_json"])
+                if row["result_json"] is not None
+                else None
+            ),
+            "owner_token": row["owner_token"],
+            "lease_expires_at": row["lease_expires_at"],
+        }
+
     def claim_idempotent(
         self,
         key: str,
@@ -353,15 +411,24 @@ class SQLiteStateStore:
         result: dict | None = None,
         *,
         expected_status: str | None = None,
+        owner_token: str | None = None,
+        lease_seconds: float | None = None,
     ) -> bool:
         """Atomically claim ``key`` for a new ``running`` attempt.
 
         The first call inserts a ``running`` row and returns ``True``; an
         existing row is left untouched and ``False`` is returned.  When
-        ``expected_status`` is given (for a forced retry of a ``failed`` row)
-        the transition is an atomic conditional update instead.
+        ``expected_status`` is given (a forced retry of a ``failed`` row or a
+        takeover of an expired ``running`` lease) the transition is an atomic
+        conditional update instead.
         """
         now = _utc_now()
+        if lease_seconds is not None:
+            expires = (
+                datetime.now(timezone.utc) + timedelta(seconds=lease_seconds)
+            ).isoformat().replace("+00:00", "Z")
+        else:
+            expires = None
         result_json = None if result is None else _dump(result)
         with self._lock, self._conn:
             if expected_status is None:
@@ -369,8 +436,8 @@ class SQLiteStateStore:
                     """
                     INSERT INTO idempotency_keys (
                         key, run_id, step_id, status, result_json,
-                        created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        created_at, updated_at, owner_token, lease_expires_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(key) DO NOTHING
                     """,
                     (
@@ -381,6 +448,31 @@ class SQLiteStateStore:
                         result_json,
                         now,
                         now,
+                        owner_token,
+                        expires,
+                    ),
+                )
+            elif expected_status == "running":
+                cursor = self._conn.execute(
+                    """
+                    UPDATE idempotency_keys
+                    SET run_id = ?, step_id = ?, status = ?,
+                        result_json = ?, updated_at = ?,
+                        owner_token = ?, lease_expires_at = ?
+                    WHERE key = ? AND status = 'running'
+                      AND lease_expires_at IS NOT NULL
+                      AND lease_expires_at <= ?
+                    """,
+                    (
+                        run_id,
+                        step_id,
+                        "running",
+                        result_json,
+                        now,
+                        owner_token,
+                        expires,
+                        key,
+                        now,
                     ),
                 )
             else:
@@ -388,7 +480,8 @@ class SQLiteStateStore:
                     """
                     UPDATE idempotency_keys
                     SET run_id = ?, step_id = ?, status = ?,
-                        result_json = ?, updated_at = ?
+                        result_json = ?, updated_at = ?,
+                        owner_token = ?, lease_expires_at = ?
                     WHERE key = ? AND status = ?
                     """,
                     (
@@ -397,8 +490,58 @@ class SQLiteStateStore:
                         "running",
                         result_json,
                         now,
+                        owner_token,
+                        expires,
                         key,
                         expected_status,
+                    ),
+                )
+        return cursor.rowcount == 1
+
+    def settle_idempotent(
+        self,
+        key: str,
+        run_id: str,
+        step_id: str,
+        status: str,
+        result: dict | None,
+        *,
+        owner_token: str | None,
+    ) -> bool:
+        """Settle a ``running`` row only when ``owner_token`` still owns it."""
+        now = _utc_now()
+        result_json = None if result is None else _dump(result)
+        with self._lock, self._conn:
+            if owner_token is None:
+                cursor = self._conn.execute(
+                    """
+                    UPDATE idempotency_keys
+                    SET run_id = ?, step_id = ?, status = ?,
+                        result_json = ?, updated_at = ?,
+                        lease_expires_at = NULL
+                    WHERE key = ? AND status = 'running'
+                      AND owner_token IS NULL
+                    """,
+                    (run_id, step_id, status, result_json, now, key),
+                )
+            else:
+                cursor = self._conn.execute(
+                    """
+                    UPDATE idempotency_keys
+                    SET run_id = ?, step_id = ?, status = ?,
+                        result_json = ?, updated_at = ?,
+                        lease_expires_at = NULL
+                    WHERE key = ? AND status = 'running'
+                      AND owner_token = ?
+                    """,
+                    (
+                        run_id,
+                        step_id,
+                        status,
+                        result_json,
+                        now,
+                        key,
+                        owner_token,
                     ),
                 )
         return cursor.rowcount == 1

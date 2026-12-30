@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     # 测试夹具会关闭；生产开启但 enqueue 失败只告警，绝不影响 API。
     celery_enabled: bool = True
     workflow_stale_after_s: int = 60
+    workflow_stale_max_requeues: int = 3
     workflow_scan_interval_s: int = 60
     mqtt_host: str = "localhost"
     mqtt_port: int = 1883
@@ -58,10 +59,17 @@ class Settings(BaseSettings):
 
     llm_mode: str = "auto"  # real | mock | auto
     llm_fixture_dir: str = "tests/fixtures/llm"
+    llm_base_url: str = "https://api.deepseek.com"
+    llm_model: str = "deepseek-flash"
+    llm_thinking_disabled: bool = True
     deepseek_api_key: str = ""
+    rag_service_url: str = ""
+    rag_request_timeout_s: float = 30.0
     storage_dir: str = "./var"
     snapshot_ttl_days: int = 90
     metrics_enabled: bool = True
+    # /metrics 的 Bearer 令牌；为空时端点 fail-closed（404），不裸奔暴露指标。
+    metrics_token: str = ""
 
     # ---------------------------------------------------------------- OmniHarness
     # 默认关闭：关闭时 /harness/* 统一 404，不构造任何控制面 HTTP 客户端。
@@ -82,6 +90,7 @@ class Settings(BaseSettings):
     vision_poll_interval_s: float = 2.0
     vision_poll_max_failures: int = 30
     vision_poll_backoff_max_s: int = 30
+    vision_claim_ttl_s: int = 30
     vision_task_timeout_s: int = 1800
     vision_storage_dir: str = ""
     vision_max_upload_mb: int = 200
@@ -155,6 +164,9 @@ def validate_secret_settings(settings: Settings | None = None) -> None:
             Fernet(key.encode())
         except Exception:  # noqa: BLE001 - 只报告配置名，不打印 key 值
             problems.append("SECRET_ENCRYPTION_KEY is not a valid Fernet key")
+
+    if s.mqtt_enabled and (not s.mqtt_username or not s.mqtt_password):
+        problems.append("MQTT_USERNAME/MQTT_PASSWORD are required when MQTT_ENABLED=true")
 
     if problems:
         raise RuntimeError("insecure secret configuration: " + "; ".join(problems))

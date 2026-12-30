@@ -13,7 +13,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import sqlalchemy as sa
@@ -223,14 +223,29 @@ class BatchWriter:
             "user_id": record.get("user_id"),
             "session_id": record.get("session_id"),
             "status": "running",
+            "capture_mode": record.get("capture_mode") or "REDACTED",
             "input": _jsonable(record.get("input")),
             "start_time": record["start_time"],
             "metadata": _jsonable(record.get("metadata") or {}),
         }
-        stmt = (
-            pg_insert(Trace.__table__)
-            .values(**values)
-            .on_conflict_do_nothing(index_elements=["trace_id"])
+        stmt = pg_insert(Trace.__table__).values(**values)
+        trace_columns = Trace.__table__.c
+        # trace.close 可能先到并已写入终态；迟到的 trace.start 只补全基础字段，
+        # 不覆盖 status / output / end_time 等终态与聚合列。
+        merge_columns = (
+            "root_span_id",
+            "name",
+            "source",
+            "user_id",
+            "session_id",
+            "capture_mode",
+            "input",
+            "start_time",
+            "metadata",
+        )
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["trace_id"],
+            set_={trace_columns[key]: stmt.excluded[key] for key in merge_columns},
         )
         await s.execute(stmt)
 
@@ -358,13 +373,37 @@ class BatchWriter:
                              WHERE s.trace_id = t.trace_id AND l.cost IS NULL)
             WHERE t.trace_id = :trace_id
         """).bindparams(bindparam("output", type_=JSONB))
-        await s.execute(stmt, {
+        params = {
             "trace_id": record["trace_id"],
             "status": record.get("status") or "succeeded",
             "output": _jsonable(record.get("output")),
             "end_time": end_time,
             "duration_ms": record.get("duration_ms"),
-        })
+        }
+        result = await s.execute(stmt, params)
+        if result.rowcount == 0:
+            await s.execute(
+                pg_insert(Trace.__table__)
+                .values(
+                    tenant_id=record["tenant_id"],
+                    trace_id=record["trace_id"],
+                    root_span_id=record.get("root_span_id"),
+                    name=record.get("name") or "",
+                    source=record.get("source") or "unknown",
+                    user_id=record.get("user_id"),
+                    session_id=record.get("session_id"),
+                    status=record.get("status") or "succeeded",
+                    capture_mode=record.get("capture_mode") or "REDACTED",
+                    input=_jsonable(record.get("input")),
+                    output=_jsonable(record.get("output")),
+                    start_time=record.get("start_time") or datetime.now(timezone.utc),
+                    end_time=end_time,
+                    duration_ms=record.get("duration_ms"),
+                    metadata=_jsonable(record.get("metadata") or {}),
+                )
+                .on_conflict_do_nothing(index_elements=["trace_id"])
+            )
+            await s.execute(stmt, params)
 
         root_span_id = record.get("root_span_id")
         if root_span_id:

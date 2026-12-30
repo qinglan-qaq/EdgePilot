@@ -181,3 +181,151 @@ async def test_auto_uses_key_encrypted_on_model_config(monkeypatch):
     assert resp.provider == "deepseek"
     assert seen["api_key"] == "sk-from-row"
     assert client.effective_mode == "real"
+
+
+# ---------------------------------------------------------------- Task 6: 模型配置绑定
+
+import types
+
+from app.agents.llm import LLMResponse
+from app.schemas.model import ModelOut
+from app.services.model_service import ModelService
+from tests.conftest import TENANT
+
+
+def test_model_config_without_key_does_not_fallback_to_platform_key(monkeypatch):
+    import app.agents.llm as llm_mod
+
+    monkeypatch.setattr(
+        llm_mod,
+        "get_settings",
+        lambda: types.SimpleNamespace(deepseek_api_key="platform-key"),
+    )
+    client = LLMClient(mode="real")
+    assert client._resolve_api_key({"api_key_enc": None}) == ""
+    assert "has_api_key" in ModelOut.model_fields
+
+
+@pytest.mark.asyncio
+async def test_model_out_has_api_key_flag_and_test_connection_uses_configured_source(
+    monkeypatch, session
+):
+    from app.core.tenancy import reset_tenant_id, set_tenant_id
+
+    token = set_tenant_id(TENANT)
+    try:
+        service = ModelService(session)
+        row = await service.create(
+            tenant_id=TENANT,
+            name="deepseek-demo",
+            model_type="llm",
+            provider="deepseek",
+            model_name="deepseek-flash",
+            base_url="https://api.deepseek.com",
+            api_key="sk-test-demo",
+        )
+        dumped = ModelOut.model_validate(row).model_dump()
+        assert dumped["has_api_key"] is True
+        assert "api_key" not in dumped
+        assert "api_key_enc" not in dumped
+        assert "sk-test-demo" not in str(dumped)
+        assert row.api_key_enc
+
+        class FakeLLMClient:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+            async def chat(self, messages, **kwargs):
+                return LLMResponse(content="OK", model_name="deepseek-flash", provider="deepseek")
+
+        monkeypatch.setattr("app.services.model_service.LLMClient", FakeLLMClient)
+        result = await service.test_connection(row.id)
+        assert result["ok"] is True
+        assert result["model"] == "deepseek-flash"
+    finally:
+        reset_tenant_id(token)
+
+
+def _capture_provider_kwargs(monkeypatch):
+    seen: dict = {}
+
+    class FakeCompletions:
+        async def create(self, **kwargs):
+            seen.update(kwargs)
+            return types.SimpleNamespace(
+                choices=[
+                    types.SimpleNamespace(
+                        message=types.SimpleNamespace(content="OK"),
+                        finish_reason="stop",
+                    )
+                ],
+                usage=None,
+                id="req-1",
+            )
+
+    fake_client = types.SimpleNamespace(
+        chat=types.SimpleNamespace(completions=FakeCompletions())
+    )
+    return seen, fake_client
+
+
+@pytest.mark.asyncio
+async def test_deepseek_real_call_disables_thinking_by_default(monkeypatch):
+    client = LLMClient(mode="real", api_key="sk-x", timeout_s=0.01)
+    seen, fake_client = _capture_provider_kwargs(monkeypatch)
+    monkeypatch.setattr(client, "_get_client", lambda api_key, base_url: fake_client)
+    resp = await client.chat(
+        [{"role": "user", "content": "hi"}],
+        model_config={"provider": "deepseek", "model_name": "deepseek-flash", "params": {}},
+    )
+    assert resp.content == "OK"
+    assert "thinking" not in seen
+    assert seen["extra_body"]["thinking"] == {"type": "disabled"}
+
+
+@pytest.mark.asyncio
+async def test_call_model_sends_deepseek_thinking_via_extra_body(monkeypatch):
+    """回归：thinking 等 DeepSeek 自定义参数不能作为直接 kwarg 传给 OpenAI SDK。"""
+    client = LLMClient(mode="real", api_key="sk-x", timeout_s=0.01)
+    seen, fake_client = _capture_provider_kwargs(monkeypatch)
+    monkeypatch.setattr(client, "_get_client", lambda api_key, base_url: fake_client)
+
+    await client._call_model(
+        api_key="sk-x",
+        base_url="https://api.deepseek.com",
+        model="deepseek-flash",
+        messages=[{"role": "user", "content": "hi"}],
+        temperature=0.0,
+        response_schema=None,
+        tools=None,
+        provider="deepseek",
+        model_config={"provider": "deepseek", "model_name": "deepseek-flash", "params": {}},
+    )
+
+    assert "thinking" not in seen
+    assert "reasoning_effort" not in seen
+    assert seen["extra_body"] == {"thinking": {"type": "disabled"}}
+
+
+@pytest.mark.asyncio
+async def test_model_config_params_override_thinking_flag(monkeypatch):
+    client = LLMClient(mode="real", api_key="sk-x", timeout_s=0.01)
+    seen, fake_client = _capture_provider_kwargs(monkeypatch)
+    monkeypatch.setattr(client, "_get_client", lambda api_key, base_url: fake_client)
+    await client.chat(
+        [{"role": "user", "content": "hi"}],
+        model_config={
+            "provider": "deepseek",
+            "model_name": "deepseek-flash",
+            "params": {
+                "thinking": {"type": "enabled"},
+                "reasoning_effort": "high",
+                "max_tokens": 64,
+            },
+        },
+    )
+    assert "thinking" not in seen
+    assert "reasoning_effort" not in seen
+    assert seen["extra_body"]["thinking"] == {"type": "enabled"}
+    assert seen["extra_body"]["reasoning_effort"] == "high"
+    assert seen["max_tokens"] == 64

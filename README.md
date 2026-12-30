@@ -180,9 +180,9 @@ Token 预算在每轮波次结束（`assess` 节点）后统一校验，用于�
 
 ### 3.5 业务验证闭环：MQTT、视觉与检索
 
-- **MQTT + SQLite Outbox**：edge-agent 注册、5s 心跳、LWT 离线状态；事件 QoS1 上行；断网时写入 SQLite WAL `pending_messages`，`seq` 自增，重连后严格按 seq 升序补发。投递语义是至少一次，但当前在 paho 入队并返回 `rc=0` 后立即 `ack`，**没有等待 PUBACK**；该行为是已知生产缺口。控制面 MQTT 客户端队列默认 1000，满时直接丢弃并计数；Redis 按 `(tenant_id, node_key, msg_id)` 去重，PG 事件表再用 `(tenant_id, dedup_key)` 唯一约束兜底。
+- **MQTT + SQLite Outbox**：edge-agent 注册、5s 心跳、LWT 离线状态；事件 QoS1 上行；断网时写入 SQLite WAL `pending_messages`，`seq` 自增，重连后严格按 seq 升序补发；发布后等待 PUBACK/回调确认，带 in-flight 和重试上限。控制面 MQTT 使用手动 ACK（数据库提交后确认）与持久化已处理消息表兜底幂等；Redis 按 `(tenant_id, node_key, msg_id)` 去重，PG 事件表再用 `(tenant_id, dedup_key)` 唯一约束兜底。持久化 DLQ、共享订阅公平性和队列满策略仍待补。
 - **Vision 事件源**：`vision-service` 是独立 FastAPI 服务，只接受视频文件上传；按帧步长抽帧后加载 Ultralytics 预训练 `yolo11n.pt` 在 CPU 上推理（`imgsz=640`、默认 `conf=0.6`、`device=cpu`），生成 `vision-result/v1` artifact、快照和视觉事件；`person` 置信度 ≥ 0.6 且满足冷却后事件可自动触发同名已发布工作流。它不是 RTSP 实时流推理；`backend/app/adapters/rtsp.py` 只做设备探测/单帧抓图。
-- **知识库检索**：PostgreSQL 全文（`simple`）+ `pg_trgm` 词相似度 + 可选 pgvector 向量腿，按 RRF `sum(1/(k+rank))` 融合，`k=60`。当前 `NullEmbeddingProvider` / `NullRerankerProvider` 使向量腿跳过、重排不可用；返回会明确标记 `vector_unavailable` / `reranker_unavailable`，不以零值或随机向量填充缺失评分。
+- **知识库检索**：PostgreSQL 全文（`simple`）+ `pg_trgm` 词相似度 + 可选 pgvector 向量腿，按 RRF `sum(1/(k+rank))` 融合，`k=60`。`RAG_SERVICE_URL` 为空时使用 `NullEmbeddingProvider` / `NullRerankerProvider` 并标记 `vector_unavailable` / `reranker_unavailable`；配置本地 `rag-service` 后启用真实 1024 维 CPU embedding 与 `bge-reranker-large` 重排，不以零值或随机向量填充缺失评分。
 
 ---
 
@@ -190,10 +190,12 @@ Token 预算在每轮波次结束（`assess` 节点）后统一校验，用于�
 
 ### 4.1 真实实现
 
-- 工作流 DSL、条件分支、人工审批、异步执行与恢复；节点租约、心跳、重试与 Celery Beat 扫描。
-- LangGraph Supervisor 与 `Send` 并行扇出；`LLMClient` 的 `real` / `mock` / `auto` 模式；结构化输出校验与一次纠错重试。
-- Trace/Span/Event、Redis Live、SSE；JWT/RBAC/租户过滤；MQTT QoS1 与 edge-agent SQLite Outbox。
-- `vision-service` 的真实 YOLO11n CPU 视频推理；PostgreSQL 全文、`pg_trgm` 与 RRF 检索融合。
+- 工作流 DSL、条件分支、人工审批、异步执行与恢复；节点租约 fencing、心跳、重试上限、stale 重投上限与 Celery Beat 扫描。
+- LangGraph Supervisor 与 `Send` 并行扇出；`LLMClient` 的 `real` / `mock` / `auto` 模式；结构化输出校验与一次纠错重试；租户模型配置解析、Key 加密存储与审计。
+- 本地 CPU `rag-service`（BGE embedding/rerank）、知识库检索五路分数与 `/knowledge/ask` 带引用问答；模型配置页面与知识库问答页面。
+- Trace/Span/Event、Redis Live、SSE、FULL 采集模式权限与查看审计；JWT/RBAC/租户过滤；MQTT 手动 ACK 与持久化幂等；edge-agent SQLite Outbox 等待 PUBACK。
+- `vision-service` 的真实 YOLO11n CPU 视频推理与任务 claim/CAS；PostgreSQL 全文、`pg_trgm` 与 RRF 检索融合。
+- 安全默认值：Vision Token、`/metrics` Bearer Token、MQTT 认证、Compose 端口回环绑定、离线包白名单与可选 vision 附加包；CI 覆盖全部子系统。
 
 ### 4.2 Mock / 演示数据
 
@@ -202,7 +204,7 @@ Token 预算在每轮波次结束（`assess` 节点）后统一校验，用于�
 
 ### 4.3 部分实现
 
-- 知识库 `NullEmbeddingProvider` / `NullRerankerProvider`：向量腿跳过、重排不可用，检索仅使用全文与 trigram 腿。
+- 默认未配置 `RAG_SERVICE_URL` 时仍使用 `NullEmbeddingProvider` / `NullRerankerProvider`；配置本地 `rag-service` 后启用真实向量与重排，旧文档需执行 `reindex_knowledge.py` 回填向量。
 - LLM 自主 tool-calling 未接入，工具只在工作流 `tool` 节点执行；Agent 工具绑定 allowlist 未在执行时强制；发布版本快照与 Prompt 版本不参与实际执行。
 - 报告构建器 `build_report` 未接入 Supervisor finalize，目前只由测试/E2E 使用；LangGraph 未显式设置 `recursion_limit`，循环仅靠 `max_replans` / `max_agent_calls` 约束。
 - MQTT 下行命令控制面可发布，edge-agent 未注册命令处理器；`register_harness_tools` 无生产调用者，默认 registry 不含 `harness.*`。
@@ -210,11 +212,12 @@ Token 预算在每轮波次结束（`assess` 节点）后统一校验，用于�
 
 ### 4.4 关键生产缺口
 
-- **认证与运维安全**：登录/刷新限流未挂路由；`/metrics` 无鉴权；`/health` 只探活，不检查 PG/Redis/RabbitMQ/MQTT；`OBS_CAPTURE_MODE=FULL` 无管理员门禁与查看审计。
-- **消息可靠性**：edge outbox 在 paho 入队并返回 `rc=0` 后即 ack，早于 PUBACK；backend MQTT 有界队列满时直接丢弃。
+- **认证与运维安全**：登录/刷新限流未挂路由；`/health` 只探活，不检查 PG/Redis/RabbitMQ/MQTT；Redis 口令仍可选（默认仅回环绑定）；`/ready` 依赖检查与独立 migration job 未实现。
+- **消息可靠性**：后端尚无持久化 DLQ，共享订阅/单活消费公平性、edge 端墙钟 PUBACK 超时仍待补；后端 MQTT 有界队列满时策略需继续收紧。
 - **多租户**：租户隔离为应用层 `tenant_id` 过滤，不是数据库 RLS；MQTT 上行固定默认租户；登录 email 全局查询，跨租户同名 email 有歧义。
-- **工作流与观测**：stale 重投没有次数上限，也没有真实 broker 的端到端任务测试；驳回/审批超时时 approval span 不会被补关，仍停在 `waiting_approval`。
-- **交付与 CI**：离线包不含 vision 镜像与权重；CI 只跑后端，未覆盖 vision/web/edge-agent。
+- **工作流与观测**：驳回/审批超时时 approval span 不会被补关，仍停在 `waiting_approval`；SSE 流期间请求会话生命周期和 retention 定时调度仍待完善。
+- **OmniHarness**：跨进程 workspace 锁、Swarm merge 验证移出长锁、Go edge-daemon 部分能力仍待补；`allowlist_proxy` 等 PARTIAL 以 OmniHarness README 为准。
+- **交付与测试**：离线包默认不含 vision（需 `scripts/offline_pack.sh --vision` 附加镜像与权重）；完整后端全量回归尚未完成一次全绿记录；仓库根目录暂无 `LICENSE`。
 
 > **OmniHarness 的 PARTIAL 不在本表重复**：`allowlist_proxy` 返回 `not_implemented`、Go daemon 只收发 `full/chunks`、控制面拒绝 `SANDBOX_LIVE`、重启后控制动作 404、单进程 `_handles` 等边界，以 [OmniHarness/README.md](./OmniHarness/README.md) 为准。
 
@@ -261,10 +264,16 @@ curl -X POST http://127.0.0.1:8001/v1/models/reload
 ```bash
 make test                 # backend 全量（需要 PostgreSQL 测试库 + Redis）
 make e2e                  # backend e2e marker
+make test-vision          # vision-service（真实权重用例默认跳过）
 make test-edge            # edge-agent
-(cd vision-service && python -m pytest -q)
-(cd web && npm test)
+make test-omni            # OmniHarness 非 Docker 用例
+make test-go              # Go edge-daemon
+make test-web             # 前端单测 + 生产构建
+make compose-config       # 用 .env.example 校验 base + observability compose
+make offline-dry-run      # 离线包前置检查
 ```
+
+CI 覆盖上述全部子系统（见 `.github/workflows/ci.yml`）。
 
 ### 5.3 目录导览
 

@@ -17,6 +17,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.core.exceptions import Conflict, Forbidden, NotFound
 from app.core.tenancy import get_tenant_id, reset_tenant_id, set_tenant_id
 from app.models.run import WorkflowNodeRun, WorkflowRun
@@ -464,6 +465,8 @@ class RunService:
             run.status = "running"
             run.finished_at = None
             run.error = None
+            # 审批恢复开启新的执行段，重置连续 stale 重投计数。
+            run.stale_requeue_count = 0
             await self.session.commit()
 
             await AuditService.write(
@@ -638,6 +641,73 @@ async def find_stale_runs(
     return [int(row) for row in rows]
 
 
+
+async def reclaim_stale_runs(
+    session: AsyncSession,
+    *,
+    older_than_s: int = 60,
+    max_requeues: int | None = None,
+    now: datetime | None = None,
+) -> tuple[list[int], list[int]]:
+    """回收心跳过期的 running 运行：未超限则计数并重投，超限则收敛失败。
+
+    返回 ``(requeued_run_ids, failed_run_ids)``。每个候选运行单独加锁提交，
+    并发扫描不会对同一次 stale 重复计数；超过 ``max_requeues``（默认取
+    ``workflow_stale_max_requeues``）的运行落 ``failed(stale_exceeded)``。
+    """
+    now_value = now or datetime.now(timezone.utc)
+    if now_value.tzinfo is None:
+        now_value = now_value.replace(tzinfo=timezone.utc)
+    limit = (
+        int(max_requeues)
+        if max_requeues is not None
+        else int(get_settings().workflow_stale_max_requeues)
+    )
+    stale_ids = await find_stale_runs(
+        session, older_than_s=older_than_s, now=now_value
+    )
+    requeued: list[int] = []
+    failed: list[int] = []
+    for run_id in stale_ids:
+        run = await session.scalar(
+            select(WorkflowRun)
+            .where(WorkflowRun.id == run_id)
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+        if run is None or run.status != "running":
+            continue
+        token = set_tenant_id(run.tenant_id)
+        try:
+            count = int(run.stale_requeue_count or 0)
+            if count >= limit:
+                run.status = "failed"
+                run.error = "stale_exceeded"
+                run.finished_at = now_value
+                rows = (
+                    await session.scalars(
+                        select(WorkflowNodeRun)
+                        .where(WorkflowNodeRun.run_id == run_id)
+                        .execution_options(populate_existing=True)
+                    )
+                ).all()
+                for row in rows:
+                    if row.status in NON_TERMINAL_STATUSES:
+                        row.status = "skipped"
+                        row.finished_at = now_value
+                await session.commit()
+                _close_run_trace(run, "failed")
+                failed.append(run_id)
+            else:
+                run.stale_requeue_count = count + 1
+                await session.commit()
+                requeued.append(run_id)
+        finally:
+            reset_tenant_id(token)
+    return requeued, failed
+
+
+
 __all__ = [
     "NON_TERMINAL_STATUSES",
     "RunContext",
@@ -647,4 +717,5 @@ __all__ = [
     "expire_waiting_approvals",
     "find_stale_runs",
     "order_node_runs",
+    "reclaim_stale_runs",
 ]

@@ -9,6 +9,7 @@ from app.models.event import VisionEvent
 from app.models.harness import HarnessRun
 from app.models.knowledge import KnowledgeChunk
 from app.models.model_config import ModelConfig
+from app.models.mqtt import MqttProcessedMessage
 from app.models.run import AgentRun, WorkflowNodeRun, WorkflowRun
 from app.models.tool import Tool
 from app.models.user import User
@@ -21,6 +22,7 @@ __all__ = [
     "TimestampMixin",
     "User",
     "ModelConfig",
+    "MqttProcessedMessage",
     "Tool",
     "Agent",
     "AgentVersion",

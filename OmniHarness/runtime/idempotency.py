@@ -44,10 +44,15 @@ import asyncio
 import hashlib
 import inspect
 import json
+import logging
 import time
+import uuid
+from datetime import datetime, timezone
 from typing import Any
 
 from .models import HarnessError, ToolContext, ToolResult
+
+logger = logging.getLogger(__name__)
 
 _RUNNING = "running"
 _SUCCEEDED = "succeeded"
@@ -93,11 +98,13 @@ class IdempotentToolWrapper:
         *,
         in_flight_timeout: float = 30.0,
         poll_interval: float = 0.05,
+        lease_ttl: float = 30.0,
     ) -> None:
         self.registry = registry
         self.store = store
         self.in_flight_timeout = max(float(in_flight_timeout), 0.0)
         self.poll_interval = max(float(poll_interval), 0.0)
+        self.lease_ttl = max(float(lease_ttl), 0.0)
         self._locks: dict[str, asyncio.Lock] = {}
 
     # -- public API --------------------------------------------------------
@@ -128,11 +135,13 @@ class IdempotentToolWrapper:
             )
 
         key = self._key(run_id, step_id, tool_name, args)
+        owner_token = uuid.uuid4().hex
         outcome, payload = await self._claim_or_reuse(
             key=key,
             run_id=run_id,
             step_id=step_id,
             force=force,
+            owner_token=owner_token,
         )
         if outcome == _DONE:
             return payload
@@ -149,7 +158,8 @@ class IdempotentToolWrapper:
         except BaseException as exc:
             # Record the failed attempt before surfacing the error (including
             # cancellation).  Overwriting ``running`` is the "always clear
-            # running" step.
+            # running" step; a stale owner's late write is rejected by the
+            # store's owner-token settlement guard.
             error_code = getattr(exc, "code", None) or "tool_error"
             await self._settle(
                 key,
@@ -166,6 +176,7 @@ class IdempotentToolWrapper:
                     "attempts": attempt,
                     "forced": forced,
                 },
+                owner_token=owner_token,
             )
             raise
 
@@ -184,6 +195,7 @@ class IdempotentToolWrapper:
             step_id,
             _SUCCEEDED if result.ok else _FAILED,
             record,
+            owner_token=owner_token,
         )
         return result.model_copy(
             update={
@@ -212,6 +224,7 @@ class IdempotentToolWrapper:
         run_id: str,
         step_id: str,
         force: bool,
+        owner_token: str,
     ) -> tuple[str, Any]:
         """Decide under the per-key lock, then release it before executing.
 
@@ -240,9 +253,11 @@ class IdempotentToolWrapper:
                         forced = True
                         expected_status = _FAILED
                     else:
-                        # ``running`` (or any unknown in-flight state) is owned
-                        # by another attempt; poll outside the lock.
-                        return _WAIT, None
+                        # ``running`` owned by another attempt; only take over
+                        # when its lease has expired.
+                        if not self._lease_expired(key):
+                            return _WAIT, None
+                        expected_status = _RUNNING
 
                 if self.store.claim_idempotent(
                     key,
@@ -250,9 +265,32 @@ class IdempotentToolWrapper:
                     step_id,
                     {"attempts": attempt, "forced": forced},
                     expected_status=expected_status,
+                    owner_token=owner_token,
+                    lease_seconds=self.lease_ttl,
                 ):
                     return _EXECUTE, (attempt, forced)
                 # Lost an atomic claim race; re-read and decide again.
+
+    def _lease_expired(self, key: str) -> bool:
+        reader = getattr(self.store, "get_idempotent_lease", None)
+        if not callable(reader):
+            # Stores without lease metadata fall back to never expiring.
+            return False
+        row = reader(key)
+        if row is None:
+            return False
+        expires = row.get("lease_expires_at")
+        if not isinstance(expires, str) or not expires:
+            return False
+        try:
+            deadline = datetime.fromisoformat(
+                expires.replace("Z", "+00:00")
+            )
+        except ValueError:
+            return False
+        if deadline.tzinfo is None:
+            deadline = deadline.replace(tzinfo=timezone.utc)
+        return deadline <= datetime.now(timezone.utc)
 
     async def _settle(
         self,
@@ -261,9 +299,27 @@ class IdempotentToolWrapper:
         step_id: str,
         status: str,
         record: dict,
+        *,
+        owner_token: str,
     ) -> None:
-        """Re-acquire the per-key lock and overwrite ``running`` with the outcome."""
+        """Settle ``running`` only while this owner still holds the lease."""
         async with self._lock_for(key):
+            settler = getattr(self.store, "settle_idempotent", None)
+            if callable(settler):
+                settled = settler(
+                    key,
+                    run_id,
+                    step_id,
+                    status,
+                    record,
+                    owner_token=owner_token,
+                )
+                if not settled:
+                    logger.warning(
+                        "idempotency_stale_owner: settlement rejected for %s",
+                        key,
+                    )
+                return
             self.store.put_idempotent(
                 key, run_id, step_id, status, record
             )
