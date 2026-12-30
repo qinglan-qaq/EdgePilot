@@ -107,8 +107,8 @@ async def test_old_worker_write_rejected_after_lease_takeover(
     engine._lease_tokens[node.id] = "old-token"
     task = engine._start_heartbeat(node.id)
     assert task is not None
-    await asyncio.sleep(0.05)
-    await engine._stop_heartbeat(task)
+    # 租约不匹配时心跳循环应在首次更新命中 0 行后立即退出。
+    await asyncio.wait_for(task, timeout=1.0)
     await session.refresh(node)
     assert node.heartbeat_at == old_heartbeat
 
