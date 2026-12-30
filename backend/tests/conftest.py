@@ -14,6 +14,9 @@ import os
 # ENV 强制覆盖为 test，测试绝不能继承外部 shell 的 dev/prod 标识。
 # 下面两个密钥仅用于测试，禁止在任何非测试环境复用。
 os.environ["ENV"] = "test"
+os.environ["LLM_MODE"] = "mock"
+os.environ["DEEPSEEK_API_KEY"] = ""
+os.environ["RAG_SERVICE_URL"] = ""
 os.environ.setdefault("JWT_SECRET", "test-jwt-secret-0123456789abcdef0123456789")
 os.environ.setdefault(
     "SECRET_ENCRYPTION_KEY", "IBY1pyFmYnlOPALuciV6j_e86a9dMpR3L4du8iyw6P8="
