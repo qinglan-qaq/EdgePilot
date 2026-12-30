@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     # 测试夹具会关闭；生产开启但 enqueue 失败只告警，绝不影响 API。
     celery_enabled: bool = True
     workflow_stale_after_s: int = 60
+    workflow_stale_max_requeues: int = 3
     workflow_scan_interval_s: int = 60
     mqtt_host: str = "localhost"
     mqtt_port: int = 1883

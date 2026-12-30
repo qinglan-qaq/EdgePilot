@@ -23,7 +23,7 @@ from app.db import get_session_factory
 from app.models.run import WorkflowRun
 from app.services.run_service import (
     expire_waiting_approvals,
-    find_stale_runs,
+    reclaim_stale_runs,
 )
 from app.worker import celery_app, run_in_worker_loop
 from app.observability.propagation import TRACE_KWARG, trace_payload_from_current
@@ -158,12 +158,16 @@ def scan_approval_timeouts() -> dict[str, Any]:
 
 
 async def enqueue_stale_runs() -> list[int]:
-    """查找心跳过期的 running 运行并重新投递；返回成功入队的 id。"""
+    """回收心跳过期的 running 运行并重投未超限者；返回成功入队的 id。"""
+    settings = get_settings()
     async with get_session_factory()() as session:
-        stale_ids = await find_stale_runs(
+        stale_ids, failed_ids = await reclaim_stale_runs(
             session,
-            older_than_s=get_settings().workflow_stale_after_s,
+            older_than_s=settings.workflow_stale_after_s,
+            max_requeues=settings.workflow_stale_max_requeues,
         )
+    if failed_ids:
+        logger.warning("stale 重投超过上限，运行已收敛失败: %s", failed_ids)
 
     enqueued: list[int] = []
     for run_id in stale_ids:
