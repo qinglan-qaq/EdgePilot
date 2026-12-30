@@ -546,3 +546,20 @@ MANUALS: list[tuple[str, str, str]] = [
 """,
     ),
 ]
+
+# P0-G 受控演示语料：从 MANUALS 中按文件名选取 8 篇作为固定演示子集，
+# 其余手册保留，仅不进入受控演示语料。
+DEMO_MANUAL_FILENAMES: tuple[str, ...] = (
+    "manual-device-inspection.md",
+    "manual-vision-alarm.md",
+    "manual-event-triage.md",
+    "manual-fire-access.md",
+    "manual-crowd-control.md",
+    "manual-node-onboarding.md",
+    "manual-power-backup.md",
+    "manual-incident-response.md",
+)
+
+DEMO_MANUALS: list[tuple[str, str, str]] = [
+    manual for manual in MANUALS if manual[0] in DEMO_MANUAL_FILENAMES
+]
