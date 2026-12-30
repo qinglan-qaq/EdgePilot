@@ -36,10 +36,16 @@ services:
 
   mosquitto:
     image: eclipse-mosquitto:2
+    environment:
+      MQTT_USERNAME: ${MQTT_USERNAME:?MQTT_USERNAME must be set (no default)}
+      MQTT_PASSWORD: ${MQTT_PASSWORD:?MQTT_PASSWORD must be set (no default)}
+    # 启动脚本按环境变量生成 passwd/ACL；默认 allow_anonymous false。
+    entrypoint: ["/bin/sh", "/mosquitto/config/entrypoint.sh"]
     ports:
       - "127.0.0.1:1883:1883"
     volumes:
       - ../mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - ../mosquitto/entrypoint.sh:/mosquitto/config/entrypoint.sh:ro
       - mosquitto_data:/mosquitto/data
 
   rabbitmq:
@@ -75,6 +81,8 @@ services:
       REDIS_URL: redis://redis:6379/0
       RABBITMQ_URL: amqp://${RABBITMQ_DEFAULT_USER:-edgepilot}:${RABBITMQ_DEFAULT_PASS:?RABBITMQ_DEFAULT_PASS must be set (no default)}@rabbitmq:5672//
       MQTT_HOST: mosquitto
+      MQTT_USERNAME: ${MQTT_USERNAME:?MQTT_USERNAME must be set (no default)}
+      MQTT_PASSWORD: ${MQTT_PASSWORD:?MQTT_PASSWORD must be set (no default)}
       MQTT_ENABLED: "true"
       OBS_ENABLED: "true"
       OBS_CAPTURE_MODE: REDACTED

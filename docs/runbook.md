@@ -339,7 +339,9 @@ $COMPOSE exec -T postgres pg_restore -U edgepilot -d edgepilot --clean --if-exis
 - 默认采集模式 `REDACTED`；查看完整 prompt/工具参数需要 `FULL` 且写审计。
 - 所有写操作按角色鉴权；跨租户访问返回 404。
 - MQTT 默认关闭匿名（`allow_anonymous false`）；凭据由 `MQTT_USERNAME` /
-  `MQTT_PASSWORD` 提供，生产应启用 TLS 并更换默认凭据。
+  `MQTT_PASSWORD` 提供并生成最小 ACL（`edge/#`），api 与 edge-agent 使用同一组
+  环境变量，生产应启用 TLS 并更换默认凭据。`MQTT_ENABLED=true` 时后端在非
+  test 环境缺少凭据会启动失败。
 - 离线包导入后不要加 `--build`；镜像已随包提供，目标机通常没有构建上下文。
 
 ## 12. 验收命令

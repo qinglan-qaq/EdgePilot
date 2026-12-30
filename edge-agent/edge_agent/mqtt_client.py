@@ -55,6 +55,8 @@ class MqttClient:
 
         factory = client_factory or _default_client_factory
         self._client = factory(client_id=f"edge-agent-{config.node_key}")
+        if config.mqtt_username:
+            self._client.username_pw_set(config.mqtt_username, config.mqtt_password or None)
         self._client.will_set(
             status_topic(config.node_key), payload="offline", qos=1, retain=True
         )

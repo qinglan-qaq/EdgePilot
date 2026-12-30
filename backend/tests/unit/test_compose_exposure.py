@@ -52,3 +52,21 @@ def test_env_example_provides_compose_credentials():
         "VISION_SERVICE_TOKEN",
     ):
         assert values.get(key), key
+
+
+def test_mosquitto_disables_anonymous_and_requires_credentials():
+    doc = _load("docker/compose/docker-compose.yml")
+    env = doc["services"]["mosquitto"]["environment"]
+    assert env["MQTT_USERNAME"].startswith("${MQTT_USERNAME:?")
+    assert env["MQTT_PASSWORD"].startswith("${MQTT_PASSWORD:?")
+    api_env = doc["services"]["api"]["environment"]
+    assert api_env["MQTT_USERNAME"].startswith("${MQTT_USERNAME:?")
+    assert api_env["MQTT_PASSWORD"].startswith("${MQTT_PASSWORD:?")
+
+    conf = (ROOT / "docker/mosquitto/mosquitto.conf").read_text(encoding="utf-8")
+    assert "allow_anonymous false" in conf
+    assert "password_file" in conf
+    assert "acl_file" in conf
+    script = (ROOT / "docker/mosquitto/entrypoint.sh").read_text(encoding="utf-8")
+    assert "mosquitto_passwd" in script
+    assert "exec" in script and "mosquitto" in script

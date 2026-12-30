@@ -90,6 +90,7 @@ cp -n docker/compose/.env.example docker/compose/.env
 | `JWT_SECRET` | 登录 JWT 签名密钥 |
 | `SECRET_ENCRYPTION_KEY` | Fernet 密钥，用于解密 `api_key_enc`；丢失则已有模型密钥不可用 |
 | `RABBITMQ_DEFAULT_PASS` | RabbitMQ 口令；必填，生产替换 |
+| `MQTT_USERNAME` / `MQTT_PASSWORD` | Mosquitto 与 api/edge-agent 的 MQTT 凭据；必填，生产替换 |
 | `GRAFANA_ADMIN_PASSWORD` | 仅观测 profile；必填 |
 | `METRICS_TOKEN` | `/metrics` 与 Prometheus 抓取使用的 Bearer 令牌；必填，生产替换 |
 | `VISION_SERVICE_TOKEN` | 后端与 vision-service 共享令牌；必填，生产替换 |

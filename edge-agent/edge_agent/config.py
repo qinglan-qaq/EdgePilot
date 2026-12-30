@@ -37,6 +37,8 @@ class AgentConfig:
     node_key: str
     mqtt_host: str = DEFAULT_MQTT_HOST
     mqtt_port: int = DEFAULT_MQTT_PORT
+    mqtt_username: str = ""
+    mqtt_password: str = ""
     heartbeat_s: float = DEFAULT_HEARTBEAT_S
     agent_version: str = AGENT_VERSION
     simulate: bool = False
@@ -60,6 +62,8 @@ class AgentConfig:
         object.__setattr__(self, "node_key", node_key)
         object.__setattr__(self, "heartbeat_s", float(self.heartbeat_s))
         object.__setattr__(self, "mqtt_port", int(self.mqtt_port))
+        object.__setattr__(self, "mqtt_username", str(self.mqtt_username or ""))
+        object.__setattr__(self, "mqtt_password", str(self.mqtt_password or ""))
         object.__setattr__(self, "outbox_path", outbox_path)
 
 
@@ -68,6 +72,8 @@ def load_config(
     node_key: str | None = None,
     mqtt_host: str | None = None,
     mqtt_port: int | None = None,
+    mqtt_username: str | None = None,
+    mqtt_password: str | None = None,
     heartbeat_s: float | None = None,
     outbox_path: str | Path | None = None,
     agent_version: str | None = None,
@@ -84,6 +90,16 @@ def load_config(
         if mqtt_port is not None
         else int(source.get("MQTT_PORT") or DEFAULT_MQTT_PORT)
     )
+    resolved_username = (
+        mqtt_username
+        if mqtt_username is not None
+        else (source.get("MQTT_USERNAME") or "")
+    )
+    resolved_password = (
+        mqtt_password
+        if mqtt_password is not None
+        else (source.get("MQTT_PASSWORD") or "")
+    )
     resolved_heartbeat = (
         heartbeat_s
         if heartbeat_s is not None
@@ -99,6 +115,8 @@ def load_config(
         node_key=resolved_node_key,
         mqtt_host=resolved_host,
         mqtt_port=resolved_port,
+        mqtt_username=resolved_username,
+        mqtt_password=resolved_password,
         heartbeat_s=resolved_heartbeat,
         agent_version=resolved_version,
         simulate=simulate,

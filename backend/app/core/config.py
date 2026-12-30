@@ -163,6 +163,9 @@ def validate_secret_settings(settings: Settings | None = None) -> None:
         except Exception:  # noqa: BLE001 - 只报告配置名，不打印 key 值
             problems.append("SECRET_ENCRYPTION_KEY is not a valid Fernet key")
 
+    if s.mqtt_enabled and (not s.mqtt_username or not s.mqtt_password):
+        problems.append("MQTT_USERNAME/MQTT_PASSWORD are required when MQTT_ENABLED=true")
+
     if problems:
         raise RuntimeError("insecure secret configuration: " + "; ".join(problems))
 
