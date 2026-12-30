@@ -29,3 +29,7 @@ class ModelConfig(TenantMixin, TimestampMixin, Base):
     input_price_per_1k: Mapped[Decimal | None] = mapped_column(Numeric(10, 6))
     output_price_per_1k: Mapped[Decimal | None] = mapped_column(Numeric(10, 6))
     cached_price_per_1k: Mapped[Decimal | None] = mapped_column(Numeric(10, 6))
+
+    @property
+    def has_api_key(self) -> bool:
+        return bool(self.api_key_enc)

@@ -58,6 +58,9 @@ class Settings(BaseSettings):
 
     llm_mode: str = "auto"  # real | mock | auto
     llm_fixture_dir: str = "tests/fixtures/llm"
+    llm_base_url: str = "https://api.deepseek.com"
+    llm_model: str = "deepseek-flash"
+    llm_thinking_disabled: bool = True
     deepseek_api_key: str = ""
     rag_service_url: str = ""
     rag_request_timeout_s: float = 30.0

@@ -60,5 +60,6 @@ class ModelOut(BaseModel):
     input_price_per_1k: Decimal | None
     output_price_per_1k: Decimal | None
     cached_price_per_1k: Decimal | None
+    has_api_key: bool = False
     created_at: datetime | None = None
     updated_at: datetime | None = None

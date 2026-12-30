@@ -4,6 +4,7 @@
 ``tenant_id``。密钥只在写入时用 Fernet 加密落库，读出路径不返回明文。
 """
 
+import time
 import uuid
 from decimal import Decimal
 from typing import Any
@@ -12,7 +13,8 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.crypto import encrypt_key
+from app.agents.llm import LLMClient
+from app.core.crypto import decrypt_key, encrypt_key
 from app.core.exceptions import Conflict, NotFound
 from app.core.tenancy import get_tenant_id
 from app.models.agent import Agent
@@ -148,11 +150,7 @@ class ModelService:
         await self.session.commit()
 
     async def test_connection(self, model_id: int) -> dict:
-        """连通性测试。
-
-        未知 provider 一律返回未就绪，绝不伪造成功；真实最小调用待
-        Task 10 的 LLMClient 落地后替换。
-        """
+        """连通性测试：mock 直接成功，其余发起真实最小调用并据实返回。"""
         row = await self.get(model_id)
 
         if row.provider == "mock":
@@ -160,6 +158,31 @@ class ModelService:
         if not row.api_key_enc:
             return {"ok": False, "latency_ms": 0, "error_code": "api_key_missing"}
 
-        # TODO(Task 10): LLMClient 落地后，这里发起真实的最小调用（如 1 token
-        # 完成请求）并据实返回延迟与错误码。
-        return {"ok": False, "latency_ms": 0, "error_code": "llm_client_not_ready"}
+        started = time.perf_counter()
+        try:
+            key = decrypt_key(row.api_key_enc)
+        except Exception:  # noqa: BLE001 - 不泄露密文，按密钥无效处理
+            return {
+                "ok": False,
+                "latency_ms": int((time.perf_counter() - started) * 1000),
+                "error_code": "api_key_invalid",
+            }
+
+        llm = LLMClient(
+            mode="real",
+            api_key=key,
+            base_url=row.base_url,
+            model_config=row,
+        )
+        resp = await llm.chat(
+            [{"role": "user", "content": "请只回复 OK"}],
+            temperature=0.0,
+        )
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        if resp.error_code:
+            return {
+                "ok": False,
+                "latency_ms": latency_ms,
+                "error_code": resp.error_code,
+            }
+        return {"ok": True, "latency_ms": latency_ms, "model": resp.model_name}

@@ -209,6 +209,7 @@ class LLMClient:
         fixture_name: str | None = None,
         api_key: str = "",
         base_url: str | None = None,
+        model_config: Any | None = None,
         timeout_s: float = 20.0,
         prompt_hash_fn: Callable[[list[dict]], str] | None = None,
     ) -> None:
@@ -223,6 +224,7 @@ class LLMClient:
         self.fixture_dir = fixture_dir
         self.fixture_name = fixture_name
         self.base_url = base_url
+        self._default_model_config = model_config
         self.timeout_s = timeout_s
         self.prompt_hash_fn = prompt_hash_fn
 
@@ -234,7 +236,9 @@ class LLMClient:
         self._degraded = False
         # 是否见过可用 key：显式参数 / model_config / settings 任一即可
         self._key_available = bool(
-            self._explicit_api_key or get_settings().deepseek_api_key
+            self._explicit_api_key
+            or _cfg_get(model_config, "api_key_enc")
+            or get_settings().deepseek_api_key
         )
 
     # ------------------------------------------------------------------ 状态
@@ -260,6 +264,8 @@ class LLMClient:
         model_config: Any | None = None,
     ) -> LLMResponse:
         """执行一次对话；任何失败都以 ``LLMResponse.error_code`` 返回。"""
+        if model_config is None:
+            model_config = self._default_model_config
         # auto 模式在选路前先看 model_config 是否带密钥（如 Task 11/12 直接传 ORM 行），
         # 否则会误判为"无 key"而直接走 mock。
         if self.mode == "auto" and not self._key_available and _cfg_get(model_config, "api_key_enc"):
@@ -392,7 +398,12 @@ class LLMClient:
             logger.warning("LLM real 模式缺少 API key（provider=%s）", provider)
             return _error_response("missing_api_key", provider, model_name), None
 
-        base_url = self.base_url or _cfg_get(model_config, "base_url")
+        settings = get_settings()
+        base_url = (
+            self.base_url
+            or _cfg_get(model_config, "base_url")
+            or settings.llm_base_url
+        )
         try:
             raw = await asyncio.wait_for(
                 self._call_model(
@@ -403,6 +414,8 @@ class LLMClient:
                     temperature=temperature,
                     response_schema=response_schema,
                     tools=tools,
+                    provider=provider,
+                    model_config=model_config,
                 ),
                 timeout=self.timeout_s,
             )
@@ -455,6 +468,8 @@ class LLMClient:
         temperature: float,
         response_schema: dict | None,
         tools: list[dict] | None,
+        provider: str = "deepseek",
+        model_config: Any | None = None,
     ) -> ProviderRawResponse:
         """调用 OpenAI 兼容接口；单测可 monkeypatch 本方法避免触网。"""
         client = self._get_client(api_key, base_url)
@@ -467,6 +482,17 @@ class LLMClient:
             kwargs["response_format"] = {"type": "json_object"}
         if tools:
             kwargs["tools"] = tools
+        params = _cfg_get(model_config, "params")
+        if isinstance(params, dict):
+            for key in ("thinking", "reasoning_effort", "max_tokens"):
+                if key in params:
+                    kwargs[key] = params[key]
+        if (
+            provider == "deepseek"
+            and get_settings().llm_thinking_disabled
+            and "thinking" not in kwargs
+        ):
+            kwargs["thinking"] = {"type": "disabled"}
 
         completion = await client.chat.completions.create(**kwargs)
         choices = getattr(completion, "choices", None) or []
@@ -514,23 +540,29 @@ class LLMClient:
         return None
 
     def _resolve_api_key(self, model_config: Any | None) -> str:
-        """key 优先级：显式参数 → model_config.api_key_enc → settings。"""
+        """key 优先级：显式参数 → model_config.api_key_enc → settings。
+
+        只要传入了 ``model_config``，就绝不回退平台 ``deepseek_api_key``，
+        避免租户配置缺 key 时静默使用平台密钥。
+        """
         if self._explicit_api_key:
             self._key_available = True
             return self._explicit_api_key
 
-        encrypted = _cfg_get(model_config, "api_key_enc")
-        if encrypted:
+        if model_config is not None:
+            encrypted = _cfg_get(model_config, "api_key_enc")
+            if not encrypted:
+                return ""
             try:
                 from app.core.crypto import decrypt_key
 
                 key = decrypt_key(str(encrypted))
-            except Exception as exc:  # noqa: BLE001 - 解密失败只降级到 settings
+            except Exception as exc:  # noqa: BLE001 - 解密失败不泄露密文，按缺 key 处理
                 logger.warning("model_config.api_key_enc 解密失败：%s", type(exc).__name__)
-                key = ""
+                return ""
             if key:
                 self._key_available = True
-                return key
+            return key
 
         key = get_settings().deepseek_api_key or ""
         if key:
@@ -550,7 +582,11 @@ class LLMClient:
         if not provider:
             provider = "mock" if self.effective_mode == "mock" else "deepseek"
         if not model_name:
-            model_name = "mock" if self.effective_mode == "mock" else "deepseek-chat"
+            model_name = (
+                "mock"
+                if self.effective_mode == "mock"
+                else (get_settings().llm_model or "deepseek-flash")
+            )
         return str(provider), str(model_name)
 
     @staticmethod
