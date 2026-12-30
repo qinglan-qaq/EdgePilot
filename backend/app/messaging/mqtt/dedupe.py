@@ -1,8 +1,9 @@
 """MQTT 消息去重。
 
 主实现是 Redis ``SET NX EX``（默认 24h）；Redis 不可用时降级为进程内有界
-LRU，保证业务不被去重基础设施阻塞。测试可直接注入 :class:`MemoryDedupe`。
-本项目不新增去重表。
+LRU，保证业务不被去重基础设施阻塞。持久化幂等由业务库
+``mqtt_processed_messages`` 表兜底；处理失败时调用 ``release`` 释放快速 claim，
+避免重投被误判为重复。测试可直接注入 :class:`MemoryDedupe`。
 """
 
 from __future__ import annotations
@@ -61,6 +62,10 @@ class MemoryDedupe:
 
     async def close(self) -> None:
         self._entries.clear()
+
+    async def release(self, key: str) -> None:
+        """释放未成功处理的 claim，使重投消息可再次处理。"""
+        self._entries.pop(key, None)
 
     def _purge(self, now: float) -> None:
         expired = [key for key, expiry in self._entries.items() if expiry <= now]
@@ -123,6 +128,14 @@ class RedisDedupe:
             self._retry_after = self._clock() + self._retry_cooldown_s
             logger.warning("redis 去重不可用，降级为内存去重: %s", exc)
             return await self.fallback.try_claim(key, ttl_seconds=ttl)
+
+    async def release(self, key: str) -> None:
+        await self.fallback.release(key)
+        try:
+            client = self._get_client()
+            await client.delete(key)
+        except Exception as exc:  # noqa: BLE001 - 释放失败由 DB 幂等兜底
+            logger.warning("redis 释放去重 claim 失败，降级由 DB 幂等兜底: %s", exc)
 
     async def close(self) -> None:
         if self._client is not None:

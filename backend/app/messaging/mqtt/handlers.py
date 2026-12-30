@@ -23,6 +23,7 @@ from app.messaging.mqtt.dedupe import build_dedupe_key
 from app.messaging.mqtt.topics import is_valid_node_key
 from app.models.device import Device, EdgeNode
 from app.models.event import VisionEvent
+from app.models.mqtt import MqttProcessedMessage
 
 logger = logging.getLogger(__name__)
 
@@ -49,10 +50,67 @@ def _msg_id(payload: dict) -> str | None:
     return value
 
 
-async def _claim(dedupe, tenant_id: uuid.UUID, node_key: str, msg_id: str) -> bool:
+async def _processed_exists(
+    session: AsyncSession, tenant_id: uuid.UUID, node_key: str, msg_id: str
+) -> bool:
+    value = await session.scalar(
+        select(MqttProcessedMessage.id).where(
+            MqttProcessedMessage.tenant_id == tenant_id,
+            MqttProcessedMessage.node_key == node_key,
+            MqttProcessedMessage.msg_id == msg_id,
+        )
+    )
+    return value is not None
+
+
+def _processed_row(
+    tenant_id: uuid.UUID, node_key: str, msg_id: str, kind: str
+) -> MqttProcessedMessage:
+    return MqttProcessedMessage(
+        tenant_id=tenant_id, node_key=node_key, msg_id=msg_id, kind=kind
+    )
+
+
+async def _release(dedupe, key: str) -> None:
+    release = getattr(dedupe, "release", None)
+    if release is None:
+        return
+    try:
+        await release(key)
+    except Exception:  # noqa: BLE001 - 释放失败由 DB 幂等兜底
+        logger.warning("释放 MQTT 去重 claim 失败 key=%s", key, exc_info=True)
+
+
+async def _rollback_quiet(session: AsyncSession) -> None:
+    try:
+        await session.rollback()
+    except Exception:  # noqa: BLE001 - 清理阶段不覆盖原始异常
+        logger.warning("MQTT 会话回滚失败", exc_info=True)
+
+
+async def _claim(
+    dedupe,
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    node_key: str,
+    msg_id: str,
+) -> tuple[bool, str]:
+    """快速去重 + DB 幂等兜底；返回 (是否可继续处理, dedupe key)。
+
+    Redis/内存 claim 失败时查询持久化幂等表：DB 没有提交记录说明上次处理
+    失败或进程崩溃，允许重投，避免消息被快速 claim 永久吞掉。
+    """
+    key = build_dedupe_key(tenant_id, node_key, msg_id)
     if dedupe is None:
-        return True
-    return await dedupe.try_claim(build_dedupe_key(tenant_id, node_key, msg_id))
+        return True, key
+    if await dedupe.try_claim(key):
+        return True, key
+    if await _processed_exists(session, tenant_id, node_key, msg_id):
+        return False, key
+    logger.info(
+        "快速去重 claim 尚未提交，允许重投 node_key=%s msg_id=%s", node_key, msg_id
+    )
+    return True, key
 
 
 def _is_disabled(row: EdgeNode) -> bool:
@@ -135,7 +193,8 @@ async def handle_register(
         logger.warning("register ignored: payload.node_key 与 topic 不一致")
         return IGNORED
 
-    if not await _claim(dedupe, tenant_id, node_key, msg_id):
+    claimed, key = await _claim(dedupe, session, tenant_id, node_key, msg_id)
+    if not claimed:
         return DUPLICATE
 
     os_name = _optional_str(payload.get("os"), max_len=32)
@@ -144,46 +203,61 @@ async def handle_register(
     name = _optional_str(payload.get("name"), max_len=128)
     ip = _optional_str(payload.get("ip"), max_len=64)
 
-    for _ in range(2):
-        row = await _get_node(session, tenant_id, node_key)
-        if row is not None:
-            if os_name is not None:
-                row.os = os_name
-            if arch is not None:
-                row.arch = arch
-            if agent_version is not None:
-                row.agent_version = agent_version
-            if name is not None:
-                row.name = name
-            if ip is not None:
-                row.ip = ip
-            # 被禁用的节点只能保持 disabled，注册不能复活。
-            row.status = "disabled" if _is_disabled(row) else "online"
-            await session.commit()
-            return UPDATED
+    try:
+        for _ in range(2):
+            row = await _get_node(session, tenant_id, node_key)
+            if row is not None:
+                if os_name is not None:
+                    row.os = os_name
+                if arch is not None:
+                    row.arch = arch
+                if agent_version is not None:
+                    row.agent_version = agent_version
+                if name is not None:
+                    row.name = name
+                if ip is not None:
+                    row.ip = ip
+                # 被禁用的节点只能保持 disabled，注册不能复活。
+                row.status = "disabled" if _is_disabled(row) else "online"
+                session.add(_processed_row(tenant_id, node_key, msg_id, "register"))
+                try:
+                    await session.commit()
+                except IntegrityError as exc:
+                    await session.rollback()
+                    if _is_unique_violation(exc):
+                        return DUPLICATE
+                    raise
+                return UPDATED
 
-        row = EdgeNode(
-            tenant_id=tenant_id,
-            node_key=node_key,
-            name=node_key,
-            os=os_name,
-            arch=arch,
-            agent_version=agent_version,
-            status="online",
-            ip=ip,
-            labels={},
-            last_heartbeat_at=_utcnow(),
-        )
-        session.add(row)
-        try:
-            await session.commit()
-            return CREATED
-        except IntegrityError as exc:
-            await session.rollback()
-            if not _is_unique_violation(exc):
-                raise
-            # 并发注册：另一个事务已插入，下一轮按更新处理。
-            continue
+            row = EdgeNode(
+                tenant_id=tenant_id,
+                node_key=node_key,
+                name=node_key,
+                os=os_name,
+                arch=arch,
+                agent_version=agent_version,
+                status="online",
+                ip=ip,
+                labels={},
+                last_heartbeat_at=_utcnow(),
+            )
+            session.add(row)
+            session.add(_processed_row(tenant_id, node_key, msg_id, "register"))
+            try:
+                await session.commit()
+                return CREATED
+            except IntegrityError as exc:
+                await session.rollback()
+                if not _is_unique_violation(exc):
+                    raise
+                if await _processed_exists(session, tenant_id, node_key, msg_id):
+                    return DUPLICATE
+                # 并发注册：另一个事务已插入，下一轮按更新处理。
+                continue
+    except Exception:
+        await _rollback_quiet(session)
+        await _release(dedupe, key)
+        raise
 
     logger.warning("register ignored: 并发冲突未收敛 node_key=%s", node_key)
     return IGNORED
@@ -211,21 +285,34 @@ async def handle_heartbeat(
     if payload_key is not None and payload_key != node_key:
         return IGNORED
 
-    if not await _claim(dedupe, tenant_id, node_key, msg_id):
+    claimed, key = await _claim(dedupe, session, tenant_id, node_key, msg_id)
+    if not claimed:
         return DUPLICATE
 
-    row = await _get_node(session, tenant_id, node_key)
-    if row is None:
-        logger.info("heartbeat ignored: 未知节点 node_key=%s", node_key)
-        return IGNORED
+    try:
+        row = await _get_node(session, tenant_id, node_key)
+        if row is None:
+            logger.info("heartbeat ignored: 未知节点 node_key=%s", node_key)
+            return IGNORED
 
-    # 原始指标照抄；缺失字段不补，避免伪造测量。
-    row.metrics = {k: v for k, v in payload.items() if k not in _ENVELOPE_KEYS}
-    row.last_heartbeat_at = _utcnow()
-    if not _is_disabled(row):
-        row.status = "online"
-    await session.commit()
-    return UPDATED
+        # 原始指标照抄；缺失字段不补，避免伪造测量。
+        row.metrics = {k: v for k, v in payload.items() if k not in _ENVELOPE_KEYS}
+        row.last_heartbeat_at = _utcnow()
+        if not _is_disabled(row):
+            row.status = "online"
+        session.add(_processed_row(tenant_id, node_key, msg_id, "heartbeat"))
+        try:
+            await session.commit()
+        except IntegrityError as exc:
+            await session.rollback()
+            if _is_unique_violation(exc):
+                return DUPLICATE
+            raise
+        return UPDATED
+    except Exception:
+        await _rollback_quiet(session)
+        await _release(dedupe, key)
+        raise
 
 
 # ----------------------------------------------------------------------- status
@@ -301,63 +388,70 @@ async def handle_event(
         # 列宽 128；超长键用稳定摘要，保证同一原始键仍然幂等。
         dedup_key = "sha256:" + hashlib.sha256(dedup_key.encode("utf-8")).hexdigest()
 
-    if not await _claim(dedupe, tenant_id, node_key, msg_id):
+    claimed, key = await _claim(dedupe, session, tenant_id, node_key, msg_id)
+    if not claimed:
         return DUPLICATE
 
-    node = await _get_node(session, tenant_id, node_key)
-    node_id = node.id if node is not None else None
-
-    device_id: int | None = None
-    raw_device_id = payload.get("device_id")
-    if raw_device_id is not None:
-        if isinstance(raw_device_id, bool) or not isinstance(raw_device_id, int):
-            return IGNORED
-        if node_id is None:
-            return IGNORED
-        device = await session.scalar(
-            select(Device.id).where(
-                Device.id == raw_device_id,
-                Device.tenant_id == tenant_id,
-                Device.node_id == node_id,
-            )
-        )
-        if device is None:
-            logger.warning(
-                "event ignored: device 不属于该租户/节点 node_key=%s device_id=%s",
-                node_key,
-                raw_device_id,
-            )
-            return IGNORED
-        device_id = raw_device_id
-
-    bbox = payload.get("bbox")
-    if bbox is not None and not isinstance(bbox, dict):
-        return IGNORED
-
-    row = VisionEvent(
-        tenant_id=tenant_id,
-        node_id=node_id,
-        device_id=device_id,
-        event_type=event_type,
-        severity=_optional_str(payload.get("severity"), max_len=16),
-        occurred_at=occurred_at,
-        confidence=_to_decimal(payload.get("confidence")),
-        track_id=_optional_str(payload.get("track_id"), max_len=64),
-        snapshot_path=_optional_str(payload.get("snapshot_path"), max_len=512),
-        bbox=bbox,
-        model_version=_optional_str(payload.get("model_version"), max_len=32),
-        payload=payload.get("payload"),
-        dedup_key=dedup_key,
-    )
-    session.add(row)
     try:
-        await session.commit()
-    except IntegrityError as exc:
-        await session.rollback()
-        if _is_unique_violation(exc):
-            return DUPLICATE
+        node = await _get_node(session, tenant_id, node_key)
+        node_id = node.id if node is not None else None
+
+        device_id: int | None = None
+        raw_device_id = payload.get("device_id")
+        if raw_device_id is not None:
+            if isinstance(raw_device_id, bool) or not isinstance(raw_device_id, int):
+                return IGNORED
+            if node_id is None:
+                return IGNORED
+            device = await session.scalar(
+                select(Device.id).where(
+                    Device.id == raw_device_id,
+                    Device.tenant_id == tenant_id,
+                    Device.node_id == node_id,
+                )
+            )
+            if device is None:
+                logger.warning(
+                    "event ignored: device 不属于该租户/节点 node_key=%s device_id=%s",
+                    node_key,
+                    raw_device_id,
+                )
+                return IGNORED
+            device_id = raw_device_id
+
+        bbox = payload.get("bbox")
+        if bbox is not None and not isinstance(bbox, dict):
+            return IGNORED
+
+        row = VisionEvent(
+            tenant_id=tenant_id,
+            node_id=node_id,
+            device_id=device_id,
+            event_type=event_type,
+            severity=_optional_str(payload.get("severity"), max_len=16),
+            occurred_at=occurred_at,
+            confidence=_to_decimal(payload.get("confidence")),
+            track_id=_optional_str(payload.get("track_id"), max_len=64),
+            snapshot_path=_optional_str(payload.get("snapshot_path"), max_len=512),
+            bbox=bbox,
+            model_version=_optional_str(payload.get("model_version"), max_len=32),
+            payload=payload.get("payload"),
+            dedup_key=dedup_key,
+        )
+        session.add(row)
+        session.add(_processed_row(tenant_id, node_key, msg_id, "event"))
+        try:
+            await session.commit()
+        except IntegrityError as exc:
+            await session.rollback()
+            if _is_unique_violation(exc):
+                return DUPLICATE
+            raise
+        return CREATED
+    except Exception:
+        await _rollback_quiet(session)
+        await _release(dedupe, key)
         raise
-    return CREATED
 
 
 # --------------------------------------------------------------------- task ack
@@ -376,12 +470,26 @@ async def handle_task_ack(
     if msg_id is None:
         return IGNORED
 
-    if not await _claim(dedupe, tenant_id, node_key, msg_id):
+    claimed, key = await _claim(dedupe, session, tenant_id, node_key, msg_id)
+    if not claimed:
         return DUPLICATE
 
     status = _optional_str(payload.get("status"), max_len=32) or "unknown"
     task_id = _optional_str(payload.get("task_id"), max_len=64)
-    logger.info(
-        "task ack node_key=%s task_id=%s status=%s", node_key, task_id or "-", status
-    )
-    return ACKNOWLEDGED
+    try:
+        session.add(_processed_row(tenant_id, node_key, msg_id, "task_ack"))
+        try:
+            await session.commit()
+        except IntegrityError as exc:
+            await session.rollback()
+            if _is_unique_violation(exc):
+                return DUPLICATE
+            raise
+        logger.info(
+            "task ack node_key=%s task_id=%s status=%s", node_key, task_id or "-", status
+        )
+        return ACKNOWLEDGED
+    except Exception:
+        await _rollback_quiet(session)
+        await _release(dedupe, key)
+        raise

@@ -3,6 +3,8 @@
 设计要点：
 - paho 回调线程只做「拷进有界 asyncio 队列」，异步 worker 逐条处理；队列满
   直接丢弃并计数/告警，绝不让 broker 线程阻塞。
+- 启用 paho 手动 ACK：只有队列处理完成（含 DB 提交）后才 ack；处理异常按
+  有界次数重试，耗尽后 ACK 并计入 ``dead_lettered``（持久 DLQ 暂未接入）。
 - 启动使用 ``connect_async`` + ``loop_start``，broker 不可达只记录日志，
   不阻断 API 启动。
 - 无请求上下文：租户固定取 ``settings.tenant_default_id``（MVP 单租户），
@@ -56,7 +58,13 @@ class MqttService:
         tenant_id: UUID | None = None,
         queue_size: int = DEFAULT_QUEUE_SIZE,
         client_id: str | None = None,
+        ingest_max_attempts: int = 3,
+        ingest_retry_backoff_s: float = 0.05,
     ) -> None:
+        if ingest_max_attempts <= 0:
+            raise ValueError("ingest_max_attempts 必须为正数")
+        if ingest_retry_backoff_s < 0:
+            raise ValueError("ingest_retry_backoff_s 不能为负数")
         self.settings = settings or get_settings()
         self.session_factory = session_factory or get_session_factory()
         self.tenant_id = tenant_id or UUID(self.settings.tenant_default_id)
@@ -67,6 +75,8 @@ class MqttService:
         self._client_factory = client_factory or self._default_client_factory
         self._client_id = client_id or f"edgepilot-api-{uuid.uuid4().hex[:8]}"
         self.queue_size = int(queue_size)
+        self.ingest_max_attempts = int(ingest_max_attempts)
+        self.ingest_retry_backoff_s = float(ingest_retry_backoff_s)
 
         self._client: Any | None = None
         self._queue: asyncio.Queue | None = None
@@ -76,6 +86,7 @@ class MqttService:
         self._started = False
         self._stopping = False
         self.dropped = 0
+        self.dead_lettered = 0
 
     # -- 生命周期 -----------------------------------------------------------
     @property
@@ -154,6 +165,9 @@ class MqttService:
                 self.settings.mqtt_username, self.settings.mqtt_password or None
             )
         client.reconnect_delay_set(min_delay=1, max_delay=30)
+        manual_ack_set = getattr(client, "manual_ack_set", None)
+        if callable(manual_ack_set):
+            manual_ack_set(True)
         client.on_connect = self._on_connect
         client.on_disconnect = self._on_disconnect
         client.on_message = self._on_message
@@ -184,20 +198,42 @@ class MqttService:
             return
         topic = getattr(message, "topic", "")
         payload = getattr(message, "payload", b"")
+        mid = getattr(message, "mid", None)
+        qos = int(getattr(message, "qos", 0) or 0)
         try:
-            loop.call_soon_threadsafe(self._enqueue, topic, payload)
+            loop.call_soon_threadsafe(self._enqueue, topic, payload, mid, qos)
         except RuntimeError:
             # loop 已关闭：停机阶段正常现象。
             return
 
-    def _enqueue(self, topic: str, payload: bytes) -> None:
+    def _enqueue(
+        self,
+        topic: str,
+        payload: bytes,
+        mid: int | None = None,
+        qos: int = 0,
+    ) -> None:
         if self._queue is None or self._stopping:
             return
         try:
-            self._queue.put_nowait((topic, payload))
+            self._queue.put_nowait((topic, payload, mid, qos))
         except asyncio.QueueFull:
             self.dropped += 1
             logger.warning("MQTT 队列已满，丢弃消息 topic=%s dropped=%d", topic, self.dropped)
+            # 丢弃的消息显式 ACK，避免 broker 无限重投或长期占用 inflight。
+            self._ack(mid, qos)
+
+    def _ack(self, mid: int | None, qos: int) -> None:
+        if mid is None or qos < 1:
+            return
+        client = self._client
+        ack = getattr(client, "ack", None) if client is not None else None
+        if not callable(ack):
+            return
+        try:
+            ack(int(mid), int(qos))
+        except Exception:  # noqa: BLE001 - ACK 失败由 broker 重投/重连兜底
+            logger.warning("MQTT 手动 ACK 失败 mid=%s qos=%s", mid, qos, exc_info=True)
 
     # -- 异步处理 -----------------------------------------------------------
     async def _run_worker(self) -> None:
@@ -205,15 +241,49 @@ class MqttService:
             queue = self._queue
             if queue is None:
                 return
-            topic, payload = await queue.get()
+            topic, payload, mid, qos = await queue.get()
             try:
-                await self._dispatch(topic, payload)
+                await self._process_with_retries(topic, payload)
+                # 处理完成（成功/忽略/重试耗尽）后才手动 ACK。
+                self._ack(mid, qos)
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - 单条消息失败不终止 worker
                 logger.exception("MQTT 消息处理失败 topic=%s", topic)
             finally:
                 queue.task_done()
+
+    async def _process_with_retries(self, topic: str, payload: bytes) -> str | None:
+        max_attempts = self.ingest_max_attempts
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return await self._dispatch(topic, payload)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - 有界重试后转 dead_letter 计数
+                if attempt >= max_attempts:
+                    self.dead_lettered += 1
+                    logger.exception(
+                        "MQTT 消息处理失败达到重试上限，已丢弃（DLQ 待接入） "
+                        "topic=%s attempts=%d dead_lettered=%d",
+                        topic,
+                        attempt,
+                        self.dead_lettered,
+                    )
+                    return None
+                logger.warning(
+                    "MQTT 消息处理失败，准备重试 topic=%s attempt=%d/%d",
+                    topic,
+                    attempt,
+                    max_attempts,
+                    exc_info=True,
+                )
+                if self.ingest_retry_backoff_s > 0:
+                    delay = min(
+                        self.ingest_retry_backoff_s * (2 ** (attempt - 1)), 5.0
+                    )
+                    await asyncio.sleep(delay)
+        return None
 
     async def _dispatch(self, topic: str, payload: bytes) -> str | None:
         parsed = parse_uplink(topic)
