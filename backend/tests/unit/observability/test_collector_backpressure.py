@@ -19,6 +19,27 @@ def test_queue_full_drops_without_raising():
     assert c.dropped["queue_full"] == 1
 
 
+def test_queue_size_and_drop_metrics_are_visible():
+    from prometheus_client import REGISTRY
+
+    dropped_before = (
+        REGISTRY.get_sample_value(
+            "observability_event_dropped_total", {"reason": "queue_full"}
+        )
+        or 0.0
+    )
+    c = EventCollector(maxsize=1, batch_size=10, flush_ms=1000, writer=FakeWriter())
+    assert c.put_nowait({"i": 1}) is True
+    assert REGISTRY.get_sample_value("observability_collector_queue_size") == 1.0
+    assert c.put_nowait({"i": 2}) is False
+    dropped_after = REGISTRY.get_sample_value(
+        "observability_event_dropped_total", {"reason": "queue_full"}
+    )
+    assert dropped_after - dropped_before == 1
+    assert c.pending() == [{"i": 1}]
+    assert REGISTRY.get_sample_value("observability_collector_queue_size") == 0.0
+
+
 @pytest.mark.asyncio
 async def test_flushes_by_batch_size():
     writer = FakeWriter()

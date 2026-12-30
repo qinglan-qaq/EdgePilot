@@ -15,6 +15,9 @@ tool_call_error_total = Counter("tool_call_error_total", "工具调用失败数"
 observability_collector_degraded = Gauge(
     "observability_collector_degraded", "采集队列是否处于降级模式（1=是，0=否）"
 )
+observability_collector_queue_size = Gauge(
+    "observability_collector_queue_size", "采集队列当前待写入记录数"
+)
 observability_degraded_transitions_total = Counter(
     "observability_degraded_transitions_total", "采集降级状态切换次数", ["state"]
 )

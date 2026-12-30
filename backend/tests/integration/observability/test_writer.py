@@ -1,5 +1,6 @@
 import uuid
 from contextlib import contextmanager
+from datetime import datetime, timezone
 
 import pytest
 from sqlalchemy import text
@@ -102,3 +103,55 @@ async def test_trace_persists_capture_mode(session, session_factory):
 
 def tracer_trace_id(records):
     return next(r["trace_id"] for r in records if r["kind"] == "trace.start")
+
+
+@pytest.mark.asyncio
+async def test_trace_close_before_start_does_not_stay_running(
+    session, session_factory
+):
+    writer = BatchWriter(session_factory)
+    trace_id = uuid.uuid4().hex
+    root_id = uuid.uuid4().hex[:16]
+    started = datetime.now(timezone.utc)
+    close_record = {
+        "kind": "trace.close",
+        "tenant_id": TENANT,
+        "trace_id": trace_id,
+        "root_span_id": root_id,
+        "name": "out-of-order",
+        "source": "test",
+        "status": "succeeded",
+        "output": {"ok": True},
+        "start_time": started,
+        "duration_ms": 42.0,
+        "capture_mode": "REDACTED",
+    }
+    start_record = {
+        "kind": "trace.start",
+        "tenant_id": TENANT,
+        "trace_id": trace_id,
+        "root_span_id": root_id,
+        "name": "out-of-order",
+        "source": "test",
+        "status": "running",
+        "input": {"q": "hi"},
+        "start_time": started,
+        "capture_mode": "REDACTED",
+    }
+
+    await writer.write([close_record])
+    await writer.write([start_record])
+
+    row = (await session.execute(
+        text(
+            "SELECT status, end_time, duration_ms, output, input, capture_mode"
+            " FROM traces WHERE trace_id=:t"
+        ),
+        {"t": trace_id},
+    )).one()
+    assert row.status == "succeeded"
+    assert row.end_time is not None
+    assert row.duration_ms == 42.0
+    assert row.output == {"ok": True}
+    assert row.input == {"q": "hi"}
+    assert row.capture_mode == "REDACTED"

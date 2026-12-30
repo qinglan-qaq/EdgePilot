@@ -4,6 +4,7 @@ import logging
 from app.observability.metrics import (
     event_dropped,
     observability_collector_degraded,
+    observability_collector_queue_size,
     observability_degraded_transitions_total,
 )
 
@@ -50,6 +51,9 @@ class EventCollector:
     def qsize(self) -> int:
         return self._queue.qsize()
 
+    def _sync_queue_gauge(self) -> None:
+        observability_collector_queue_size.set(self._queue.qsize())
+
     def pending(self) -> list[dict]:
         """取出尚未写入的记录（测试与优雅停机用；生产写路径不走这里）。"""
         items: list[dict] = []
@@ -57,6 +61,7 @@ class EventCollector:
             try:
                 items.append(self._queue.get_nowait())
             except asyncio.QueueEmpty:
+                self._sync_queue_gauge()
                 return items
 
     def put_nowait(self, record: dict) -> bool:
@@ -74,9 +79,12 @@ class EventCollector:
         """
         try:
             self._queue.put_nowait(record)
+            self._sync_queue_gauge()
             return True
         except asyncio.QueueFull:
             self.dropped["queue_full"] += 1
+            event_dropped.labels(reason="queue_full").inc()
+            self._sync_queue_gauge()
             return False
 
     async def start(self) -> None:
@@ -121,7 +129,9 @@ class EventCollector:
                 if remaining <= 0:
                     break
                 try:
-                    batch.append(await asyncio.wait_for(self._queue.get(), remaining))
+                    item = await asyncio.wait_for(self._queue.get(), remaining)
+                    self._sync_queue_gauge()
+                    batch.append(item)
                 except asyncio.TimeoutError:
                     break
             if batch:
