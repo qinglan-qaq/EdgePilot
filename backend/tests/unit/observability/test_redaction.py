@@ -52,3 +52,38 @@ def test_token_counts_ids_and_timestamps_are_never_masked():
     assert out["total_tokens"] == 20
     assert out["total_cost"] is None
     assert out["api_key"] == "***"
+
+
+def test_masks_anthropic_style_keys():
+    key = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789"
+    out = redact({"note": f"key={key}"}, "REDACTED")
+    assert key not in out["note"]
+    assert "sk-***" in out["note"]
+
+
+def test_masks_jwt_strings():
+    jwt = (
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+        "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4ifQ."
+        "signature_abc123"
+    )
+    out = redact({"note": f"token {jwt}"}, "REDACTED")
+    assert jwt not in out["note"]
+    assert "eyJhbGci" not in out["note"]
+
+
+def test_masks_url_user_pass_credentials():
+    out = redact(
+        {"note": "postgresql://edgepilot:s3cr3tpass@db.internal:5432/app"},
+        "REDACTED",
+    )
+    assert "s3cr3tpass" not in out["note"]
+    assert "edgepilot:" not in out["note"]
+    assert "db.internal:5432/app" in out["note"]
+
+
+def test_masks_email_addresses_inside_strings():
+    out = redact({"note": "contact alice.smith+tag@example.com now"}, "REDACTED")
+    assert "alice.smith" not in out["note"]
+    assert "example.com" not in out["note"]
+    assert out["note"].startswith("contact ") and out["note"].endswith(" now")
