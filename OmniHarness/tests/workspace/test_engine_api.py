@@ -1399,3 +1399,73 @@ def test_rollback_commit_route(tmp_path, monkeypatch) -> None:
     assert bad.json()["code"] == "invalid_argument"
     assert missing.status_code == 404
     assert missing.json()["code"] == "workspace_not_found"
+
+
+def test_files_batch_cache_key_includes_ops_digest(tmp_path, monkeypatch) -> None:
+    engine_mod = _reload_engine(monkeypatch, tmp_path)
+    _install_fake(monkeypatch, engine_mod, FakeDocker())
+    client = TestClient(engine_mod.app)
+    first_body = {
+        "batch_id": "same-id",
+        "ops": [
+            {
+                "op": "UPSERT",
+                "path": "digest.txt",
+                "patch_or_content": {"kind": "full", "data_b64": _b64(b"one\n")},
+            }
+        ],
+    }
+    second_body = {
+        "batch_id": "same-id",
+        "ops": [
+            {
+                "op": "UPSERT",
+                "path": "digest.txt",
+                "base_sha256": hashlib.sha256(b"one\n").hexdigest(),
+                "patch_or_content": {"kind": "full", "data_b64": _b64(b"two\n")},
+            }
+        ],
+    }
+    first = client.post(
+        "/internal/v1/workspaces/ws1/files/batch", json=first_body, headers=_headers()
+    )
+    second = client.post(
+        "/internal/v1/workspaces/ws1/files/batch", json=second_body, headers=_headers()
+    )
+    target = tmp_path / "ws1" / "digest.txt"
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.json()["applied"] == 1
+    assert second.json()["applied"] == 1
+    assert target.read_text(encoding="utf-8") == "two\n"
+
+
+def test_files_batch_preflight_prevents_partial_apply(tmp_path, monkeypatch) -> None:
+    engine_mod = _reload_engine(monkeypatch, tmp_path)
+    _install_fake(monkeypatch, engine_mod, FakeDocker())
+    client = TestClient(engine_mod.app)
+    body = {
+        "batch_id": "partial",
+        "ops": [
+            {
+                "op": "UPSERT",
+                "path": "good.txt",
+                "patch_or_content": {"kind": "full", "data_b64": _b64(b"good\n")},
+            },
+            {
+                "op": "UPSERT",
+                "path": "bad.txt",
+                "patch_or_content": {"kind": "full", "data_b64": "not-base64!!"},
+            },
+        ],
+    }
+    response = client.post(
+        "/internal/v1/workspaces/ws1/files/batch", json=body, headers=_headers()
+    )
+
+    assert response.status_code == 200
+    assert response.json()["applied"] == 0
+    assert len(response.json()["failed"]) == 1
+    assert response.json()["failed"][0]["path"] == "bad.txt"
+    assert not (tmp_path / "ws1" / "good.txt").exists()
