@@ -12,7 +12,7 @@
 - ``--dry-run`` 与 ``--execute`` 必须二选一；都不传或同时传都以 exit 2 退出，
   脚本绝不会隐式删除任何数据；
 - 所有 DELETE 在服务层按租户分组执行，未传 ``--tenant`` 时遍历所有租户；
-- ``--storage-dir`` 默认取 ``settings.storage_dir``，截图路径越界只跳过文件。
+- ``--storage-dir`` 默认取 ``settings.vision_storage_root``，截图路径越界只跳过文件。
 """
 
 from __future__ import annotations
@@ -71,7 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--storage-dir",
         default=None,
-        help="截图根目录（默认 settings.storage_dir）",
+        help="截图根目录（默认 settings.vision_storage_root）",
     )
     parser.add_argument(
         "--trace-events-days",
@@ -136,10 +136,19 @@ def _print_report(report: RetentionReport, *, tenant_id: uuid.UUID | None) -> No
     )
 
 
+def resolve_storage_dir(storage_dir: str | None = None, settings=None) -> Path:
+    """解析截图根目录：显式参数优先，否则使用配置的视觉存储根。"""
+    if storage_dir:
+        return Path(storage_dir)
+    if settings is None:
+        settings = get_settings()
+    return Path(settings.vision_storage_root)
+
+
 async def _run(args: argparse.Namespace) -> int:
     settings = get_settings()
     tenant_id = uuid.UUID(str(args.tenant)) if args.tenant else None
-    storage_dir = args.storage_dir or settings.storage_dir
+    storage_dir = resolve_storage_dir(args.storage_dir, settings)
     now = datetime.now(timezone.utc)
 
     async with get_session_factory()() as session:

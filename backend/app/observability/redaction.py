@@ -63,7 +63,7 @@ def redact_record(record: dict, mode: str) -> dict:
 
     关键节点：
         1. FULL 原样返回，只有生产显式开启且具备权限时才应使用；
-        2. METADATA 把 BODY_FIELDS 全部置 None，只保留结构、ID 与计数；
+        2. METADATA 把 BODY_FIELDS 全部置 None，保留字段仍按键名/文本脱敏；
         3. REDACTED 递归脱敏敏感键与文本中的凭据/手机号/身份证号；
         4. kind/ids/tenant_id/时间戳/计数永远原样保留，保证链路可关联。
 
@@ -77,5 +77,13 @@ def redact_record(record: dict, mode: str) -> dict:
     if mode == "FULL":
         return record
     if mode == "METADATA":
-        return {k: (None if k in BODY_FIELDS else v) for k, v in record.items()}
+        result: dict = {}
+        for key, value in record.items():
+            if key in BODY_FIELDS:
+                result[key] = None
+            elif is_sensitive_key(key):
+                result[key] = "***"
+            else:
+                result[key] = redact(value, "REDACTED")
+        return result
     return redact(record, "REDACTED")

@@ -404,3 +404,17 @@ def test_cli_accepts_single_mode_without_db_work():
     assert cli._retention_days(
         parser.parse_args(["--execute", "--events-days", "7", "--audit-days", "10"])
     ) == {"vision_events": 7, "audit": 10}
+
+
+def test_cli_storage_dir_defaults_to_vision_storage_root():
+    from app.core.config import get_settings
+
+    cli = _load_cli_module()
+
+    class FakeSettings:
+        storage_dir = "base-store"
+        vision_storage_root = Path("base-store") / "vision"
+
+    assert cli.resolve_storage_dir(None, FakeSettings()) == Path("base-store") / "vision"
+    assert cli.resolve_storage_dir("custom-root", FakeSettings()) == Path("custom-root")
+    assert cli.resolve_storage_dir(None) == Path(get_settings().vision_storage_root)
