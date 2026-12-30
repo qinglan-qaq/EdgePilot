@@ -65,3 +65,137 @@ jobs:
 
       - name: Run tests
         run: cd backend && python -m pytest tests -q
+
+  vision-service:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: vision-service
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: vision-service/requirements.txt
+
+      - name: Install CPU torch and dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          pip install -r requirements.txt
+
+      - name: Run tests
+        run: python -m pytest -q
+
+  edge-agent:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: edge-agent
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: edge-agent/pyproject.toml
+
+      - name: Install dependencies
+        run: pip install -e . pytest pytest-asyncio
+
+      - name: Run tests
+        run: python -m pytest -q
+
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run tests
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+  omniharness:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: OmniHarness
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: OmniHarness/pyproject.toml
+
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+
+      - name: Run tests
+        run: python -m pytest -q
+
+  go-edge-daemon:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: OmniHarness/cmd/edge-daemon
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: OmniHarness/cmd/edge-daemon/go.mod
+          cache-dependency-path: OmniHarness/cmd/edge-daemon/go.sum
+
+      - name: Run tests
+        run: go test ./...
+
+  compose-offline:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate shell scripts
+        run: bash -n scripts/offline_pack.sh scripts/wait_for_stack.sh
+
+      - name: Validate compose config
+        run: |
+          docker compose -f docker/compose/docker-compose.yml \
+            --env-file docker/compose/.env.example --profile app config -q
+          docker compose -f docker/compose/docker-compose.yml \
+            -f docker/compose/docker-compose.observability.yml \
+            --env-file docker/compose/.env.example \
+            --profile app --profile observability config -q
+
+      - name: Offline pack dry-run
+        run: |
+          bash scripts/offline_pack.sh --dry-run
+          bash scripts/offline_pack.sh --vision --dry-run
