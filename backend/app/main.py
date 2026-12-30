@@ -171,7 +171,8 @@ def create_app() -> FastAPI:
 
     @app.get("/health")
     async def health() -> dict:
-        return {"status": "ok", "env": settings.env}
+        # 未认证探活只暴露存活状态，不返回环境名等内部信息。
+        return {"status": "ok"}
 
     @app.get("/metrics")
     async def metrics(

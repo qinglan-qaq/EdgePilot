@@ -108,12 +108,20 @@ def create_app(
         writable = settings.storage_writable()
         model = registry.info()
         status = "ok" if writable and model["load_status"] == "ready" else "degraded"
+        # 未认证探活只返回必要状态，不暴露目录、权重路径/哈希、类别或错误细节。
         return {
             "status": status,
             "service": settings.service_name,
             "version": __version__,
-            "storage": {"writable": writable, "jobs_dir": str(settings.jobs_dir)},
-            "model": model,
+            "storage": {"writable": writable},
+            "model": {
+                "status": model["status"],
+                "load_status": model["load_status"],
+                "model_name": model["model_name"],
+                "model_version": model["model_version"],
+                "device": model["device"],
+                "license": model["license"],
+            },
             "queue": manager.queue_stats(),
         }
 
