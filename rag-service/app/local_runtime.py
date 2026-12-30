@@ -3,8 +3,7 @@ import os
 os.environ.setdefault("HF_HOME", r"E:\huggingface_cache")
 
 import torch
-from FlagEmbedding import FlagReranker
-from sentence_transformers import SentenceTransformer
+from sentence_transformers import CrossEncoder, SentenceTransformer
 
 
 class LocalModelRuntime:
@@ -16,9 +15,10 @@ class LocalModelRuntime:
             self._embedding_model,
             device=self.device,
         )
-        self._reranker = FlagReranker(
+        self._reranker = CrossEncoder(
             self._reranker_model,
-            use_fp16=False,
+            device=self.device,
+            activation_fn=torch.nn.Sigmoid(),
         )
         self._dimension = int(self._embedder.get_sentence_embedding_dimension())
 
@@ -55,10 +55,11 @@ class LocalModelRuntime:
         return [list(vector) for vector in vectors]
 
     def rerank(self, query: str, documents: list[str]) -> list[float]:
-        scores = self._reranker.compute_score(
+        scores = self._reranker.predict(
             [[query, doc] for doc in documents],
-            normalize=True,
         )
+        if hasattr(scores, "tolist"):
+            scores = scores.tolist()
         if isinstance(scores, (int, float)):
             scores = [scores]
         return [float(s) for s in scores]
