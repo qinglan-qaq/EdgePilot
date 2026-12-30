@@ -10,7 +10,6 @@ from sqlalchemy import (
     Integer,
     Numeric,
     String,
-    func,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB

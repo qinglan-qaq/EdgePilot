@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import shutil
@@ -12,7 +11,6 @@ import pytest
 
 from eval.recorder import TraceRecorder
 from eval.replayer import (
-    ReplayMode,
     _TraceManifest,
     _load_trace,
     _validate_commit_graph,

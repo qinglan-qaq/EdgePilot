@@ -382,8 +382,6 @@ class BatchWriter:
         }
         result = await s.execute(stmt, params)
         if result.rowcount == 0:
-            # trace.close 先于 trace.start 到达：先落一条终态 trace 行，
-            # 后续迟到的 trace.start 只合并基础字段（不覆盖终态）。
             await s.execute(
                 pg_insert(Trace.__table__)
                 .values(

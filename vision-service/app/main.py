@@ -189,7 +189,7 @@ def create_app(
             )
         try:
             artifact = _manager(request).result(task_uid)
-        except FileNotFoundError as exc:
+        except FileNotFoundError:
             return JSONResponse(
                 status_code=410,
                 content={"detail": "结果文件已丢失", "code": "result_missing"},

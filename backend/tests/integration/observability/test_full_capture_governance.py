@@ -10,7 +10,6 @@ from app.core.security import hash_password
 from app.models.audit import AuditLog
 from app.models.user import User
 from tests.conftest import PASSWORD, TENANT, auth_headers, login_token
-from tests.integration.observability.conftest import AGENT_ID, ROOT_ID
 
 TRACE_URL = "/api/v1/observability/traces"
 SPAN_URL = "/api/v1/observability/spans"

@@ -1,4 +1,4 @@
-from app.observability.redaction import SENSITIVE_KEY_RE, redact, redact_record
+from app.observability.redaction import redact, redact_record
 
 
 def test_masks_sensitive_keys_recursively():

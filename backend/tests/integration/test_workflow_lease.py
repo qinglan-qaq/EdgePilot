@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import update
 
 from app.core.tenancy import reset_tenant_id, set_tenant_id
 from app.models.run import WorkflowNodeRun, WorkflowRun

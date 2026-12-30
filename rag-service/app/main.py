@@ -3,7 +3,7 @@ import time
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from .runtime import get_runtime, set_runtime
+from .runtime import get_runtime, set_runtime  # noqa: F401 - re-exported for test injection
 
 app = FastAPI(title="EdgePilot RAG Service")
 
