@@ -59,6 +59,8 @@ class Settings(BaseSettings):
     llm_mode: str = "auto"  # real | mock | auto
     llm_fixture_dir: str = "tests/fixtures/llm"
     deepseek_api_key: str = ""
+    rag_service_url: str = ""
+    rag_request_timeout_s: float = 30.0
     storage_dir: str = "./var"
     snapshot_ttl_days: int = 90
     metrics_enabled: bool = True

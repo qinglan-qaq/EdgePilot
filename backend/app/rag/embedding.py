@@ -10,6 +10,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
+import httpx
+
+from app.core.config import get_settings
+
 EMBEDDING_DIMENSION = 1024
 
 
@@ -36,12 +40,40 @@ class NullEmbeddingProvider:
         raise RuntimeError("embedding provider 不可用")
 
 
-def get_embedding_provider(settings=None) -> EmbeddingProvider:
-    """从配置解析 provider。
+class HttpEmbeddingProvider:
+    available = True
 
-    当前版本没有内置真实模型（本机未安装 sentence-transformers/torch，也不下载
-    大模型），因此恒返回不可用 provider；保留函数作为未来接线的唯一入口。
-    """
+    def __init__(self, base_url: str, *, timeout_s: float = 30.0, transport=None):
+        self._base_url = base_url.rstrip("/")
+        self._timeout_s = timeout_s
+        self._transport = transport
+        self.model_name: str | None = "BAAI/bge-large-zh-v1.5"
+        self.dimension = EMBEDDING_DIMENSION
+
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        payload = {"texts": texts}
+        async with httpx.AsyncClient(timeout=self._timeout_s, transport=self._transport) as client:
+            response = await client.post(f"{self._base_url}/v1/embed", json=payload)
+            response.raise_for_status()
+            data = response.json()
+        vectors = data.get("vectors")
+        if not isinstance(vectors, list):
+            raise ValueError("rag_embed_invalid_response")
+        result = [[float(x) for x in vec] for vec in vectors]
+        ensure_dimension(result, dimension=int(data.get("dimension") or self.dimension))
+        self.model_name = data.get("model") or self.model_name
+        self.dimension = int(data.get("dimension") or self.dimension)
+        return result
+
+
+def get_embedding_provider(settings=None) -> EmbeddingProvider:
+    """从配置解析 provider：配置了 RAG_SERVICE_URL 时走 HTTP，否则降级为 Null。"""
+    cfg = settings or get_settings()
+    if getattr(cfg, "rag_service_url", ""):
+        return HttpEmbeddingProvider(
+            cfg.rag_service_url,
+            timeout_s=float(cfg.rag_request_timeout_s),
+        )
     return NullEmbeddingProvider()
 
 
