@@ -140,6 +140,8 @@ def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
         "preload": False,
         "max_file_bytes": 200 * 1024 * 1024,
         "evidence_enabled": False,
+        # 测试用 Settings 直接构造，显式走本地开发豁免（默认 env=dev）。
+        "allow_no_auth": True,
     }
     base.update(overrides)
     return Settings(**base)

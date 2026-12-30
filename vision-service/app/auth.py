@@ -16,14 +16,20 @@ async def require_token(
     x_vision_token: str | None = Header(default=None, alias="X-Vision-Token"),
     settings: Settings = Depends(get_settings),
 ) -> None:
-    """Optional shared-secret guard.
+    """Shared-secret guard.
 
-    An empty configured token disables auth for local development; when a token
-    is configured the comparison is constant time.
+    Empty tokens are only accepted when the service was explicitly configured
+    for local development/test; otherwise requests fail closed. Comparisons use
+    constant time.
     """
 
     if not settings.token:
-        return
+        if settings.unauthenticated_allowed:
+            return
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="vision auth is not configured",
+        )
     provided = x_vision_token or ""
     if not hmac.compare_digest(provided.encode("utf-8"), settings.token.encode("utf-8")):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid vision token")

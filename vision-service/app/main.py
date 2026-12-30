@@ -63,6 +63,7 @@ def create_app(
     manager: JobManager | None = None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
+    settings.validate_auth_settings()
     registry = registry or ModelRegistry(settings)
     engine = engine or YoloEngine(registry, settings)
     manager = manager or JobManager(settings, engine)

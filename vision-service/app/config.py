@@ -68,7 +68,10 @@ class Settings:
     iou: float = 0.45
     max_det: int = 100
     default_conf: float = 0.6
+    env: str = "dev"
     token: str = ""
+    # 仅限本地开发（ENV=dev/local）显式关闭鉴权；生产必须配置 token。
+    allow_no_auth: bool = False
     preload: bool = True
     max_workers: int = 1
     max_pending: int = 32
@@ -99,7 +102,9 @@ class Settings:
             iou=_env_float("VISION_IOU", defaults.iou),
             max_det=_env_int("VISION_MAX_DET", defaults.max_det),
             default_conf=_env_float("VISION_DEFAULT_CONF", defaults.default_conf),
+            env=_env_str("ENV", defaults.env),
             token=_env_str("VISION_SERVICE_TOKEN", defaults.token),
+            allow_no_auth=_env_bool("VISION_ALLOW_NO_AUTH", defaults.allow_no_auth),
             preload=_env_bool("VISION_PRELOAD", defaults.preload),
             max_workers=_env_int("VISION_MAX_WORKERS", defaults.max_workers),
             max_pending=_env_int("VISION_MAX_PENDING", defaults.max_pending),
@@ -114,6 +119,26 @@ class Settings:
             evidence_quality=_env_int("VISION_EVIDENCE_QUALITY", defaults.evidence_quality),
             allowed_roots=roots,
         )
+
+    @property
+    def unauthenticated_allowed(self) -> bool:
+        """空 token 是否被显式允许：仅 test 环境或本地 dev 显式豁免。"""
+
+        env = self.env.strip().lower()
+        if env == "test":
+            return True
+        return self.allow_no_auth and env in {"dev", "local"}
+
+    @property
+    def auth_required(self) -> bool:
+        return bool(self.token) or not self.unauthenticated_allowed
+
+    def validate_auth_settings(self) -> None:
+        if not self.token and not self.unauthenticated_allowed:
+            raise RuntimeError(
+                "VISION_SERVICE_TOKEN is required outside test/local-dev; "
+                "for local development set ENV=dev and VISION_ALLOW_NO_AUTH=true"
+            )
 
     def storage_writable(self) -> bool:
         try:

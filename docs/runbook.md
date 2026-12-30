@@ -277,7 +277,9 @@ python scripts/vision_cleanup.py --days 90 --actor ops@example.com --purge-db --
 ### 8.7 Token 与配置作用域
 
 - `VISION_SERVICE_TOKEN` 同时用于后端请求头 `X-Vision-Token` 与推理服务校验；
-  留空表示本地不校验（仅适合本机）。
+  非 test 环境必须配置（缺失时推理服务启动失败，Compose 用
+  `${VISION_SERVICE_TOKEN:?}` 拒绝空值）。本地直接启动推理服务时，如确需跳过
+  鉴权，必须显式设置 `ENV=dev VISION_ALLOW_NO_AUTH=true`；生产禁止使用该开关。
 - `docker/compose/.env` 与 `backend/.env` **互相独立**：compose 从自己的 `.env`
   插值并注入 api/vision 容器；本地直接启动 backend 时读 `backend/.env`。
   两种方式混用时，需要把同一 token 同时写进两处（或显式 export）再重启。
