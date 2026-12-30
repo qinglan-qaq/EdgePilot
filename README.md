@@ -2,7 +2,7 @@
 
 # EdgePilot
 
-**双平面工程仓库：EdgePilot 业务控制面 × OmniHarness Agent 运行时底座**
+**双平面工程仓库：EdgePilot 业务控制面 × OmniHarness AI Agent Harness 运行时底座**
 
 工业/边缘事件闭环 · 租约式工作流引擎 · LangGraph 多 Agent 编排 · 沙箱化 Agent 执行 · 全链路 Trace · 单机离线部署
 
@@ -14,7 +14,7 @@
 
 ## 1. 仓库定位与双子系统导航
 
-这个仓库不是单一应用，而是两个可独立交付、也可选择集成的平面：
+EdgePilot 面向工业与边缘场景，把设备/视觉事件、工作流、Agent 编排、人工审批和可观测性组织成可审计、可追溯的业务流程；OmniHarness 为长任务 Agent 提供隔离执行、状态恢复与确定性回放。仓库由两个可独立交付、也可选择集成的平面组成：
 
 - **[OmniHarness](./OmniHarness/README.md)**：Agent Runtime、Workspace 沙箱、Go 端云同步、Swarm 合并与离线回放底座。它以事件溯源、checkpoint/rewind、Docker 隔离和确定性回放为核心。
 - **EdgePilot**：面向工业/边缘场景的多租户业务控制面。它把设备/视觉事件、工作流、Agent 编排、人工审批和可观测性组织成可运行的业务流程；默认不依赖 OmniHarness 启动。
@@ -28,7 +28,7 @@
 | **适用场景** | 多租户业务编排、人工审批、视觉事件闭环、全链路观测、边缘节点接入 | 长任务、强交互、工具副作用可回滚、端云协同、并发 Agent 隔离、离线回放 |
 | **集成边界** | `HARNESS_ENABLED=false` 默认关闭；已登录请求访问 `/api/v1/harness/*` 返回 `harness_disabled` 404；开启后通过 HTTP 代理控制面，并可在工作流中使用 `harness_task` 节点 | 通过 `HARNESS_CONTROL_URL` / `HARNESS_CONTROL_TOKEN` 被代理；不反向依赖 EdgePilot 的业务表或服务 |
 
-**设计取向**：EdgePilot 负责“业务上该做什么、谁批准、结果如何追溯”；OmniHarness 负责“Agent 在哪个隔离环境里做、做到哪一步、崩溃/打断后如何不退化成重放”。两者默认解耦，避免把运行时可靠性问题耦合进业务控制面。
+**设计取向**：EdgePilot 负责业务语义、审批与结果追溯；OmniHarness 负责隔离执行、运行状态恢复与回放。两者默认解耦，避免把运行时可靠性问题耦合进业务控制面。
 
 ---
 
@@ -129,7 +129,7 @@ WHERE id=:id
 
 Supervisor 是一个 LangGraph 图：`START → plan → (Send("agent", assignment) × N) → assess → plan | finalize → END`。并行分支只返回 `{"results": [...]}` / `{"errors": [...]}`，通过 `operator.add` reducer 合并，避免并发写入丢结果；超时或图失败时从共享 `_RunBuffer` 返回已完成的部分结果（[`supervisor.py:342`](./backend/app/agents/supervisor.py#L342)）。
 
-`SupervisorLimits` 是硬约束，不靠 prompt 自觉：
+`SupervisorLimits` 通过代码层硬阈值强制执行：
 
 | 限制 | 默认值 | 生效点 |
 |---|---:|---|
@@ -139,11 +139,11 @@ Supervisor 是一个 LangGraph 图：`START → plan → (Send("agent", assignme
 | `timeout_s` | 60s | 整张图 `asyncio.wait_for` |
 | `branch_timeout_s` | 30s | 每个 `Send` 分支 `asyncio.wait_for`，超时只失败该分支 |
 
-注意边界：Agent 调用次数与重规划是真正的硬截断；token 是**波次后**判定，不会取消已经在途的分支。这一点必须按代码事实理解，不能写成“每次 LLM 调用前硬截断”。
+Token 预算在每轮波次结束（`assess` 节点）后统一校验，用于阻断后续重规划，不会中止已在途的并发分支；Agent 调用次数与重规划次数则在派发前截断。
 
 `LLMClient` 只有三种模式：
 
-- **real**：OpenAI 兼容协议（DeepSeek 同协议），缺 key 返回 `missing_api_key`，不偷偷降级；
+- **real**：OpenAI 兼容协议（DeepSeek 同协议），缺 key 返回 `missing_api_key`，不静默降级；
 - **mock**：按 `fixture_name` 或 prompt 的规范 JSON SHA-256 前 16 位读取 `tests/fixtures/llm/*.json`；未命中返回空内容 + `mock_fixture_missing`，**不伪造内容**；
 - **auto**：有 key 先走 real；无 key 或连续 2 次超时后固定降级为 mock，并在响应上标记 `degraded`。
 
@@ -180,20 +180,41 @@ Supervisor 是一个 LangGraph 图：`START → plan → (Send("agent", assignme
 
 ### 3.5 业务验证闭环：MQTT、视觉与检索
 
-- **MQTT + SQLite Outbox**：edge-agent 注册、5s 心跳、LWT 离线状态；事件 QoS1 上行；断网时写入 SQLite WAL `pending_messages`，`seq` 自增，重连后严格按 seq 升序补发。投递语义是至少一次，但当前在 paho 入队并返回 `rc=0` 后立即 `ack`，**没有等待 PUBACK**；这是已知生产缺口。控制面 MQTT 客户端队列默认 1000，满时直接丢弃并计数；Redis 按 `(tenant_id, node_key, msg_id)` 去重，PG 事件表再用 `(tenant_id, dedup_key)` 唯一约束兜底。
+- **MQTT + SQLite Outbox**：edge-agent 注册、5s 心跳、LWT 离线状态；事件 QoS1 上行；断网时写入 SQLite WAL `pending_messages`，`seq` 自增，重连后严格按 seq 升序补发。投递语义是至少一次，但当前在 paho 入队并返回 `rc=0` 后立即 `ack`，**没有等待 PUBACK**；该行为是已知生产缺口。控制面 MQTT 客户端队列默认 1000，满时直接丢弃并计数；Redis 按 `(tenant_id, node_key, msg_id)` 去重，PG 事件表再用 `(tenant_id, dedup_key)` 唯一约束兜底。
 - **Vision 事件源**：`vision-service` 是独立 FastAPI 服务，只接受视频文件上传；按帧步长抽帧后加载 Ultralytics 预训练 `yolo11n.pt` 在 CPU 上推理（`imgsz=640`、默认 `conf=0.6`、`device=cpu`），生成 `vision-result/v1` artifact、快照和视觉事件；`person` 置信度 ≥ 0.6 且满足冷却后事件可自动触发同名已发布工作流。它不是 RTSP 实时流推理；`backend/app/adapters/rtsp.py` 只做设备探测/单帧抓图。
-- **知识库检索**：PostgreSQL 全文（`simple`）+ `pg_trgm` 词相似度 + 可选 pgvector 向量腿，按 RRF `sum(1/(k+rank))` 融合，`k=60`。当前 `NullEmbeddingProvider` / `NullRerankerProvider` 使向量腿跳过、重排不可用；返回会明确标记 `vector_unavailable` / `reranker_unavailable`，**不填 0 或随机向量冒充真实分数**。
+- **知识库检索**：PostgreSQL 全文（`simple`）+ `pg_trgm` 词相似度 + 可选 pgvector 向量腿，按 RRF `sum(1/(k+rank))` 融合，`k=60`。当前 `NullEmbeddingProvider` / `NullRerankerProvider` 使向量腿跳过、重排不可用；返回会明确标记 `vector_unavailable` / `reranker_unavailable`，不以零值或随机向量填充缺失评分。
 
 ---
 
 ## 4. 真实性声明与已知缺口
 
-| 类别 | 当前事实 |
-|---|---|
-| **真实实现** | 工作流 DSL/条件分支/审批/恢复；节点租约、心跳、重试、Celery Beat 扫描；LangGraph Supervisor + `Send` 并行；LLM real/mock/auto；Trace/Span/Event、Redis Live、SSE；JWT/RBAC/租户过滤；MQTT QoS1 + edge SQLite Outbox；vision-service 真实 YOLO11n CPU 视频推理；PostgreSQL 全文/trigram/RRF 检索 |
-| **Mock / 演示数据** | Compose 演示栈默认 `LLM_MODE=mock`，Agent 文本来自确定性 fixture，未命中报 `mock_fixture_missing`；`seed_demo.py` 的节点、设备、事件、截图显式标注为演示数据；`docs/eval.md` 的 Mock 延迟只代表编排开销，不代表真实大模型性能 |
-| **部分实现** | 知识库 embedding/reranker 为空 Provider，向量腿与重排不参与融合；LLM 自主 tool-calling 未接入，工具只在工作流 `tool` 节点执行；Agent 工具绑定 allowlist 未在执行时强制；发布版本快照与 Prompt 版本不参与实际执行；报告构建器 `build_report` 未接入 Supervisor finalize，目前只由测试/E2E 使用；LangGraph 未显式设置 `recursion_limit`，循环仅靠 `max_replans` / `max_agent_calls` 约束；MQTT 下行命令控制面可发布，edge-agent 未注册命令处理器；`register_harness_tools` 无生产调用者，默认 registry 不含 `harness.*`；RTSP 仅探测/单帧，不接 YOLO；GPU 推理镜像、K8s 多节点调度、EdgePilot 侧 Replay/评测闭环未提供 |
-| **已知生产缺口** | 登录/刷新限流未挂路由；edge outbox 在 paho 入队后即 ack，早于 PUBACK；backend MQTT 有界队列满时直接丢弃；`/health` 只探活，不检查 PG/Redis/RabbitMQ/MQTT；`/metrics` 无鉴权；`OBS_CAPTURE_MODE=FULL` 无管理员门禁与查看审计；租户是应用层过滤而非 RLS；MQTT 上行固定默认租户，登录 email 全局查询；驳回/审批超时时 approval span 不会被补关，仍停在 `waiting_approval`；stale 重投没有次数上限，也没有真实 broker 的端到端任务测试；离线包不含 vision 镜像与权重；CI 只跑后端，未覆盖 vision/web/edge-agent；仓库根目录暂无 `LICENSE` |
+### 4.1 真实实现
+
+- 工作流 DSL、条件分支、人工审批、异步执行与恢复；节点租约、心跳、重试与 Celery Beat 扫描。
+- LangGraph Supervisor 与 `Send` 并行扇出；`LLMClient` 的 `real` / `mock` / `auto` 模式；结构化输出校验与一次纠错重试。
+- Trace/Span/Event、Redis Live、SSE；JWT/RBAC/租户过滤；MQTT QoS1 与 edge-agent SQLite Outbox。
+- `vision-service` 的真实 YOLO11n CPU 视频推理；PostgreSQL 全文、`pg_trgm` 与 RRF 检索融合。
+
+### 4.2 Mock / 演示数据
+
+- Compose 演示栈默认 `LLM_MODE=mock`，Agent 文本来自确定性 fixture；fixture 未命中返回 `mock_fixture_missing`，不生成内容。
+- `seed_demo.py` 的节点、设备、事件与截图显式标注为演示数据；`docs/eval.md` 中的 Mock 延迟只代表编排开销，不代表真实大模型性能。
+
+### 4.3 部分实现
+
+- 知识库 `NullEmbeddingProvider` / `NullRerankerProvider`：向量腿跳过、重排不可用，检索仅使用全文与 trigram 腿。
+- LLM 自主 tool-calling 未接入，工具只在工作流 `tool` 节点执行；Agent 工具绑定 allowlist 未在执行时强制；发布版本快照与 Prompt 版本不参与实际执行。
+- 报告构建器 `build_report` 未接入 Supervisor finalize，目前只由测试/E2E 使用；LangGraph 未显式设置 `recursion_limit`，循环仅靠 `max_replans` / `max_agent_calls` 约束。
+- MQTT 下行命令控制面可发布，edge-agent 未注册命令处理器；`register_harness_tools` 无生产调用者，默认 registry 不含 `harness.*`。
+- RTSP 仅做设备探测/单帧抓图，不接 YOLO；GPU 推理镜像、K8s 多节点调度、EdgePilot 侧 Replay/评测闭环未提供。
+
+### 4.4 关键生产缺口
+
+- **认证与运维安全**：登录/刷新限流未挂路由；`/metrics` 无鉴权；`/health` 只探活，不检查 PG/Redis/RabbitMQ/MQTT；`OBS_CAPTURE_MODE=FULL` 无管理员门禁与查看审计。
+- **消息可靠性**：edge outbox 在 paho 入队并返回 `rc=0` 后即 ack，早于 PUBACK；backend MQTT 有界队列满时直接丢弃。
+- **多租户**：租户隔离为应用层 `tenant_id` 过滤，不是数据库 RLS；MQTT 上行固定默认租户；登录 email 全局查询，跨租户同名 email 有歧义。
+- **工作流与观测**：stale 重投没有次数上限，也没有真实 broker 的端到端任务测试；驳回/审批超时时 approval span 不会被补关，仍停在 `waiting_approval`。
+- **交付与 CI**：离线包不含 vision 镜像与权重；CI 只跑后端，未覆盖 vision/web/edge-agent。
 
 > **OmniHarness 的 PARTIAL 不在本表重复**：`allowlist_proxy` 返回 `not_implemented`、Go daemon 只收发 `full/chunks`、控制面拒绝 `SANDBOX_LIVE`、重启后控制动作 404、单进程 `_handles` 等边界，以 [OmniHarness/README.md](./OmniHarness/README.md) 为准。
 

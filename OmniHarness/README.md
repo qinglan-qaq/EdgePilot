@@ -1,8 +1,6 @@
 # OmniHarness
 
-> 面向长任务、强交互与端云协同场景的独立 Agent 运行时与工作空间底座。它不依赖 EdgePilot 的业务模型，也不把自己伪装成“全自动、可恢复一切”的平台：每个能力的状态、限制和未接线点都在本文中按代码事实标注。
-
-本文只描述 `OmniHarness/` 下真实存在的实现，不引用未实测的 QPS、延迟或准确率；所有“已实现 / PARTIAL / 未接线”的判断都能在链接到源码的段落中找到依据。
+> 面向长任务、强交互与端云协同场景的独立 Agent 运行时与工作空间底座。它不依赖 EdgePilot 的业务模型，不预设跨进程自动接管或隐式重试语义；所有能力边界与未接线状态均按实现事实显式声明。
 
 ---
 
@@ -11,8 +9,6 @@
 OmniHarness 把 Agent 执行中最难被业务代码正确处理的部分收敛为五个基础能力：**可重放的状态机、可回滚的工作区、可隔离的并发 Agent、可离线继续的端云同步、可确定性复放的轨迹**。
 
 一句话：**让 Agent 的每一次工具副作用都有事件记录、有 checkpoint 可退、有沙箱可隔离、有边缘副本可继续，并能脱离模型做确定性重放。**
-
-它与 EdgePilot 是两个独立交付物：OmniHarness 提供运行时/工作空间/同步/回放，EdgePilot 通过 `HARNESS_ENABLED` 与 `/api/v1/harness/*` 代理接入；默认关闭，关闭时后端直接返回 `harness_disabled`（`backend/app/api/v1/harness.py`），二者没有代码级耦合。
 
 ### 能力矩阵
 
@@ -23,6 +19,10 @@ OmniHarness 把 Agent 执行中最难被业务代码正确处理的部分收敛�
 | 端云文件同步 | [`workspace/sync_server.py`](workspace/sync_server.py)、[`workspace/sync_store.py`](workspace/sync_store.py)、[`cmd/edge-daemon/`](cmd/edge-daemon/) | 可用 | 端侧只收发 `full` / `chunks`，不生成也不应用 `unified_diff` |
 | Swarm 并发隔离与合并 | [`workspace/swarm_merge.py`](workspace/swarm_merge.py) | 可用 | 合并后在全新沙箱里跑验证；验证失败原子回滚 |
 | 离线确定性回放 | [`eval/recorder.py`](eval/recorder.py)、[`eval/replayer.py`](eval/replayer.py) | `DETERMINISTIC_MOCK` 可用；`SANDBOX_LIVE` PARTIAL | 控制面 `POST /runs/{id}/replay` 拒绝 `SANDBOX_LIVE` |
+
+它与 EdgePilot 是两个独立交付物：OmniHarness 提供运行时/工作空间/同步/回放，EdgePilot 通过 `HARNESS_ENABLED` 与 `/api/v1/harness/*` 代理接入；默认关闭，关闭时后端直接返回 `harness_disabled`（`backend/app/api/v1/harness.py`），二者没有代码级耦合。
+
+> 文档口径：仅描述 `OmniHarness/` 下真实存在的实现，不引用未实测的 QPS、延迟或准确率；所有“已实现 / PARTIAL / 未接线”判断均可追溯到链接到源码的段落。
 
 ---
 
@@ -97,10 +97,10 @@ flowchart LR
 ### 2.3 一次 Run 的真实数据流
 
 1. `POST /api/v1/runs` 校验 `CreateRunRequest`，为 `workspace_id` 构造 runtime，先开 Trace 并读取当前 workspace HEAD 作为 `initial_commit`，再把 `runtime.start()` 放进后台任务并立即返回 `202 + RunView`（[`harness_control/service.py:104`](harness_control/service.py#L104)）。
-2. Runtime 每一步先写事件，再在合法状态转移后写快照；快照只在状态边界落盘，不会截到“半个事件”（[`runtime/engine.py:2144`](runtime/engine.py#L2144)）。
+2. Runtime 每一步先写事件，再在合法状态转移后写快照；快照只在状态边界落盘，不会截取到未完成的事件（[`runtime/engine.py:2144`](runtime/engine.py#L2144)）。
 3. LLM 调用走 `HARNESS_LLM_URL` 的 OpenAI 兼容接口；工具调用经 `SandboxToolRegistry` → `EngineSandbox` → workspace-engine → Docker。
 4. 工作区变更通过 checkpoint 进入外置影子 Git；回滚、分支、diff 都由 workspace-engine 完成。
-5. 边缘写入走 `edge-daemon watcher → WebSocket → Sync Gateway → engine files/batch`；网关只做协议与冲突判定，真正落盘仍在 engine。
+5. 边缘写入走 `edge-daemon watcher → WebSocket → Sync Gateway → engine files/batch`；网关只做协议与冲突判定，实际落盘仍在 engine。
 6. 回放读取 Trace：mock 模式用只读工作区适配器重跑 runtime；live 模式从 `initial_commit` 建 detached worktree 真实重跑，结束后删除 worktree。
 
 ---
@@ -119,7 +119,7 @@ INIT -> PLANNING -> EXECUTING_TOOL -> OBSERVING -> PLANNING -> ...
                                          +-> COMPLETED
 ```
 
-`RunState` 共 8 个值：`INIT / PLANNING / EXECUTING_TOOL / OBSERVING / INTERRUPTED / WAITING_APPROVAL / COMPLETED / FAILED`（[`runtime/models.py:30`](runtime/models.py#L30)）。状态转移不是“想转就转”，而是显式白名单（源码用 `frozenset` 字面量，下面省略包装）：
+`RunState` 共 8 个值：`INIT / PLANNING / EXECUTING_TOOL / OBSERVING / INTERRUPTED / WAITING_APPROVAL / COMPLETED / FAILED`（[`runtime/models.py:30`](runtime/models.py#L30)）。状态转移受显式白名单约束（源码用 `frozenset` 字面量，下面省略包装）：
 
 ```python
 _LEGAL_TRANSITIONS = {
@@ -134,7 +134,7 @@ _LEGAL_TRANSITIONS = {
 }
 ```
 
-`_transition_locked()` 在非法边直接抛 `illegal_state_transition`（[`runtime/engine.py:2109`](runtime/engine.py#L2109)）。对“业务上需要、表里没有边”的停泊（例如 `EXECUTING_TOOL` / `OBSERVING -> WAITING_APPROVAL`），实现不走 `STATE_CHANGED`，而是写原因事件（`BUDGET_EXCEEDED`、`INTERRUPT_APPLIED`）并在内存与快照中切换状态，避免伪造非法转移；能从合法边到达的路径（如 `PLANNING -> INTERRUPTED -> WAITING_APPROVAL`）仍然走白名单。
+`_transition_locked()` 在非法边直接抛 `illegal_state_transition`（[`runtime/engine.py:2109`](runtime/engine.py#L2109)）。对于静态转移表未覆盖的异常停泊路径（例如 `EXECUTING_TOOL` / `OBSERVING -> WAITING_APPROVAL`），实现不写入 `STATE_CHANGED`，而是写原因事件（`BUDGET_EXCEEDED`、`INTERRUPT_APPLIED`）并在内存与快照中切换状态，避免伪造非法转移；能从合法边到达的路径（如 `PLANNING -> INTERRUPTED -> WAITING_APPROVAL`）仍然走白名单。
 
 #### 先事件、后快照：崩溃恢复的唯一依据
 
@@ -144,16 +144,16 @@ await self._save_snapshot(run_id)
 ```
 
 - 事件表以 `(run_id, seq)` 唯一，`seq` 从 1 严格递增；快照记录 `last_seq`。
-- `resume()` 先加载最新快照，只回放 `seq > snapshot_seq` 的尾部；如果事件序列不是从 1 连续、或快照 `seq` 没有对应事件、或尾部不是从 `snapshot_seq + 1` 开始，直接抛 `state_store_corrupt`，拒绝猜测“哪些副作用已经发生”（[`runtime/engine.py:2472`](runtime/engine.py#L2472)）。
+- `resume()` 先加载最新快照，只回放 `seq > snapshot_seq` 的尾部；如果事件序列不是从 1 连续、或快照 `seq` 没有对应事件、或尾部不是从 `snapshot_seq + 1` 开始，直接抛 `state_store_corrupt`，拒绝推断“哪些副作用已经发生”（[`runtime/engine.py:2472`](runtime/engine.py#L2472)）。
 - 快照包含 `messages`、`tool_calls`、`tokens`、`config`、`task`、`step`、`current_step_id`、`workspace_commit`、预算计数、`checkpoint_order`、`unresolved_tool_ids` 等恢复所需字段；不把“进行中的 LLM 预留”当作持久状态，恢复时清空。
 
-这防的是最危险的一类故障：**进程在“工具已执行、结果事件未写”之间崩溃**。只有事件是事实，快照只是加速恢复的检查点；任何不一致都必须显式失败，而不是乐观重放。
+该设计针对最危险的一类故障：**进程在“工具已执行、结果事件未写”之间崩溃**。只有事件是事实，快照只是加速恢复的检查点；任何不一致都必须显式失败，而不是乐观重放。
 
 #### 预算预留：按唯一 ID 释放，避免误伤其他预留
 
 `RuntimeConfig.max_steps` 默认 100；`BudgetConfig` 的默认值是硬上限：`max_tokens=60_000`、`max_wall_time_sec=300`、`max_tool_calls=50`、`max_consecutive_same_tool=3`、`similarity_threshold=0.90`、`reserve_tokens_per_llm=4_096`（[`runtime/models.py:92`](runtime/models.py#L92)、[`runtime/governance.py:48`](runtime/governance.py#L48)）。
 
-每次 LLM 调用前 `check_llm()` 原子写入 `reservation_id -> reserved_tokens`；`pause/cancel/interrupt` 在取消在途调用时用**精确 ID** 释放，而不是“释放最老的一条”：
+每次 LLM 调用前 `check_llm()` 原子写入 `reservation_id -> reserved_tokens`；`pause/cancel/interrupt` 在取消在途调用时用**精确 ID** 释放，而非按 FIFO 顺序释放：
 
 ```python
 async def _release_pending_llm(self, run_id: str) -> None:
@@ -162,9 +162,9 @@ async def _release_pending_llm(self, run_id: str) -> None:
     await self._release_reservation(run_id, reservation_id)
 ```
 
-`release_llm(run_id, reservation_id=...)` 对同一 ID 幂等；`record_llm_usage()` 收到已释放的 ID 时是 no-op，不会弹掉别人的预留（[`runtime/governance.py:171`](runtime/governance.py#L171)）。`BudgetGuard.restore()` 会清空 `reservations`，因为“未完成的预留”在崩溃后不可信，不能永久占用额度。
+`release_llm(run_id, reservation_id=...)` 对同一 ID 幂等；`record_llm_usage()` 收到已释放的 ID 时是 no-op，避免延迟回调误释放其他在途调用的预算配额（[`runtime/governance.py:171`](runtime/governance.py#L171)）。`BudgetGuard.restore()` 会清空 `reservations`，因为“未完成的预留”在崩溃后不可信，不能永久占用额度。
 
-这防的是：并发/延迟响应在 pause 或 barge-in 之后返回，错误的“退款”把另一次仍在进行的 LLM 调用的额度释放掉，导致预算被绕过或运行被误判超限。
+该机制避免：并发/延迟响应在 pause 或 barge-in 之后返回时，错误的“退款”释放另一次仍在进行的 LLM 调用额度，导致预算被绕过或运行被误判超限。
 
 #### 非幂等工具结果未知：停泊而不是重放
 
@@ -182,7 +182,7 @@ await self._transition(run_id, RunState.EXECUTING_TOOL)
 - `approval="retry"`：只放行一次，并写 `TOOL_RETRY_CONSUMED`；如果再次崩溃，不会自动拿到第二次执行机会。
 - 不传 `approval`：停泊等待人工。
 
-**边界**：`skip/retry` 目前只是 Runtime 的进程内 `resume(..., approval=...)` 出口；控制面 `POST /runs/{id}/resume` 只转发 `human_input`，不暴露 `approval`。因此外部只能读取停泊状态或 `cancel`，不能通过 HTTP 完成审批。这是 PARTIAL，不是“自动恢复”。
+**边界**：`skip/retry` 目前只是 Runtime 的进程内 `resume(..., approval=...)` 出口；控制面 `POST /runs/{id}/resume` 只转发 `human_input`，不暴露 `approval`。因此外部只能读取停泊状态或 `cancel`，无法通过 HTTP 完成审批。当前为部分实现（PARTIAL），控制面暂不支持通过 HTTP 完成审批恢复。
 
 #### Barge-in：双工中断与子进程收尾
 
@@ -193,7 +193,7 @@ await self._transition(run_id, RunState.EXECUTING_TOOL)
 - `cancel_current_task()` 的顺序是固定的：标记 → `task.cancel()` → **立即杀沙箱进程组** → 最多等 1 秒（`_CANCEL_CHILD_TIMEOUT`）。先杀再等，避免子进程卡在 sandbox exec 时把取消路径和 run 锁拖死；杀不掉只记 warning，不阻塞。
 - 被打断的 assistant turn 会被补成 `stale/discarded` 的 tool 结果，避免下一次 LLM 请求出现悬空 `tool_calls`。
 
-REWIND 走 checkpoint：`rewind/<run_id>/<n>` 分支从目标 commit 创建，恢复 checkpoint 时的消息与计数，删除被回滚 step 的幂等记录并加入 `rewind_force_step_ids`，保证“回滚后重发同一个 step_id”会真正再次执行副作用，而不是命中旧的幂等缓存（[`runtime/engine.py:636`](runtime/engine.py#L636)）。
+REWIND 走 checkpoint：`rewind/<run_id>/<n>` 分支从目标 commit 创建，恢复 checkpoint 时的消息与计数，删除被回滚 step 的幂等记录并加入 `rewind_force_step_ids`，保证“回滚后重发同一个 step_id”会实际再次执行副作用，而不是命中旧的幂等缓存（[`runtime/engine.py:636`](runtime/engine.py#L636)）。
 
 ```mermaid
 stateDiagram-v2
@@ -245,12 +245,12 @@ key = hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 并发控制分两层：
 
-- 进程内：每个 key 一把 `asyncio.Lock`，只保护“读取缓存 + claim/settle”这两个临界区；**锁在真正执行工具之前释放**，所以同 wrapper 的竞争者会看到 `running` 并走有界轮询，而不是排在锁后面无限等待。
+- 进程内：每个 key 一把 `asyncio.Lock`，只保护“读取缓存 + claim/settle”这两个临界区；**锁在实际执行工具之前释放**，所以同 wrapper 的竞争者会看到 `running` 并走有界轮询，而不是排在锁后面无限等待。
 - 跨实例：`StateStore.claim_idempotent()` 用 `INSERT ... ON CONFLICT DO NOTHING` 或条件 `UPDATE` 做原子 claim（[`runtime/state_store.py:348`](runtime/state_store.py#L348)）。
 
 执行抛异常（包括取消）时，先用 `BaseException` 捕获并在重新抛出前把 `running` 落成 `failed`，避免坏的 attempt 永久占着键。`attempts` 会随 forced attempt 递增。
 
-这防的是：LLM 在超时/重试后重复发出同一个工具调用，导致非幂等副作用（写文件、跑命令）被执行两次；同时保证“失败不自动重试”不会被包装层偷偷改成隐式重试。
+该机制避免：LLM 在超时/重试后重复发出同一个工具调用，导致非幂等副作用（写文件、跑命令）被执行两次；同时避免包装层将失败态隐式转化为自动重试。
 
 ### 3.3 隔离沙箱与影子 Git Workspace
 
@@ -276,7 +276,7 @@ key = hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 工作区只挂载命名卷 `workspace_data` 到 `/data/workspaces`；引擎私有 Git 元数据（`harness_meta`）**从不挂进沙箱**（[`workspace/docker-compose.engine.yml`](workspace/docker-compose.engine.yml)）。
 
-网络模式只有 `none` 真正可用：`NetworkPolicy.mode="allowlist_proxy"` 在 `create()` 一开始就抛 `not_implemented`（“allowlist_proxy is not implemented; use network=none”），不会先创建容器再失败（[`workspace/sandbox.py:218`](workspace/sandbox.py#L218)）。`_append_proxy_env()` 仍存在，但在当前 `create()` 路径不可达。
+网络模式只有 `none` 实际可用：`NetworkPolicy.mode="allowlist_proxy"` 在 `create()` 一开始就抛 `not_implemented`（“allowlist_proxy is not implemented; use network=none”），不会先创建容器再失败（[`workspace/sandbox.py:218`](workspace/sandbox.py#L218)）。`_append_proxy_env()` 仍存在，但在当前 `create()` 路径不可达。
 
 #### 路径逃逸与重解析点
 
@@ -288,11 +288,11 @@ key = hashlib.sha256(raw.encode("utf-8")).hexdigest()
 - `safe_relative_path()` 拒绝绝对路径、盘符、`..`、保留目录 `.git` / `.harness_git`，再做 realpath containment。
 - `_validate_exec_cwd()` 对每次 `exec` 的 `cwd` 重新做同样的检查，而不是只信创建时的 workdir。
 
-这防的是：Agent 通过写文件或 `cwd=../..` 逃出工作区，或利用 Windows junction/Unix symlink 让“看起来在根内”的路径实际指向宿主目录。
+该设计避免：Agent 通过写文件或 `cwd=../..` 逃出工作区，或利用 Windows junction/Unix symlink 让“看似位于根内”的路径实际指向宿主目录。
 
 #### TTL 回收与恢复
 
-容器带一组 `omniharness.*` label（managed、workspace、sandbox、created_at、last_used_at、ttl_sec、owner_pid、workdir、volume、image、network_policy）。`_touch()` 更新 `last_used_at`，Docker label 写入被节流到每 30 秒一次；`reclaim_expired()` 先 `restore()` 从 label 重建内存注册表，再按 `(now - last_used_at) > min(requested_ttl, spec.ttl_sec)` 删除，且同一 workspace 还有其他活跃沙箱时**不删卷**。这让控制面/引擎重启后仍能接管遗留容器，而不是把沙箱变成孤儿；TTL 回收防的是崩溃/重启后容器与命名卷无限泄漏。
+容器带一组 `omniharness.*` label（managed、workspace、sandbox、created_at、last_used_at、ttl_sec、owner_pid、workdir、volume、image、network_policy）。`_touch()` 更新 `last_used_at`，Docker label 写入被节流到每 30 秒一次；`reclaim_expired()` 先 `restore()` 从 label 重建内存注册表，再按 `(now - last_used_at) > min(requested_ttl, spec.ttl_sec)` 删除，且同一 workspace 还有其他活跃沙箱时**不删卷**。该机制使控制面/引擎重启后仍能接管遗留容器，避免沙箱成为孤儿；TTL 回收用于避免崩溃/重启后容器与命名卷无限泄漏。
 
 #### 外置 `--git-dir` 影子仓库
 
@@ -311,7 +311,7 @@ GIT_OPTIONAL_LOCKS=0
 
 这样宿主的 `.gitconfig`、全局 hooks、fsmonitor、attributes/filter 都不会影响快照。checkpoint 的真实命令是 `git add -A` → `git diff --cached --quiet` → `git commit -m "checkpoint:<step_id>"`；rollback 是 `git reset --hard <commit>` + `git clean -fdx`，并排除 `.git`、`.harness_git`、`.harness_logs`、`.harness_worktrees`、`.harness_sync.db*`（[`workspace/snapshot.py:338`](workspace/snapshot.py#L338)）。
 
-`checkpoints.jsonl` 是追加式账本，重复 `step_id` 在 commit 仍是 HEAD 祖先时复用第一次的 commit（noop），否则创建新一代 checkpoint；这保证“同一 step 重跑”不会产生无法解释的分支。**当前没有 checkpoint/对象的保留期或 GC**，账本只追加。防的是：Agent 修改工作区时执行仓库内的 hooks/filter，或在工作区里删除 `.git` 影响引擎历史；影子仓库与工作区隔离，Agent 只能看到文件，看不到引擎的 checkpoint 历史。
+`checkpoints.jsonl` 是追加式账本，重复 `step_id` 在 commit 仍是 HEAD 祖先时复用第一次的 commit（noop），否则创建新一代 checkpoint；这保证“同一 step 重跑”不会产生无法解释的分支。**当前没有 checkpoint/对象的保留期或 GC**，账本只追加。该隔离设计避免 Agent 通过仓库 hooks/filter 执行代码，或删除 `.git` 影响引擎历史；影子仓库与工作区隔离，Agent 只能看到文件，看不到引擎的 checkpoint 历史。
 
 ### 3.4 Swarm 多 Agent 隔离与合并闸门
 
@@ -404,7 +404,7 @@ Span 类型是封闭集合：`LLM_CALL / TOOL_EXEC / STATE_TRANSITION / SYNC_EVE
 | 副作用 | 不修改源工作区 | 只改临时 worktree；源工作区不被 checkout/rollback；结束后删除 worktree |
 | 控制面 | `POST /runs/{id}/replay` 可用 | 控制面直接返回 `not_implemented`（HTTP 409） |
 
-mock 回放会比对 `final_state`、`final_output`（recorded LLM 时）、工具调用序列、token 总量；不比较 wall-clock。live 回放还会在 manifest 有 `final_tree_hash` 时比对最终 tree hash。`Recovery_ms` 在 mock 模式下是回放准备耗时（校验只读工厂 + 构造适配器），不是工具执行耗时。`SANDBOX_LIVE` 在库/测试路径仍可运行（`tests/eval/test_replayer_live.py`），只是不通过控制面 HTTP 暴露。
+mock 回放会比对 `final_state`、`final_output`（recorded LLM 时）、工具调用序列、token 总量；不比较 wall-clock。live 回放还会在 manifest 有 `final_tree_hash` 时比对最终 tree hash。`recovery_ms` 在 mock 模式下是回放准备耗时（校验只读工厂 + 构造适配器），不是工具执行耗时。`SANDBOX_LIVE` 在库/测试路径仍可运行（`tests/eval/test_replayer_live.py`），只是不通过控制面 HTTP 暴露。
 
 ### 4.3 可运行的测试与覆盖范围
 
@@ -440,6 +440,24 @@ python tests/chaos/e2e_showcase.py
 - `tests/eval` 的 live replay 需要真实 `git` 可执行文件，但不需要 Docker；`tests/workspace` 的沙箱参数、路径、快照、swarm 用 `FakeDocker` 或真实 Git 子进程；只有 `test_sandbox_docker.py` 与 `test_paths.py::test_engine_sandbox_shared_volume_path` 需要真实 Docker（Windows 上后者还会 skip）。
 - `tests/chaos` 的 `e2e_showcase.py` 是真实链路验收：sync 通过 Toxiproxy 断网/重连、offline_conflict、swarm 合并闸门、interrupt + REWIND_AND_BRANCH + mock replay 四个场景；断言失败即 FAIL，环境缺失应报 BLOCKED，不允许写成 PASS。具体端口、令牌和清理步骤见 [`tests/chaos/README.md`](tests/chaos/README.md)。
 
+### 4.4 最小启动（独立交付）
+
+```bash
+cd OmniHarness
+# workspace-engine（Docker socket proxy + workspace_data，:8101）
+docker compose -f workspace/docker-compose.engine.yml up -d --build
+
+# harness_control（本地单进程，:8100）
+export HARNESS_ENGINE_URL=http://127.0.0.1:8101 HARNESS_ENGINE_TOKEN=dev-token
+export HARNESS_LLM_URL=http://127.0.0.1:8102   # 或任意 OpenAI 兼容端点
+export HARNESS_STATE_DB="$PWD/var/harness_state.db" HARNESS_TRACE_ROOT="$PWD/var/traces"
+export HARNESS_SYNC_DB="$PWD/var/sync.db" HARNESS_CONTROL_TOKEN=dev-control-token
+export HARNESS_SYNC_TOKEN=dev-sync-token
+python -m uvicorn harness_control.production:create_production_app --factory --host 127.0.0.1 --port 8100
+```
+
+`HARNESS_TRACE_ROOT`、`HARNESS_STATE_DB`、`HARNESS_SYNC_DB` 为生产接线必填环境变量；缺少任一必填项会使控制面在启动阶段失败。`HARNESS_SYNC_TOKEN` 缺失时 sync 网关 fail-closed，除非显式启用不安全开发模式。
+
 ---
 
 ## 5. 已确认的工程边界与演进路线（Truthfulness & Roadmap）
@@ -456,30 +474,33 @@ python tests/chaos/e2e_showcase.py
 | 端侧无 diff | Go daemon 出站 `full`/`chunks`，入站只接受 `full`/`chunks`；网关可处理 `unified_diff` 但端侧不生成/不应用 | 大文件只能整文件或分块传输，省流量能力有限 |
 | `SANDBOX_LIVE` 不对控制面开放 | `HarnessControlService.replay()` 对 `ReplayMode.SANDBOX_LIVE` 抛 `not_implemented`；控制面返回 409 | 真实沙箱回放只能用库/测试路径，不是演示/交付路径 |
 | `harness.*` 注册未进生产 | `register_harness_tools` 在 `backend/app/harness/tools.py`，只有测试调用者；默认 EdgePilot registry 不含 `harness.*`。OmniHarness 的 `harness_control/tools.py` 是 `SandboxToolRegistry`，生产 runtime 会注入 5 个 `harness.*` 工具 | “Agent 能自动发现 harness 工具”在 EdgePilot 主链路未成立；OmniHarness 自身 runtime 的工具是接好的 |
-| 真实 Docker 进程组 | 单元测试验证 `task.cancel()` + `kill_process_group` 边界；完整进程组残留检查在 chaos 展示栈中做 | 没有 Docker 的环境无法证明“子进程真的死了” |
+| 真实 Docker 进程组 | 单元测试验证 `task.cancel()` + `kill_process_group` 边界；完整进程组残留检查在 chaos 展示栈中做 | 无 Docker 环境下无法端到端验证容器内进程组回收行为 |
 | 压缩器不计预算 | `ContextCompactor` 的 summarizer 调用不经过 `BudgetGuard`，其 LLM 用量也不作为独立成本 span | 压缩成本可能绕过 token 预算 |
 | 无 checkpoint GC | `checkpoints.jsonl` 追加；没有删除/保留期 API | 长跑工作区的元数据会持续增长 |
 | `files/batch` 非原子 | engine 顺序应用，遇到第一个失败就 break；之前的 op 已写入 | 多文件批写部分成功是可见状态；需要上层用 `batch_id`/冲突记录判断 |
 | 无请求级限流 | 控制面/引擎/sync 都没有速率限制；配额只覆盖工作区总大小和 sandbox 资源 | 误用或恶意客户端可以打满进程 |
-| 测试期望滞后 | `tests/runtime/test_state_store.py` 的两条断言仍按旧 `runs` 列集合和旧 `StateStore` Protocol 表面，未包含 `trace_id` / `get_run` | 当前默认套件不是全绿；这是测试债，不是运行时行为失败 |
+| 测试期望滞后 | `tests/runtime/test_state_store.py` 的两条断言仍按旧 `runs` 列集合和旧 `StateStore` Protocol 表面，未包含 `trace_id` / `get_run` | 当前默认套件不是全绿；属测试断言维护滞后，非运行时逻辑缺陷 |
 | 回放索引的边界 | mock 模式只把 `status=="ok"` 且 output 非空的 `TOOL_EXEC` 纳入索引；录制时的 `tool_call_seq` 在回放时按 1..N 重编号 | 失败/取消的工具不会伪造可复用输出；rewind 轨迹按最终分支收敛 |
 
-### 5.2 演进路线（按依赖顺序）
+### 5.2 设计约束（Non-Goals）
 
-1. **多 Worker 控制信令**：把 `_handles` 换成带租约/心跳的注册表（DB 或 Redis），区分“本进程持有”“他进程持有”“已失联”；在此之前不宣称多 worker liveness。
-2. **审批 API**：在 `ResumeRequest` 增加受控的 `approval` 枚举，并把 `skip/retry` 的一次性消费语义映射到 HTTP；这是崩溃停泊从“可观察”变成“可运营”的前提。
+| Non-Goal | 当前约束 |
+|---|---|
+| 跨进程自动接管 | 控制面按单进程句柄设计；多 worker 场景下的 liveness 与接管不在当前范围。 |
+| 非幂等工具自动重放 | 结果未知的工具请求停泊到 `WAITING_APPROVAL`，需人工 `skip` / `retry`；不隐式重发。 |
+| 重启后继续控制原 run | 当前只提供持久化只读可见性；`pause/resume/cancel/interrupt` 等在无本地句柄时返回 404。 |
+| 任意网络访问 | 沙箱网络仅支持 `network=none`；`allowlist_proxy` 仍为 `not_implemented`。 |
+| 端侧 diff 同步 | Go 端只收发 `full` / `chunks`，不生成、不应用 `unified_diff`。 |
+| 将未实现能力视为生产可用 | 所有 PARTIAL / 未接线项以 §5.1 与源码为准。 |
+
+### 5.3 演进路线（按依赖顺序）
+
+1. **多 Worker 控制信令**：把 `_handles` 换成带租约/心跳的注册表（DB 或 Redis），区分“本进程持有”“他进程持有”“已失联”；在完成租约与失联判定前，不将多 worker liveness 作为能力承诺。
+2. **审批 API**：在 `ResumeRequest` 增加受控的 `approval` 枚举，并把 `skip/retry` 的一次性消费语义映射到 HTTP；该能力是崩溃停泊从“可观察”进入“可运营”的前提。
 3. **网络白名单代理**：实现 `allowlist_proxy` 的代理注入、域名 allowlist 与 DNS 固定，并补齐沙箱网络策略测试；在此之前保持 `network=none` 的 fail-closed。
 4. **合并队列/验证工作区**：把 swarm 的 `merge + verify` 从“持独占租约同步执行”改为队列 + 独立验证工作区/验证沙箱池，避免长验证阻塞其他写操作。
 5. **端侧 diff**：在 bbolt 保存可信 base 内容摘要/必要上下文，生成并应用 `unified_diff`，减少大文件传输；先保证 fallback `full` 的正确性。
 6. **资源治理**：checkpoint/对象 GC、`files/batch` 原子化或显式部分成功协议、请求限流、压缩器预算接入。
-
-### 5.3 不承诺的事项
-
-- 不承诺“进程被杀后自动恢复非幂等工具”：结果未知时必须人工审批，这是设计选择，不是缺陷。
-- 不承诺“重启后仍能控制原 run”：当前只保证只读可见性。
-- 不承诺“沙箱可以访问任意网络”：当前只有 `network=none`。
-- 不承诺“端侧支持 diff 同步”：当前只有 `full` / `chunks`。
-- 不承诺“所有 PARTIAL 都已生产可用”：上表列出的每一项都以代码现状为准。
 
 ---
 
