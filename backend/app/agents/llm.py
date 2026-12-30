@@ -483,16 +483,23 @@ class LLMClient:
         if tools:
             kwargs["tools"] = tools
         params = _cfg_get(model_config, "params")
+        extra_body: dict[str, Any] = {}
         if isinstance(params, dict):
-            for key in ("thinking", "reasoning_effort", "max_tokens"):
+            # thinking / reasoning_effort 是 DeepSeek 自定义字段，不能作为
+            # OpenAI SDK 的直接 kwarg 传入，否则 SDK 会抛 TypeError。
+            for key in ("thinking", "reasoning_effort"):
                 if key in params:
-                    kwargs[key] = params[key]
+                    extra_body[key] = params[key]
+            if "max_tokens" in params:
+                kwargs["max_tokens"] = params["max_tokens"]
         if (
             provider == "deepseek"
             and get_settings().llm_thinking_disabled
-            and "thinking" not in kwargs
+            and "thinking" not in extra_body
         ):
-            kwargs["thinking"] = {"type": "disabled"}
+            extra_body["thinking"] = {"type": "disabled"}
+        if extra_body:
+            kwargs["extra_body"] = extra_body
 
         completion = await client.chat.completions.create(**kwargs)
         choices = getattr(completion, "choices", None) or []

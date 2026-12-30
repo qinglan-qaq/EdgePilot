@@ -279,7 +279,32 @@ async def test_deepseek_real_call_disables_thinking_by_default(monkeypatch):
         model_config={"provider": "deepseek", "model_name": "deepseek-flash", "params": {}},
     )
     assert resp.content == "OK"
-    assert seen["thinking"] == {"type": "disabled"}
+    assert "thinking" not in seen
+    assert seen["extra_body"]["thinking"] == {"type": "disabled"}
+
+
+@pytest.mark.asyncio
+async def test_call_model_sends_deepseek_thinking_via_extra_body(monkeypatch):
+    """回归：thinking 等 DeepSeek 自定义参数不能作为直接 kwarg 传给 OpenAI SDK。"""
+    client = LLMClient(mode="real", api_key="sk-x", timeout_s=0.01)
+    seen, fake_client = _capture_provider_kwargs(monkeypatch)
+    monkeypatch.setattr(client, "_get_client", lambda api_key, base_url: fake_client)
+
+    await client._call_model(
+        api_key="sk-x",
+        base_url="https://api.deepseek.com",
+        model="deepseek-flash",
+        messages=[{"role": "user", "content": "hi"}],
+        temperature=0.0,
+        response_schema=None,
+        tools=None,
+        provider="deepseek",
+        model_config={"provider": "deepseek", "model_name": "deepseek-flash", "params": {}},
+    )
+
+    assert "thinking" not in seen
+    assert "reasoning_effort" not in seen
+    assert seen["extra_body"] == {"thinking": {"type": "disabled"}}
 
 
 @pytest.mark.asyncio
@@ -292,8 +317,15 @@ async def test_model_config_params_override_thinking_flag(monkeypatch):
         model_config={
             "provider": "deepseek",
             "model_name": "deepseek-flash",
-            "params": {"thinking": {"type": "enabled"}, "max_tokens": 64},
+            "params": {
+                "thinking": {"type": "enabled"},
+                "reasoning_effort": "high",
+                "max_tokens": 64,
+            },
         },
     )
-    assert seen["thinking"] == {"type": "enabled"}
+    assert "thinking" not in seen
+    assert "reasoning_effort" not in seen
+    assert seen["extra_body"]["thinking"] == {"type": "enabled"}
+    assert seen["extra_body"]["reasoning_effort"] == "high"
     assert seen["max_tokens"] == 64
