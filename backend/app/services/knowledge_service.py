@@ -139,7 +139,7 @@ class KnowledgeService:
                 "citations": [],
                 "provider": None,
                 "model_name": None,
-                "error_code": payload.get("empty_reason"),
+                "error_code": None,
             }
 
         context = "\n\n".join(

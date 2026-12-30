@@ -6,6 +6,7 @@ import pytest
 
 from app.agents.llm import LLMResponse
 from app.services.knowledge_service import KnowledgeService
+from tests.conftest import auth_headers
 
 
 class FakeLLM:
@@ -76,3 +77,21 @@ async def test_knowledge_ask_no_hits_does_not_call_llm():
     assert result["answer"] == ""
     assert result["citations"] == []
     assert result["empty_reason"] == "no_match"
+    assert result["error_code"] is None
+
+
+@pytest.mark.asyncio
+async def test_knowledge_ask_empty_retrieval_returns_200(
+    client, viewer_token
+):
+    response = await client.post(
+        "/api/v1/knowledge/ask",
+        json={"query": "不存在的问题"},
+        headers=auth_headers(viewer_token),
+    )
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["answer"] == ""
+    assert data["citations"] == []
+    assert data["empty_reason"] == "knowledge_base_empty"
+    assert data["error_code"] is None
