@@ -86,6 +86,7 @@ def _trace_detail(row: Trace) -> dict:
         "session_id": row.session_id,
         "root_span_id": row.root_span_id,
         "status": row.status,
+        "capture_mode": row.capture_mode,
         "input": row.input,
         "output": row.output,
         "start_time": row.start_time,
@@ -364,6 +365,12 @@ async def _get_span_row(session: AsyncSession, span_id: str) -> Span:
     if row is None:
         raise NotFound("Span 不存在")
     return row
+
+
+async def get_span_trace_id(session: AsyncSession, span_id: str) -> str:
+    """返回 span 所属 trace_id；跨租户或不存在抛 404。"""
+    row = await _get_span_row(session, span_id)
+    return row.trace_id
 
 
 async def get_span(session: AsyncSession, span_id: str) -> dict:

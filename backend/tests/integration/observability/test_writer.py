@@ -75,3 +75,30 @@ async def test_tool_call_rows_are_one_to_many_per_span(session, session_factory)
 
     count = await session.scalar(text("SELECT count(*) FROM tool_calls WHERE tool_id='q'"))
     assert count == 2
+
+
+@pytest.mark.asyncio
+async def test_trace_persists_capture_mode(session, session_factory):
+    from app.observability.tracer import Tracer
+
+    writer = BatchWriter(session_factory)
+    collector = EventCollector(maxsize=100, batch_size=100, flush_ms=100, writer=writer)
+    tracer = Tracer(enabled=True, sample_rate=1.0, collector=collector,
+                    capture_mode="FULL")
+
+    with tenant():
+        async with tracer.start_trace("demo", input={"api_key": "sk-raw-value"}):
+            pass
+        records = collector.pending()
+        await writer.write(records)
+
+    assert {record["capture_mode"] for record in records} == {"FULL"}
+    row = (await session.execute(
+        text("SELECT capture_mode, input FROM traces WHERE trace_id=:t"),
+        {"t": tracer_trace_id(records)})).one()
+    assert row.capture_mode == "FULL"
+    assert row.input == {"api_key": "sk-raw-value"}
+
+
+def tracer_trace_id(records):
+    return next(r["trace_id"] for r in records if r["kind"] == "trace.start")

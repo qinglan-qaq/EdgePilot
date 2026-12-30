@@ -46,6 +46,7 @@ class Tracer:
         mode = resolve_mode(self.capture_mode, degraded=self.collector.degraded)
         if mode == "OFF":
             return False
+        record = {**record, "capture_mode": mode}
         if not self.collector.put_nowait(redact_record(record, mode)):
             from app.observability.metrics import event_dropped
 

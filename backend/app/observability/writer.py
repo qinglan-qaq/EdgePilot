@@ -223,6 +223,7 @@ class BatchWriter:
             "user_id": record.get("user_id"),
             "session_id": record.get("session_id"),
             "status": "running",
+            "capture_mode": record.get("capture_mode") or "REDACTED",
             "input": _jsonable(record.get("input")),
             "start_time": record["start_time"],
             "metadata": _jsonable(record.get("metadata") or {}),

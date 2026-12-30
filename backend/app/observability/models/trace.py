@@ -41,6 +41,9 @@ class Trace(Base, TenantMixin, TimestampMixin):
     session_id: Mapped[str | None] = mapped_column(String(64))
     root_span_id: Mapped[str | None] = mapped_column(String(16))
     status: Mapped[str] = mapped_column(String(24), nullable=False, server_default="running")
+    capture_mode: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="REDACTED", server_default="REDACTED"
+    )
     input: Mapped[dict | None] = mapped_column(JSONB)
     output: Mapped[dict | None] = mapped_column(JSONB)
     start_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
