@@ -128,6 +128,8 @@ async def test_agent_run(
     试跑语义（逐字节不变）。
     """
     agent = await AgentService(session).get(agent_id)
+    if agent.agent_type == "knowledge":
+        return await _test_knowledge_agent(agent, payload.task, session)
     if agent.agent_type == "supervisor":
         return await _test_supervisor_agent(agent, payload.task, session)
 
@@ -162,6 +164,70 @@ async def test_agent_run(
                 str(result.total_cost) if result.total_cost is not None else None
             ),
             "retry_count": result.retry_count,
+        }
+    )
+
+
+async def _test_knowledge_agent(agent, task: dict, session: AsyncSession) -> dict:
+    from app.services.knowledge_service import KnowledgeService
+
+    query = str(task.get("query") or task.get("task") or "").strip()
+    if not query:
+        return ok(
+            {
+                "id": None,
+                "agent_id": agent.id,
+                "agent_version": agent.current_version,
+                "status": "failed",
+                "output": {},
+                "error": "query_required",
+                "trace_id": None,
+                "span_id": None,
+                "total_tokens": None,
+                "total_cost": None,
+                "retry_count": 0,
+                "tool_calls": [],
+                "retrieval": {},
+            }
+        )
+    top_k = min(int(task.get("top_k") or 5), 20)
+    result = await KnowledgeService(session).ask(
+        tenant_id=get_tenant_id(),
+        query=query,
+        top_k=top_k,
+        model_config_id=agent.model_config_id,
+    )
+    output = {"answer": result.get("answer", ""), "citations": result.get("citations", [])}
+    status = "failed" if result.get("error_code") else "succeeded"
+    return ok(
+        {
+            "id": None,
+            "agent_id": agent.id,
+            "agent_version": agent.current_version,
+            "status": status,
+            "output": output,
+            "error": result.get("error_code"),
+            "trace_id": None,
+            "span_id": None,
+            "total_tokens": None,
+            "total_cost": None,
+            "retry_count": 0,
+            "tool_calls": [
+                {
+                    "tool": "search_knowledge_base",
+                    "arguments": {"query": query, "top_k": top_k},
+                    "status": "success" if result.get("results") else "empty",
+                }
+            ],
+            "retrieval": {
+                "query": query,
+                "results": result.get("results", []),
+                "retrieved_documents": result.get("retrieved_documents", []),
+                "degraded": result.get("degraded", []),
+                "strategy": result.get("strategy"),
+                "embedding_model": result.get("embedding_model"),
+                "reranker_model": result.get("reranker_model"),
+            },
         }
     )
 

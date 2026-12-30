@@ -10,7 +10,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-AgentType = Literal["supervisor", "device", "vision", "diagnosis", "operations", "report"]
+AgentType = Literal["supervisor", "device", "vision", "diagnosis", "operations", "report", "knowledge"]
 
 # 字段名含 model_config_id，关闭 Pydantic 的 model_ 保护命名空间告警。
 _BASE_CONFIG = ConfigDict(protected_namespaces=())

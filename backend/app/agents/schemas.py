@@ -129,6 +129,12 @@ class ReportOutput(EvidenceBackedOutput):
     highlights: list[ReportHighlight] = Field(default_factory=list)
 
 
+class KnowledgeOutput(EvidenceBackedOutput):
+    answer: str | None = None
+    citations: list[dict] = Field(default_factory=list)
+    CONCLUSION_FIELDS: ClassVar[tuple[str, ...]] = ("answer",)
+
+
 OUTPUT_MODELS: dict[str, type[BaseModel]] = {
     "supervisor": SupervisorOutput,
     "device": DeviceOutput,
@@ -136,6 +142,7 @@ OUTPUT_MODELS: dict[str, type[BaseModel]] = {
     "diagnosis": DiagnosisOutput,
     "operations": OperationsOutput,
     "report": ReportOutput,
+    "knowledge": KnowledgeOutput,
 }
 
 # 兼容旧名字：Task 12 内部使用过 ``AgentOutput`` / ``AgentEvidence``。
