@@ -46,7 +46,9 @@ class HttpRerankerProvider:
         self.model_name: str | None = "BAAI/bge-reranker-large"
 
     async def rerank(self, query: str, documents: list[str]) -> list[float]:
-        async with httpx.AsyncClient(timeout=self._timeout_s, transport=self._transport) as client:
+        async with httpx.AsyncClient(
+            timeout=self._timeout_s, transport=self._transport, trust_env=False
+        ) as client:
             response = await client.post(
                 f"{self._base_url}/v1/rerank",
                 json={"query": query, "documents": documents},

@@ -52,7 +52,9 @@ class HttpEmbeddingProvider:
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
         payload = {"texts": texts}
-        async with httpx.AsyncClient(timeout=self._timeout_s, transport=self._transport) as client:
+        async with httpx.AsyncClient(
+            timeout=self._timeout_s, transport=self._transport, trust_env=False
+        ) as client:
             response = await client.post(f"{self._base_url}/v1/embed", json=payload)
             response.raise_for_status()
             data = response.json()
