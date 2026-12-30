@@ -193,3 +193,149 @@ async def test_resolve_llm_runtime_prefers_tenant_model_and_falls_back_to_settin
 
     with pytest.raises(ValueError, match="model_config_not_found"):
         await resolve_llm_runtime(session, tenant_id=TENANT, model_config_id=999999999)
+
+
+async def test_update_clear_api_key_and_explicit_none_keeps_key(session):
+    svc = ModelService(session)
+    created = await svc.create(tenant_id=TENANT, api_key="sk-keep", **MODEL_PAYLOAD)
+
+    # api_key=None 不是清除指令，必须保留原密文
+    await svc.update(created.id, api_key=None)
+    row = await _get_row(session, created.id)
+    assert decrypt_key(row.api_key_enc) == "sk-keep"
+    assert row.has_api_key is True
+
+    await svc.update(created.id, clear_api_key=True)
+    row = await _get_row(session, created.id)
+    assert row.api_key_enc is None
+    assert row.has_api_key is False
+
+
+async def test_api_clear_api_key_and_rename_preserves_key(client, admin_token, session):
+    r = await client.post(
+        "/api/v1/models",
+        json={**MODEL_PAYLOAD, "api_key": "sk-api-key"},
+        headers=auth_headers(admin_token),
+    )
+    assert r.status_code == 200
+    model_id = r.json()["data"]["id"]
+    assert r.json()["data"]["has_api_key"] is True
+
+    # 仅改名字：密钥保留
+    r = await client.patch(
+        f"/api/v1/models/{model_id}",
+        json={"name": "ds-renamed"},
+        headers=auth_headers(admin_token),
+    )
+    assert r.status_code == 200
+    assert r.json()["data"]["has_api_key"] is True
+    row = await _get_row(session, model_id)
+    assert decrypt_key(row.api_key_enc) == "sk-api-key"
+
+    # 显式 clear_api_key=true：清除密钥
+    r = await client.patch(
+        f"/api/v1/models/{model_id}",
+        json={"clear_api_key": True},
+        headers=auth_headers(admin_token),
+    )
+    assert r.status_code == 200
+    assert r.json()["data"]["has_api_key"] is False
+    row = await _get_row(session, model_id)
+    assert row.api_key_enc is None
+
+
+async def test_model_type_and_provider_are_validated(client, admin_token, session):
+    bad_type = await client.post(
+        "/api/v1/models",
+        json={**MODEL_PAYLOAD, "model_type": "vision"},
+        headers=auth_headers(admin_token),
+    )
+    assert bad_type.status_code == 422
+
+    bad_provider = await client.post(
+        "/api/v1/models",
+        json={**MODEL_PAYLOAD, "provider": "anthropic"},
+        headers=auth_headers(admin_token),
+    )
+    assert bad_provider.status_code == 422
+
+    r = await client.post(
+        "/api/v1/models",
+        json={**MODEL_PAYLOAD, "model_type": "embedding", "provider": "local"},
+        headers=auth_headers(admin_token),
+    )
+    assert r.status_code == 200
+    model_id = r.json()["data"]["id"]
+
+    bad_patch = await client.patch(
+        f"/api/v1/models/{model_id}",
+        json={"provider": "unknown"},
+        headers=auth_headers(admin_token),
+    )
+    assert bad_patch.status_code == 422
+
+
+async def test_model_crud_writes_audit_never_with_secret(client, admin_token, session):
+    from app.models.audit import AuditLog
+
+    r = await client.post(
+        "/api/v1/models",
+        json={
+            "name": "mock-audit",
+            "model_type": "llm",
+            "provider": "mock",
+            "model_name": "mock",
+            "api_key": "sk-audit-secret",
+        },
+        headers=auth_headers(admin_token),
+    )
+    assert r.status_code == 200
+    model_id = r.json()["data"]["id"]
+    row = await _get_row(session, model_id)
+    ciphertext = row.api_key_enc
+
+    r = await client.patch(
+        f"/api/v1/models/{model_id}",
+        json={"name": "mock-audit-2", "api_key": "sk-audit-rotated"},
+        headers=auth_headers(admin_token),
+    )
+    assert r.status_code == 200
+
+    r = await client.post(
+        f"/api/v1/models/{model_id}/test", headers=auth_headers(admin_token)
+    )
+    assert r.status_code == 200
+    assert r.json()["data"]["ok"] is True
+
+    r = await client.delete(
+        f"/api/v1/models/{model_id}", headers=auth_headers(admin_token)
+    )
+    assert r.status_code == 200
+
+    rows = (
+        await session.scalars(
+            select(AuditLog)
+            .where(AuditLog.action.like("model.%"))
+            .order_by(AuditLog.id)
+        )
+    ).all()
+    by_action = {row.action: row for row in rows}
+    assert {"model.create", "model.update", "model.test", "model.delete"} <= set(by_action)
+
+    for action in ("model.create", "model.update", "model.test", "model.delete"):
+        audit = by_action[action]
+        assert audit.resource_type == "model"
+        assert audit.resource_id == model_id
+        assert audit.detail is not None
+        assert audit.detail["name"]
+        assert audit.user_id is not None
+
+    assert by_action["model.create"].detail["name"] == "mock-audit"
+    assert by_action["model.update"].detail["name"] == "mock-audit-2"
+    assert by_action["model.test"].detail["ok"] is True
+    assert by_action["model.delete"].detail["name"] == "mock-audit-2"
+
+    serialized = json.dumps([row.detail for row in rows], default=str)
+    assert "sk-audit-secret" not in serialized
+    assert "sk-audit-rotated" not in serialized
+    assert ciphertext not in serialized
