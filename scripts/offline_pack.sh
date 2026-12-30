@@ -60,6 +60,43 @@ EOF
 log() { printf '[offline_pack] %s\n' "$*"; }
 fail() { printf '[offline_pack] ERROR: %s\n' "$*" >&2; exit 1; }
 
+# 只打包运行所需配置的显式白名单；禁止递归复制整个 docker/，
+# 避免把本地 docker/compose/.env、密钥或临时文件带入离线包。
+DOCKER_WHITELIST=(
+  "docker/api.Dockerfile"
+  "docker/worker.Dockerfile"
+  "docker/vision.Dockerfile"
+  "docker/compose/docker-compose.yml"
+  "docker/compose/docker-compose.observability.yml"
+  "docker/compose/.env.example"
+  "docker/postgres/init/01-create-test-db.sql"
+  "docker/mosquitto/mosquitto.conf"
+  "docker/mosquitto/entrypoint.sh"
+  "docker/observability/prometheus.yml"
+  "docker/observability/grafana/dashboards/edgepilot-overview.json"
+  "docker/observability/grafana/provisioning/dashboards/dashboards.yml"
+  "docker/observability/grafana/provisioning/datasources/prometheus.yml"
+)
+
+copy_whitelisted() {
+  local rel="$1"
+  case "$rel" in
+    *.env|*/.env|*/secrets/*|*.pem|*.key|*/.git/*)
+      fail "离线包白名单拒绝敏感路径：$rel" ;;
+  esac
+  local src="$REPO_ROOT/$rel"
+  [[ -f "$src" ]] || fail "缺少离线包白名单文件：$rel"
+  mkdir -p "$OUT_DIR/$(dirname -- "$rel")"
+  cp -p "$src" "$OUT_DIR/$rel"
+}
+
+copy_docker_whitelist() {
+  local rel
+  for rel in "${DOCKER_WHITELIST[@]}"; do
+    copy_whitelisted "$rel"
+  done
+}
+
 print_load_steps() {
   local bundle_dir="$1"
   cat <<EOF
@@ -148,6 +185,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   log "web_build=web (node_modules: $([[ -d "$REPO_ROOT/web/node_modules" ]] && echo present || echo absent -> npm ci))"
   log "images=${IMAGES[*]}"
   log "observability=$WITH_OBS"
+  log "docker_whitelist=${DOCKER_WHITELIST[*]}"
   log "dry-run 前置检查通过"
   exit 0
 fi
@@ -174,8 +212,9 @@ mkdir -p "$OUT_DIR"
 # compose 里的挂载是相对 docker/compose/ 的 ../postgres、../mosquitto，
 # 以及相对仓库根的 backend/demo/fixtures/llm；离线包按同样层级复制，
 # 否则导入镜像后一启动就会因为宿主路径不存在而挂空目录。
-log "复制 compose 与可观测配置 -> docker/"
-cp -R "$REPO_ROOT/docker" "$OUT_DIR/docker"
+# docker/ 采用白名单复制，明确排除 .env、本地密钥与临时文件。
+log "按白名单复制 compose 与可观测配置 -> docker/（排除 .env 与本地密钥）"
+copy_docker_whitelist
 mkdir -p "$OUT_DIR/backend/demo/fixtures"
 cp -R "$REPO_ROOT/backend/demo/fixtures/llm" "$OUT_DIR/backend/demo/fixtures/"
 
@@ -198,6 +237,7 @@ cat > "$OUT_DIR/LOAD.md" <<'EOF'
 本目录由 `scripts/offline_pack.sh` 生成，目录结构刻意保留仓库层级
 （`docker/compose/` + `docker/observability/` + `backend/demo/fixtures/llm/`），
 因为 compose 内的挂载路径是相对于这些位置的。所有文件均已写入 `SHA256SUMS`。
+`docker/` 仅包含脚本白名单内的运行配置与 `.env.example`，不包含任何本地 `.env`。
 
 ## 1. 校验并导入镜像
 

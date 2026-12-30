@@ -25,7 +25,7 @@ bash scripts/offline_pack.sh --dry-run
 dist/offline/
 ├── images.tar                # docker save 的镜像
 ├── web-dist.tar.gz           # 前端静态产物（web/dist）
-├── docker/                   # compose、Dockerfile、postgres/mosquitto/observability 配置
+├── docker/                   # 白名单复制的 compose、Dockerfile、postgres/mosquitto/observability 配置
 ├── backend/demo/fixtures/llm/# compose 只读挂载的 Mock LLM 夹具
 ├── LOAD.md                   # 目标机操作步骤
 ├── manifest.json             # git commit、时间、镜像 tag、文件大小
@@ -40,6 +40,9 @@ dist/offline/
 - `manifest.json` 的 `observability_images` 表示是否包含 Prometheus/Grafana；
   为 `false` 时 overlay 文件仍在，但启动观测栈会因镜像缺失失败。
 - 离线包不包含业务源码；数据库迁移通过镜像内的 alembic 执行。
+- `docker/` 按脚本内 `DOCKER_WHITELIST` 逐文件复制，只含运行配置与
+  `.env.example`；本地 `docker/compose/.env`、密钥/证书/临时文件不会被带入，
+  打包后可用 `find dist/offline -name '.env'` 确认结果为空。
 - 目标机架构必须与构建机一致（当前镜像为 linux/amd64）。
 - **视觉推理镜像** `edgepilot-vision:local`（CPU torch）目前不在
   `offline_pack.sh` 的 `CORE_IMAGES` 内。需要视觉能力时，在联网构建机先
