@@ -75,8 +75,13 @@ services:
       MQTT_ENABLED: "true"
       OBS_ENABLED: "true"
       OBS_CAPTURE_MODE: REDACTED
-      LLM_MODE: mock
-      LLM_FIXTURE_DIR: demo/fixtures/llm
+      # LLM 默认 mock（本地/CI 不访问外网）；传入真实 key 后通过 .env 覆盖为 real/auto。
+      LLM_MODE: ${LLM_MODE:-mock}
+      LLM_FIXTURE_DIR: ${LLM_FIXTURE_DIR:-demo/fixtures/llm}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-flash}
+      LLM_THINKING_DISABLED: ${LLM_THINKING_DISABLED:-true}
       VISION_ENABLED: "true"
       VISION_SERVICE_URL: http://vision:8001
       VISION_SERVICE_TOKEN: ${VISION_SERVICE_TOKEN:-}
@@ -116,8 +121,12 @@ services:
       MQTT_HOST: mosquitto
       OBS_ENABLED: "true"
       OBS_CAPTURE_MODE: REDACTED
-      LLM_MODE: mock
-      LLM_FIXTURE_DIR: demo/fixtures/llm
+      LLM_MODE: ${LLM_MODE:-mock}
+      LLM_FIXTURE_DIR: ${LLM_FIXTURE_DIR:-demo/fixtures/llm}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-flash}
+      LLM_THINKING_DISABLED: ${LLM_THINKING_DISABLED:-true}
     volumes:
       - ../../backend/demo/fixtures/llm:/app/backend/demo/fixtures/llm:ro
     depends_on:
@@ -149,7 +158,12 @@ services:
       MQTT_HOST: mosquitto
       OBS_ENABLED: "true"
       OBS_CAPTURE_MODE: REDACTED
-      LLM_MODE: mock
+      LLM_MODE: ${LLM_MODE:-mock}
+      LLM_FIXTURE_DIR: ${LLM_FIXTURE_DIR:-demo/fixtures/llm}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-flash}
+      LLM_THINKING_DISABLED: ${LLM_THINKING_DISABLED:-true}
     depends_on:
       postgres:
         condition: service_healthy
