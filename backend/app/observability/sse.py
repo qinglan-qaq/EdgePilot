@@ -57,13 +57,13 @@ async def stream_trace_events(
     trace_id: str,
     last_event_id: str | int | None = None,
 ) -> AsyncIterator[str]:
-    """先补发 PG 中的历史事件，再转发 Redis 实时消息。
+    """先订阅 Redis 再补发 PG 历史事件，实时消息按序号去重后转发。
 
     关键节点：
-        1. 用 Last-Event-ID 从 PG 补发断点之后的历史事件，支持刷新续传；
-        2. 订阅本 trace 的 Redis 频道后转为 SSE，实时事件与历史事件同格式；
-        3. 15 秒无消息产出心跳，避免代理层判定连接空闲；
-        4. 收到 ``trace.close`` 后发 done 并结束，前端可据此停止重连。
+        1. 先订阅 Redis 频道，再读取 PG 快照，避免补发与订阅之间漏事件；
+        2. PG 补发按 Last-Event-ID 过滤，实时消息跳过已发送的 sequence_number；
+        3. 每次补发只用短生命周期 session，读完后立即释放，不占用整个流；
+        4. 15 秒无消息产出心跳；收到 ``trace.close`` 后发 done 并结束。
 
     Args:
         session_factory: 异步 session 工厂，用于读取历史事件。
@@ -76,15 +76,19 @@ async def stream_trace_events(
     """
     tenant_id = get_tenant_id()
     channel = f"obs:{trace_id}"
+    last_sequence = _coerce_last_event_id(last_event_id)
     try:
-        for row in await _fetch_events(
-            session_factory, tenant_id, trace_id, _coerce_last_event_id(last_event_id)
-        ):
-            yield format_event(row.sequence_number, _event_payload(row))
-
         await pubsub.subscribe(channel)
         listener = pubsub.listen()
         try:
+            for row in await _fetch_events(
+                session_factory, tenant_id, trace_id, last_sequence
+            ):
+                if row.sequence_number <= last_sequence:
+                    continue
+                last_sequence = row.sequence_number
+                yield format_event(row.sequence_number, _event_payload(row))
+
             while True:
                 try:
                     message = await asyncio.wait_for(
@@ -107,9 +111,12 @@ async def stream_trace_events(
                 if payload.get("kind") == "trace.close":
                     yield DONE_EVENT
                     return
-                yield format_event(
-                    _coerce_last_event_id(payload.get("sequence_number")), payload
-                )
+                sequence = _coerce_last_event_id(payload.get("sequence_number"))
+                if sequence and sequence <= last_sequence:
+                    continue
+                if sequence:
+                    last_sequence = sequence
+                yield format_event(sequence, payload)
         finally:
             try:
                 await listener.aclose()
