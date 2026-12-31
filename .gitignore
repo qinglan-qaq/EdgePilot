@@ -56,3 +56,6 @@ vision-service/weights/*.pt
 
 # Local git worktrees
 .worktrees/
+
+# Local RAG ONNX model artifacts
+rag-service/models/
