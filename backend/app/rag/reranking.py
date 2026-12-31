@@ -10,11 +10,15 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 import httpx
 
 from app.core.config import get_settings
+
+FAST_FUSION_MODEL = "fast-fusion-v1"
+# 融合重排权重：vector 是语义主信号，trigram 处理中文词面命中，fts 仅在可用时补充。
+_FAST_FUSION_WEIGHTS = (("vector", 0.80), ("trigram", 0.15), ("fts", 0.05))
 
 
 @runtime_checkable
@@ -34,6 +38,71 @@ class NullRerankerProvider:
 
     async def rerank(self, query: str, documents: list[str]) -> list[float]:
         raise RuntimeError("reranker provider 不可用")
+
+
+class FastFusionReranker:
+    """轻量融合重排：不调用模型，只用真实检索腿分数计算可复现分值。
+
+    分值归一化到 ``[0, 1]``；缺失的检索腿不参与权重分配（按可用权重重新归一化），
+    所有腿都缺失时才回退到归一化 RRF。绝不编造文档或模型调用结果。
+    """
+
+    available = True
+    model_name = FAST_FUSION_MODEL
+
+    async def rerank(self, query: str, documents: list[str]) -> list[float]:
+        raise RuntimeError("fast fusion reranker 需要候选分数，不能按纯文本文档调用")
+
+
+def _clamp01(value: float) -> float:
+    if not math.isfinite(value):
+        return 0.0
+    return max(0.0, min(1.0, value))
+
+
+def fast_fusion_scores(candidates: list[dict[str, Any]]) -> list[float]:
+    """按真实 vector/trigram/fts 分数计算快速重排分；返回与候选等长的列表。"""
+    fts_values = [
+        float((item.get("scores") or {}).get("fts"))
+        for item in candidates
+        if (item.get("scores") or {}).get("fts") is not None
+        and math.isfinite(float((item.get("scores") or {}).get("fts")))
+        and float((item.get("scores") or {}).get("fts")) > 0
+    ]
+    max_fts = max(fts_values) if fts_values else None
+    rrf_values = [
+        float((item.get("scores") or {}).get("rrf"))
+        for item in candidates
+        if (item.get("scores") or {}).get("rrf") is not None
+        and math.isfinite(float((item.get("scores") or {}).get("rrf")))
+    ]
+    max_rrf = max(rrf_values) if rrf_values else None
+
+    result: list[float] = []
+    for item in candidates:
+        scores = item.get("scores") or {}
+        weighted: list[tuple[float, float]] = []
+        for leg, weight in _FAST_FUSION_WEIGHTS:
+            raw = scores.get(leg)
+            if raw is None:
+                continue
+            value = float(raw)
+            if not math.isfinite(value):
+                continue
+            if leg == "fts":
+                if max_fts is None or max_fts <= 0:
+                    continue
+                value = value / max_fts
+            weighted.append((weight, _clamp01(value)))
+        if weighted:
+            total_weight = sum(weight for weight, _ in weighted)
+            value = sum(weight * score for weight, score in weighted) / total_weight
+        elif max_rrf and scores.get("rrf") is not None:
+            value = _clamp01(float(scores["rrf"]) / max_rrf)
+        else:
+            value = 0.0
+        result.append(round(value, 6))
+    return result
 
 
 class HttpRerankerProvider:
@@ -62,14 +131,19 @@ class HttpRerankerProvider:
 
 
 def get_reranker_provider(settings=None) -> RerankerProvider:
-    """配置了 RAG_SERVICE_URL 时走 HTTP，否则保持不可用降级。"""
+    """未配置 RAG 服务时保持 Null 降级；否则按 rag_rerank_mode 选择 fast/neural。"""
     cfg = settings or get_settings()
-    if getattr(cfg, "rag_service_url", ""):
-        return HttpRerankerProvider(
-            cfg.rag_service_url,
-            timeout_s=float(cfg.rag_request_timeout_s),
-        )
-    return NullRerankerProvider()
+    if not getattr(cfg, "rag_service_url", ""):
+        return NullRerankerProvider()
+    mode = str(getattr(cfg, "rag_rerank_mode", "neural") or "neural").lower()
+    if mode == "off":
+        return NullRerankerProvider()
+    if mode == "fast":
+        return FastFusionReranker()
+    return HttpRerankerProvider(
+        cfg.rag_service_url,
+        timeout_s=float(cfg.rag_request_timeout_s),
+    )
 
 
 def validate_rerank_scores(scores: list[float], expected: int) -> list[float]:

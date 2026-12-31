@@ -65,6 +65,14 @@ class Settings(BaseSettings):
     deepseek_api_key: str = ""
     rag_service_url: str = ""
     rag_request_timeout_s: float = 30.0
+    # 默认 fast：使用基于真实检索分数的轻量融合重排，不加载交叉编码器；
+    # neural 保留神经重排（quality 模式），off 完全关闭重排。
+    rag_rerank_mode: str = "fast"
+    rag_rerank_candidates: int = 8
+    rag_rerank_max_chars: int = 384
+    rag_embed_batch_size: int = 64
+    rag_search_cache_size: int = 256
+    rag_search_cache_ttl_s: float = 300.0
     storage_dir: str = "./var"
     snapshot_ttl_days: int = 90
     metrics_enabled: bool = True

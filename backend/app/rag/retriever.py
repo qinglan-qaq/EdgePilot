@@ -33,8 +33,10 @@ from app.rag.embedding import (
     ensure_dimension,
 )
 from app.rag.reranking import (
+    FastFusionReranker,
     NullRerankerProvider,
     RerankerProvider,
+    fast_fusion_scores,
     validate_rerank_scores,
 )
 
@@ -158,12 +160,16 @@ class HybridRetriever:
         tracer=None,
         candidate_limit: int = CANDIDATE_LIMIT,
         rrf_k: int = RRF_K,
+        rerank_candidates: int = 8,
+        rerank_max_chars: int = 384,
     ) -> None:
         self.embedder = embedder or NullEmbeddingProvider()
         self.reranker = reranker or NullRerankerProvider()
         self._tracer = tracer
         self.candidate_limit = candidate_limit
         self.rrf_k = rrf_k
+        self.rerank_candidates = max(0, int(rerank_candidates))
+        self.rerank_max_chars = max(1, int(rerank_max_chars))
 
     def _get_tracer(self):
         try:
@@ -327,22 +333,41 @@ class HybridRetriever:
 
             final = candidates
             strategy = "hybrid_rrf"
-            if reranker_available:
-                docs = [item["_content"] for item in candidates]
+            if reranker_available and isinstance(self.reranker, FastFusionReranker):
+                fusion_scores = fast_fusion_scores(candidates)
+                for item, rerank_score in zip(candidates, fusion_scores):
+                    item["scores"]["rerank"] = rerank_score
+                    item["score"] = rerank_score
+                candidates.sort(
+                    key=lambda item: (
+                        -float(item["scores"]["rerank"]),
+                        item["chunk_id"],
+                    )
+                )
+                final = candidates[:top_k]
+                strategy = "hybrid_rrf_rerank"
+                note_bits.append("使用快速融合重排（基于真实 vector/trigram/fts 分数）")
+            elif reranker_available:
+                pool_size = self.rerank_candidates or len(candidates)
+                pool = candidates[:pool_size]
+                remaining = candidates[pool_size:]
+                docs = [
+                    item["_content"][: self.rerank_max_chars] for item in pool
+                ]
                 try:
                     rerank_scores = validate_rerank_scores(
                         await self.reranker.rerank(query, docs), len(docs)
                     )
-                    for item, rerank_score in zip(candidates, rerank_scores):
+                    for item, rerank_score in zip(pool, rerank_scores):
                         item["scores"]["rerank"] = rerank_score
                         item["score"] = rerank_score
-                    candidates.sort(
+                    pool.sort(
                         key=lambda item: (
                             -float(item["scores"]["rerank"]),
                             item["chunk_id"],
                         )
                     )
-                    final = candidates[:top_k]
+                    final = (pool + remaining)[:top_k]
                     strategy = "hybrid_rrf_rerank"
                 except Exception:  # noqa: BLE001 - 重排失败回退 RRF，不伪造分数
                     reranker_available = False
