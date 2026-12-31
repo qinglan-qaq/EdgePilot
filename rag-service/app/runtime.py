@@ -1,3 +1,5 @@
+import os
+import threading
 from typing import Protocol
 
 
@@ -19,11 +21,26 @@ class RagRuntime(Protocol):
 
 
 _runtime = None
+_runtime_lock = threading.Lock()
 
 
 def get_runtime():
     global _runtime
-    if _runtime is None:
+    if _runtime is not None:
+        return _runtime
+    with _runtime_lock:
+        if _runtime is not None:
+            return _runtime
+        requested = os.getenv("RAG_RUNTIME", "auto").strip().lower()
+        if requested in ("onnx", "auto"):
+            try:
+                from .onnx_runtime import OnnxModelRuntime
+
+                _runtime = OnnxModelRuntime()
+                return _runtime
+            except Exception:
+                if requested == "onnx":
+                    raise
         from .local_runtime import LocalModelRuntime
 
         _runtime = LocalModelRuntime()
