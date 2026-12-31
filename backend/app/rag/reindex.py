@@ -51,6 +51,8 @@ async def reindex_knowledge_chunks(
         )
     if batch_size < 1:
         raise ValueError("batch_size 必须 >= 1")
+    if batch_size > 64:
+        raise ValueError("batch_size 必须 <= 64（rag-service /v1/embed 上限）")
 
     total = (
         await session.scalar(

@@ -12,6 +12,7 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import NotFound
+from app.rag.cache import invalidate_search_cache
 from app.rag.parsing import parse_document, safe_filename
 from app.rag.service import RagService
 from app.repositories.knowledge_repo import KnowledgeRepository
@@ -53,6 +54,7 @@ class KnowledgeService:
             title=title or parsed.title_hint,
             commit=True,
         )
+        invalidate_search_cache(tenant_id)
         if result.created:
             # 审计旁路：不写文档正文，只留可定位的元信息。
             await AuditService.write(
@@ -103,6 +105,7 @@ class KnowledgeService:
             # 不存在与跨租户统一 404，避免泄露其它租户的 doc_id。
             raise NotFound("文档不存在")
         await self.session.commit()
+        invalidate_search_cache(tenant_id)
         await AuditService.write(
             self.session,
             action="knowledge.delete",
@@ -115,9 +118,19 @@ class KnowledgeService:
         return {"doc_id": doc_id, "deleted_chunks": deleted}
 
     async def search(
-        self, *, tenant_id: uuid.UUID, query: str, top_k: int = 8
+        self,
+        *,
+        tenant_id: uuid.UUID,
+        query: str,
+        top_k: int = 8,
+        bypass_cache: bool = False,
     ):
-        return await self.rag.search(tenant_id=tenant_id, query=query, top_k=top_k)
+        return await self.rag.search(
+            tenant_id=tenant_id,
+            query=query,
+            top_k=top_k,
+            bypass_cache=bypass_cache,
+        )
 
     async def ask(
         self,

@@ -84,7 +84,7 @@ def register(registry: ToolRegistry) -> None:
         SEARCH_OUTPUT_SCHEMA,
         search_knowledge_base,
         permission_scope="read",
-        timeout_ms=10000,
+        timeout_ms=120000,
         max_retries=1,
         side_effect=False,
         description="在知识库中执行混合检索（向量/全文/trigram + RRF），未命中返回空列表",

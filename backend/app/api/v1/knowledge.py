@@ -116,13 +116,20 @@ async def delete_document(
 @router.post("/search")
 async def search_knowledge(
     payload: KnowledgeSearchRequest,
+    request: Request,
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db),
 ) -> dict:
+    bypass_cache = request.headers.get("X-RAG-Cache-Bypass", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
     outcome = await KnowledgeService(session).search(
         tenant_id=user.tenant_id,
         query=payload.query,
         top_k=payload.top_k,
+        bypass_cache=bypass_cache,
     )
     return ok(outcome.to_dict())
 

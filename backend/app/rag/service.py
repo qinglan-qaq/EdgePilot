@@ -15,7 +15,9 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.models.knowledge import KnowledgeChunk
+from app.rag.cache import configure_search_cache, invalidate_search_cache
 from app.rag.chunking import chunk_document
 from app.rag.embedding import (
     EMBEDDING_DIMENSION,
@@ -129,11 +131,16 @@ class RagService:
         )
         vectors: list[list[float] | None] = [None] * len(chunks)
         if embedding_available:
-            embedded = await self.embedder.embed([chunk.content for chunk in chunks])
-            if len(embedded) != len(chunks):
-                raise ValueError(
-                    f"embedding provider 返回 {len(embedded)} 条向量，期望 {len(chunks)} 条"
-                )
+            batch_size = max(1, int(get_settings().rag_embed_batch_size))
+            embedded: list[list[float]] = []
+            for start in range(0, len(chunks), batch_size):
+                batch = chunks[start : start + batch_size]
+                part = await self.embedder.embed([chunk.content for chunk in batch])
+                if len(part) != len(batch):
+                    raise ValueError(
+                        f"embedding provider 返回 {len(part)} 条向量，期望 {len(batch)} 条"
+                    )
+                embedded.extend(part)
             ensure_dimension(embedded, dimension=EMBEDDING_DIMENSION)
             vectors = list(embedded)
 
@@ -170,6 +177,8 @@ class RagService:
             await self.session.rollback()
             raise
 
+        invalidate_search_cache(tenant_id)
+
         return IngestResult(
             doc_id=doc_id,
             title=resolved_title,
@@ -186,15 +195,39 @@ class RagService:
         tenant_id: uuid.UUID,
         query: str,
         top_k: int = DEFAULT_TOP_K,
+        bypass_cache: bool = False,
     ) -> RetrievalOutcome:
+        settings = get_settings()
+        cache_enabled = (
+            str(settings.env or "").strip().lower() != "test"
+            and int(settings.rag_search_cache_size) > 0
+            and float(settings.rag_search_cache_ttl_s) > 0
+        )
+        cache_key = (str(tenant_id), query.strip(), int(top_k))
+        cache = None
+        if cache_enabled:
+            cache = configure_search_cache(
+                max_size=settings.rag_search_cache_size,
+                ttl_s=settings.rag_search_cache_ttl_s,
+            )
+        if cache is not None and not bypass_cache:
+            cached = cache.get(cache_key)
+            if cached is not None:
+                return cached
+
         retriever = HybridRetriever(
             embedder=self.embedder,
             reranker=self.reranker,
             tracer=self._tracer,
+            rerank_candidates=settings.rag_rerank_candidates,
+            rerank_max_chars=settings.rag_rerank_max_chars,
         )
-        return await retriever.search(
+        outcome = await retriever.search(
             session=self.session,
             tenant_id=tenant_id,
             query=query,
             top_k=top_k,
         )
+        if cache is not None and not bypass_cache:
+            cache.set(cache_key, outcome)
+        return outcome
