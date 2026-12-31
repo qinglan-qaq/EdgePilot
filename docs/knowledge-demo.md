@@ -29,9 +29,14 @@
    F:/Anaconda_env/edgepilot/python.exe scripts/seed_users.py
    ```
 
-4. 启动本地 RAG 服务（端口 8010，CPU 加载缓存的 bge 模型）：
+4. 启动本地 RAG 服务（端口 8010，默认自动使用 ONNX INT8 embedding）：
 
    ```bash
+   # 首次或模型缺失时导出/量化（约 60 秒；产物在 rag-service/models/，已 gitignore）
+   cd E:/EdgePilot
+   HF_HOME=E:/huggingface_cache HF_HUB_OFFLINE=1 PYTHONPATH=E:/EdgePilot/var/rag-deps \
+     F:/Anaconda_env/langchain_env/python.exe rag-service/scripts/export_onnx.py
+
    cd rag-service
    HF_HOME=E:/huggingface_cache \
      F:/Anaconda_env/langchain_env/python.exe -m uvicorn app.main:app \
@@ -44,10 +49,12 @@
    curl -fsS http://127.0.0.1:8010/health
    ```
 
-   期望返回 `status=ok`、`device=cpu`、`dimension=1024`，模型为
-   `BAAI/bge-large-zh-v1.5` 与 `BAAI/bge-reranker-large`。
-   冷启动需要加载两个模型，本机 CPU 约 30–40 秒；模型未加载完成前
-   `/health` 可能超时，属于正常启动过程。
+   期望返回 `status=ok`、`runtime=onnx-int8`、`device=cpu`、`dimension=1024`，
+   `reranker_loaded=false`。模型在应用启动 lifespan 中预热；冷启动加载 ONNX
+   embedding 约数秒，`/health` 不再触发 30–40 秒模型加载。若 ONNX 模型或
+   `onnxruntime` 不可用，`RAG_RUNTIME=auto` 自动回退原 PyTorch 路径；
+   也可显式设置 `RAG_RUNTIME=torch`。性能数据与回退说明见
+   `docs/rag-performance.md`。
 
 5. 启动后端 API（需显式配置密钥，示例值不要用于生产）：
 
@@ -55,6 +62,8 @@
    cd backend
    DATABASE_URL=postgresql+asyncpg://edgepilot:edgepilot@localhost:5433/edgepilot \
    RAG_SERVICE_URL=http://127.0.0.1:8010 \
+   RAG_REQUEST_TIMEOUT_S=180 \
+   RAG_RERANK_MODE=fast \
    JWT_SECRET='<至少 32 位随机串>' \
    SECRET_ENCRYPTION_KEY='<Fernet key>' \
    ENV=dev \
@@ -99,6 +108,13 @@
 | --- | --- |
 | `DATABASE_URL` | 后端数据库；默认 `postgresql+asyncpg://edgepilot:edgepilot@localhost:5433/edgepilot` |
 | `RAG_SERVICE_URL` | 本地 RAG 服务地址，演示设为 `http://127.0.0.1:8010`；留空保持 Null provider 降级 |
+| `RAG_RERANK_MODE` | `fast`（默认，轻量融合重排）/ `neural`（原神经重排，quality 模式）/ `off` |
+| `RAG_RERANK_CANDIDATES` / `RAG_RERANK_MAX_CHARS` | neural 模式重排候选上限（默认 8）与文本截断（默认 384 字符） |
+| `RAG_EMBED_BATCH_SIZE` | 后端入库/重索引每次 embedding 批大小，默认 64（服务端上限 64） |
+| `RAG_SEARCH_CACHE_SIZE` / `RAG_SEARCH_CACHE_TTL_S` | 后端检索结果 LRU 条数（默认 256）与 TTL（默认 300 秒）；`ENV=test` 下禁用 |
+| `RAG_RUNTIME` | `auto`（默认优先 ONNX INT8，缺失回退 torch）/ `onnx` / `torch` |
+| `RAG_EMBED_CACHE_SIZE` | rag-service 查询 embedding LRU 缓存条数，默认 512；0 表示关闭 |
+| `RAG_ONNX_INTRA_OP_THREADS` / `RAG_ONNX_INTER_OP_THREADS` | ONNX Runtime CPU 线程数，默认 6 / 1 |
 | `HF_HOME` | RAG 模型缓存目录，固定 `E:/huggingface_cache` |
 | `RAG_EMBEDDING_MODEL` | 默认 `BAAI/bge-large-zh-v1.5`（1024 维） |
 | `RAG_RERANK_MODEL` | 默认 `BAAI/bge-reranker-large` |
@@ -183,7 +199,11 @@ F:/Anaconda_env/edgepilot/python.exe scripts/knowledge_demo_check.py
 7. 演示前建议保存知识库检索/问答页面截图或录屏到 `docs/evidence/` 下
    （本次代码交付未包含截图文件；页面步骤需在真实浏览器中按上述操作执行）。
 
-## 6. CPU 耗时基线（2026-12-30 实测）
+## 6. CPU 耗时基线（2026-12-30 历史基线）
+
+> 本节是 ONNX INT8 + fast 融合重排优化前的旧 PyTorch 基线，保留作对照；
+> 优化后的启动方式、实测数据（冷检索 P95 约 134 ms、内存约 421 MB、8 并发
+> 20–118 QPS）与回退开关见 `docs/rag-performance.md`。
 
 测试环境：Windows + CPU（无 CUDA），`BAAI/bge-large-zh-v1.5` +
 `BAAI/bge-reranker-large`，独立临时库 `edgepilot_p0g_smoke`（8 篇 / 17 分块），

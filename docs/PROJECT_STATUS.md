@@ -202,3 +202,15 @@ docs/               spec、plan、review、runbook、状态文档
    - 运行完整后端回归，确认 Phase 1 合并后全量通过；
    - 评估 CPU 检索 20–29 秒是否满足演示要求；
    - 按 SPEC 后续项推进多 Key 轮换、持久化 DLQ、跨进程锁、就绪检查、留存调度等。
+
+## 9. RAG 性能优化（2026-12-30）
+
+- 新增优化运行时：`rag-service/app/onnx_runtime.py`、`rag-service/scripts/export_onnx.py`、`backend/scripts/benchmark_rag.py`。
+- 默认路径改为 ONNX INT8 embedding（1024 维，bge-large-zh-v1.5，余弦一致性 0.986）+ fast 融合重排（`RAG_RERANK_MODE=fast`），神经交叉重排保留为 `neural` quality 模式。
+- 实测（13 文档 / 24 分块，固定 5 问题）：
+  - 冷检索 P95 30,585 ms → 134 ms（约 227 倍）；热缓存 P95 18 ms；
+  - RAG 进程 RSS 3452 MB → 421–425 MB（下降约 87.7%）；
+  - 8 并发吞吐 20 QPS（冷无缓存）/ 118.4 QPS（热），基线 1 并发 0.05 QPS；
+  - 固定问题 Top-1 4/5 → 5/5。
+- 后端 RAG 定向测试 46 passed；rag-service 测试 4 passed。详细数据、命令、回退与未覆盖边界见 `docs/rag-performance.md`。
+- 说明：优化改动尚未提交 git；ONNX 模型产物位于 `rag-service/models/`（已 gitignore），ONNX Runtime 依赖位于 `var/rag-deps/`（已 gitignore）。
